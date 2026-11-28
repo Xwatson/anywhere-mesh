@@ -184,6 +184,10 @@ function validate(method, p = {}) {
   }
 }
 function internalValidate(method, p) {
+  if (method === 'reconnect') {
+    if (!p || typeof p !== 'object' || Array.isArray(p) || Object.keys(p).length !== 0) throw Error('INVALID_FIELDS');
+    return;
+  }
   if (method === 'registerWorkspace') {
     if (!p || typeof p !== 'object' || Object.keys(p).length !== 1 || !Object.hasOwn(p,'path') ||
         typeof p.path !== 'string' || !p.path.trim() || p.path.length > 1024 || p.path.includes('\0')) throw Error('INVALID_FIELDS');

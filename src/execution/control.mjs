@@ -11,7 +11,7 @@ export async function serveControl(socketPath, broker) {
     try {
       if (req.method !== 'POST' || req.url !== '/rpc') fail('NOT_FOUND');
       const parts = []; let bytes = 0;
-      for await (const part of req) { bytes += part.length; if (bytes > 65536) fail('FRAME_TOO_LARGE'); parts.push(part); }
+      for await (const part of req) { bytes += part.length; if (bytes > 524288) fail('FRAME_TOO_LARGE'); parts.push(part); }
       const request = JSON.parse(Buffer.concat(parts).toString('utf8')); exact(request, ['method', 'params']);
       respond(200, { result: await broker.control(request.method, request.params) });
     } catch (e) { respond(400, { error: e.code || 'INVALID_REQUEST' }); }

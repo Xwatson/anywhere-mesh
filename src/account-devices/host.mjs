@@ -646,6 +646,7 @@ export async function startServer(config) {
         'Connection': 'keep-alive',
         'X-Accel-Buffering': 'no',
       });
+      res.write(': open\n\n');
       const writeEvent = (name, data) => {
         if (!res.writableEnded) res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
       };
@@ -672,7 +673,10 @@ export async function startServer(config) {
           if (!res.writableEnded) res.write(': ping\n\n');
         } catch { closeStream(); }
       }, 15000);
+      let streamClosed = false;
       const closeStream = () => {
+        if (streamClosed) return;
+        streamClosed = true;
         clearInterval(ping);
         host.off('events', onEvents);
         host.off('delta', onDelta);
@@ -681,6 +685,8 @@ export async function startServer(config) {
       };
       streams.add(closeStream);
       req.on('close', closeStream);
+      res.on('close', closeStream);
+      res.on('error', closeStream);
       flushEvents();
       return;
     }
@@ -778,7 +784,7 @@ export async function startServer(config) {
     for (const [id, p] of online) {
       try {
         directory.authenticate(p.token);
-        if (Date.now() - p.lastSeen > 35000) detach(id, p);
+        if (Date.now() - p.lastSeen > 60000) detach(id, p);
         else {
           p.socket.ping();
           for (const toolWs of p.tools) {

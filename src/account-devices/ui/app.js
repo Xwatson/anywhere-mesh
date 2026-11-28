@@ -224,7 +224,7 @@ let pasteCounter = 0;
 let live = { text: '', thinking: '', toolOutput: new Map() };
 const questionDrafts = new Map();
 const questionMeta = new Map();
-let eventSource = null, subscribedSessionId = null;
+let eventSource = null, subscribedSessionId = null, streamReconnectTimer = null, streamReconnectAttempts = 0;
 let deferredInstallPrompt = null;
 let pwaBannerDismissed = (() => { try { return localStorage.getItem('anywhere-pwa-dismissed') === '1'; } catch { return false; } })();
 let updateState = null;
@@ -670,28 +670,69 @@ function clearLive() {
   live = { text: '', thinking: '', toolOutput: new Map() };
   renderLive($('live'), live);
 }
-function stopStream() {
+function clearStreamReconnect() {
+  if (streamReconnectTimer) { clearTimeout(streamReconnectTimer); streamReconnectTimer = null; }
+}
+function scheduleStreamReconnect(sessionId) {
+  clearStreamReconnect();
+  if (!sessionId || !state || tab !== 'chat' || selected !== sessionId) return;
+  const baseMs = Math.min(5000, 1000 * (2 ** Math.min(streamReconnectAttempts, 3)));
+  streamReconnectAttempts++;
+  const delayMs = Math.round(baseMs * (0.85 + Math.random() * 0.3));
+  streamReconnectTimer = setTimeout(() => {
+    streamReconnectTimer = null;
+    const current = thread();
+    if (!state || !online || tab !== 'chat' || !current || current.id !== sessionId) return;
+    ensureStream({ immediate: true });
+    void syncHistory({ forceCheck: true });
+  }, delayMs);
+}
+function stopStream({ keepBackoff = false } = {}) {
+  clearStreamReconnect();
   if (eventSource) { eventSource.close(); eventSource = null; }
   if (native && subscribedSessionId) { void action('unsubscribe').catch(() => {}); }
   subscribedSessionId = null;
+  if (!keepBackoff) streamReconnectAttempts = 0;
 }
-function ensureStream() {
+function ensureStream({ immediate = false } = {}) {
   const target = thread();
   if (!state || tab !== 'chat' || !target || !online || historySource !== 'server' || epoch !== target.historyEpoch) { stopStream(); return; }
   if (subscribedSessionId === target.id) return;
-  stopStream();
-  subscribedSessionId = target.id;
+  if (!immediate && streamReconnectTimer) return;
+  stopStream({ keepBackoff: true });
+  const sid = target.id;
+  subscribedSessionId = sid;
   if (native) {
-    void action('subscribe', { sessionId: target.id, afterSeq: seq }).catch(() => { subscribedSessionId = null; });
+    void action('subscribe', { sessionId: sid, afterSeq: seq })
+      .then(res => {
+        if (subscribedSessionId === sid && res && res.ok === false) {
+          subscribedSessionId = null;
+          scheduleStreamReconnect(sid);
+        }
+      })
+      .catch(() => {
+        if (subscribedSessionId === sid) {
+          subscribedSessionId = null;
+          scheduleStreamReconnect(sid);
+        }
+      });
   } else {
-    const es = new EventSource(`/api/sessions/${target.id}/stream?afterSeq=${seq}`);
+    const es = new EventSource(`/api/sessions/${sid}/stream?afterSeq=${seq}`);
+    es.onopen = () => { if (eventSource === es) streamReconnectAttempts = 0; };
     es.addEventListener('events', e => {
+      if (eventSource === es) streamReconnectAttempts = 0;
       try { applyStreamMessage({ type: 'events', payload: JSON.parse(e.data) }); } catch {}
     });
     es.addEventListener('delta', e => {
+      if (eventSource === es) streamReconnectAttempts = 0;
       try { applyStreamMessage({ type: 'delta', payload: JSON.parse(e.data) }); } catch {}
     });
-    es.onerror = () => { if (eventSource === es) { es.close(); eventSource = null; subscribedSessionId = null; } };
+    es.onerror = () => {
+      if (eventSource === es) {
+        es.close(); eventSource = null; subscribedSessionId = null;
+        scheduleStreamReconnect(sid);
+      }
+    };
     eventSource = es;
   }
 }
@@ -900,6 +941,27 @@ function applyStreamMessage(msg) {
     applyBuiltinBrowserState(msg.payload);
     return;
   }
+  if (msg?.type === 'stream_open') {
+    if (msg.payload?.sessionId && subscribedSessionId === msg.payload.sessionId) {
+      streamReconnectAttempts = 0;
+    }
+    return;
+  }
+  if (msg?.type === 'stream_closed') {
+    if (msg.payload?.sessionId && subscribedSessionId === msg.payload.sessionId) {
+      subscribedSessionId = null;
+      scheduleStreamReconnect(msg.payload.sessionId);
+    }
+    return;
+  }
+  if (msg?.type === 'system_resume') {
+    streamReconnectAttempts = 0;
+    clearStreamReconnect();
+    if (!busy && (restoring || state)) {
+      void refresh(true).then(() => { if (tab === 'chat' && selected) ensureStream({ immediate: true }); });
+    }
+    return;
+  }
   if (msg?.type === 'delta' && msg.payload?.delta?.kind === 'queue' && state?.sessions) {
     const d = msg.payload.delta;
     const s = state.sessions.find(item => item.id === msg.payload.sessionId);
@@ -923,8 +985,10 @@ function applyStreamMessage(msg) {
   const target = thread();
   if (!target || tab !== 'chat') return;
   if (msg.type === 'events' && msg.payload?.sessionId === target.id) {
+    streamReconnectAttempts = 0;
     applyEventPage(msg.payload, target);
   } else if (msg.type === 'delta' && msg.payload?.sessionId === target.id) {
+    streamReconnectAttempts = 0;
     const d = msg.payload.delta;
     if (!d) return;
     const view = $('timeline');
@@ -2432,6 +2496,18 @@ function validateServerPage(page, target) {
   }
 }
 function applyHistoryState(nextState, target, { fromStart = false, persist = true } = {}) {
+  const prevSeq = seq;
+  const newlyAdded = nextState.events.filter(r => r.seq > prevSeq);
+  if (!target.activeTurn || newlyAdded.some(r => r.event?.type === 'assistant_text' || r.event?.type === 'turn_end' || r.event?.type === 'question_prompt' || r.event?.type === 'question_answer')) {
+    if (live.text || live.thinking) {
+      live.text = '';
+      live.thinking = '';
+      renderLive($('live'), live, engineLabel());
+    }
+  }
+  for (const r of newlyAdded) {
+    if (r.event?.type === 'tool_call' && r.event.status !== 'running') live.toolOutput.delete(r.event.id);
+  }
   rows = nextState.events;
   epoch = nextState.historyEpoch;
   seq = nextState.throughSeq;
@@ -2466,7 +2542,7 @@ async function syncHistory({ forceCheck = false, manualRetry = false } = {}) {
     historyStatus === 'ready' &&
     target.lastSeq === seq &&
     target.historyEpoch === epoch;
-  if (alreadySynced) return;
+  if (alreadySynced) { ensureStream(); return; }
 
   const run = (async () => {
     const userId = state?.user?.id;
@@ -4629,4 +4705,17 @@ document.addEventListener('keydown', e => {
 });
 loginView(undefined, Boolean(native)); void refresh();
 setInterval(() => { if (!busy && (restoring || (state && !document.hidden))) void refresh(); }, 1500);
-document.addEventListener('visibilitychange', () => { if (!document.hidden && !busy) void refresh(); });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !busy) {
+    streamReconnectAttempts = 0;
+    clearStreamReconnect();
+    void refresh(true).then(() => { if (tab === 'chat' && selected) ensureStream({ immediate: true }); });
+  }
+});
+window.addEventListener('online', () => {
+  if (!busy && (restoring || state)) {
+    streamReconnectAttempts = 0;
+    clearStreamReconnect();
+    void refresh(true).then(() => { if (tab === 'chat' && selected) ensureStream({ immediate: true }); });
+  }
+});

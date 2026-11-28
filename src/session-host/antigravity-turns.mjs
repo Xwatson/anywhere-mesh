@@ -873,7 +873,7 @@ export class AntigravityTurns {
     let idleTimer = null;
     const resetIdle = () => {
       if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => { run.acp?.close(Error('ANTIGRAVITY_TURN_TIMEOUT')); }, 240000);
+      idleTimer = setTimeout(() => { run.acp?.close(Error('ANTIGRAVITY_TURN_TIMEOUT')); }, 600000);
     };
     run.touch = resetIdle;
     resetIdle();

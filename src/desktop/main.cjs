@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, protocol, session, net, screen, clipboard, dialog, Menu, nativeTheme } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, session, net, screen, clipboard, dialog, Menu, nativeTheme, powerMonitor } = require('electron');
 const { spawn } = require('node:child_process');
 const { accessSync, realpathSync, mkdirSync, existsSync, copyFileSync, readFileSync, constants } = require('node:fs');
 const { homedir } = require('node:os');
@@ -297,6 +297,12 @@ if (single) app.whenReady().then(async () => {
     win = null;
     void builtinBrowser?.dispose?.().catch(() => {});
   });
+  if (standaloneDevice || deviceSlot) {
+    powerMonitor.on('resume', () => {
+      if (!stopping && !childExited) void request('reconnect', {}).catch(() => {});
+      if (win && !win.isDestroyed()) win.webContents.send('desktop:event', { type: 'system_resume', payload: {} });
+    });
+  }
   await win.loadURL('anywhere-desktop://app/index.html');
   if (installedMac && process.argv.includes('--macos-package-smoke')) {
     try {

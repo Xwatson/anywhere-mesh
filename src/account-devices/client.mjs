@@ -29,7 +29,24 @@ const clientVersion = (() => {
   } catch { return null; }
 })();
 const CONCURRENT_READ_METHODS = new Set(['history', 'historyBefore', 'quota', 'memoriesList', 'admin', 'adminUsers', 'adminUsage', 'browserStatus']);
-const RETRYABLE_SOCKET_ERR = /ECONNRESET|EPIPE|ERR_SOCKET_CLOSED|socket hang up/i;
+const RETRYABLE_SOCKET_ERR = /ECONNRESET|EPIPE|ERR_SOCKET_CLOSED|ERR_STREAM_PREMATURE_CLOSE|socket hang up/i;
+const DEFAULT_TIMING = {
+  wsPingIntervalMs: 15000,
+  deviceWatchdogMs: 65000,
+  projectWatchdogMs: 55000,
+  watchdogTickMs: 5000,
+  streamIdleMs: 45000,
+  projectNotReadyMs: 20000,
+  serverOfflineGraceMs: 8000,
+  probeTimeoutMs: 5000,
+  deviceRetryBaseMs: 500,
+  projectRetryBaseMs: 400,
+  retryMaxMs: 5000,
+};
+function backoffDelay(attempt, baseMs, maxMs) {
+  const raw = Math.min(maxMs, baseMs * (2 ** Math.min(attempt, 6)));
+  return Math.max(1, Math.round(raw * (0.85 + Math.random() * 0.3)));
+}
 function singleRequest(url, tls, method, path, raw, token, { idleMs, totalMs, freshSocket }) {
   const deadline = AbortSignal.timeout(totalMs);
   return new Promise((resolve, reject) => {
@@ -130,14 +147,17 @@ function installation(cfg, identifyRoot, canMigrateRoot) {
   return { file, secret: identity.secret, projects };
 }
 export class DeviceClient {
-  constructor(cfg, { identifyRoot = rootInfo, canMigrateRoot = null, launcher = makeLauncher, modes, sandbox, getSandbox, onGrantChange, onClose, browserManager = null, loginProtection, onStream } = {}) {
+  constructor(cfg, { identifyRoot = rootInfo, canMigrateRoot = null, launcher = makeLauncher, modes, sandbox, getSandbox, onGrantChange, onClose, browserManager = null, loginProtection, onStream, timing } = {}) {
     this.cfg = cfg; this.identifyRoot = identifyRoot; this.canMigrateRoot = canMigrateRoot; this.launcher = launcher; this.modes = modes;
     this.sandbox = sandbox; this.getSandbox = getSandbox; this.onGrantChange = onGrantChange; this.onClose = onClose;
     this.browserManager = browserManager;
     this.onStream = onStream;
+    this.timing = { ...DEFAULT_TIMING, ...(timing ?? {}) };
     this.profile = installation(cfg, identifyRoot, canMigrateRoot); this.tls = { ca: cfg.ca === null ? undefined : readFileSync(cfg.ca), rejectUnauthorized: true, minVersion: 'TLSv1.3' };
     this.loginFile = rememberedLogin(cfg.stateDir, this.profile.secret, cfg.url, loginProtection);
-    this.locals = new Map(); this.queue = Promise.resolve(); this.nextRestore = 0; this.streamReq = null;
+    this.locals = new Map(); this.queue = Promise.resolve(); this.nextRestore = 0;
+    this.streamReq = null; this.streamSessionId = null; this.streamIdleTimer = null; this.streamLastDataAt = 0; this.dropActiveStream = null;
+    this.presenceOpenedAt = 0; this.presenceLastActivity = 0; this.serverOfflineSince = 0; this.deviceRetryAttempt = 0; this.presenceProbeTimer = null;
   }
   persistProfileProjects(projects = this.profile.projects) {
     if (!this.profile.file) return;
@@ -212,11 +232,37 @@ export class DeviceClient {
     });
   }
   closeStream() {
-    if (this.streamReq) { try { this.streamReq.destroy(); } catch {} this.streamReq = null; }
+    if (this.streamIdleTimer) { clearTimeout(this.streamIdleTimer); this.streamIdleTimer = null; }
+    const req = this.streamReq;
+    this.streamReq = null;
+    this.streamSessionId = null;
+    this.streamLastDataAt = 0;
+    this.dropActiveStream = null;
+    if (req) { try { req.destroy(); } catch {} }
   }
   subscribe(sessionId, afterSeq = 0) {
     this.closeStream();
     if (!this.signed || !this.onStream) return { ok: false };
+    let gotResponse = false;
+    let dropped = false;
+    const dropStream = (reason) => {
+      if (dropped) return;
+      dropped = true;
+      if (this.streamIdleTimer) { clearTimeout(this.streamIdleTimer); this.streamIdleTimer = null; }
+      if (this.streamReq !== req) return;
+      this.streamReq = null;
+      this.streamSessionId = null;
+      this.streamLastDataAt = 0;
+      this.dropActiveStream = null;
+      try { req.destroy(); } catch {}
+      try { this.onStream?.({ type: 'stream_closed', payload: { sessionId, reason } }); } catch {}
+    };
+    const resetIdle = () => {
+      if (this.streamReq !== req) return;
+      if (this.streamIdleTimer) clearTimeout(this.streamIdleTimer);
+      this.streamIdleTimer = setTimeout(() => dropStream('idle_timeout'), this.timing.streamIdleMs);
+      this.streamIdleTimer.unref?.();
+    };
     const req = https.request(new URL(`/api/sessions/${sessionId}/stream?afterSeq=${afterSeq}`, this.cfg.url), {
       ...this.tls, method: 'GET', headers: {
         'User-Agent': 'AnywhereMesh/1',
@@ -224,15 +270,23 @@ export class DeviceClient {
         Authorization: 'Bearer ' + this.signed.token,
       },
     }, res => {
-      if (res.statusCode !== 200) { res.resume(); return; }
+      gotResponse = true;
+      if (this.streamReq !== req) { res.resume(); return; }
+      if (res.statusCode !== 200) { res.resume(); dropStream('http_' + res.statusCode); return; }
+      this.streamLastDataAt = Date.now();
+      resetIdle();
+      res.socket?.setKeepAlive?.(true, 15000);
+      try { this.onStream?.({ type: 'stream_open', payload: { sessionId } }); } catch {}
       let buffer = '', eventName = 'message';
       res.setEncoding('utf8');
       res.on('data', chunk => {
         if (this.streamReq !== req) return;
+        this.streamLastDataAt = Date.now();
+        resetIdle();
         buffer += chunk;
-        if (buffer.length > 512 * 1024) { this.closeStream(); return; }
+        if (buffer.length > 512 * 1024) { dropStream('buffer_overflow'); return; }
         let idx;
-        while ((idx = buffer.indexOf('\n\n')) >= 0) {
+        while (this.streamReq === req && (idx = buffer.indexOf('\n\n')) >= 0) {
           const block = buffer.slice(0, idx);
           buffer = buffer.slice(idx + 2);
           eventName = 'message';
@@ -246,11 +300,19 @@ export class DeviceClient {
           }
         }
       });
-      res.on('end', () => { if (this.streamReq === req) this.streamReq = null; });
+      res.on('end', () => dropStream('end'));
+      res.on('error', () => dropStream('response_error'));
+      res.on('close', () => dropStream('close'));
     });
-    req.on('error', () => { if (this.streamReq === req) this.streamReq = null; });
-    req.end();
+    req.on('socket', sock => sock?.setKeepAlive?.(true, 15000));
+    req.on('error', () => dropStream('request_error'));
+    req.on('close', () => { if (!gotResponse) dropStream('request_closed'); });
     this.streamReq = req;
+    this.streamSessionId = sessionId;
+    this.streamLastDataAt = Date.now();
+    this.dropActiveStream = dropStream;
+    resetIdle();
+    req.end();
     return { ok: true };
   }
   authenticate(input) { return this.api('POST', '/api/auth/login', input); }
@@ -348,20 +410,54 @@ export class DeviceClient {
   connect(signed) {
     if (this.signed !== signed || this.presence) return;
     clearTimeout(this.retry);
+    this.retry = null;
     const ws = this.ws('/ws/device'); this.presence = ws; ws.on('error', () => {});
-    let lastPing = Date.now();
-    ws.on('ping', () => { lastPing = Date.now(); });
-    const timer = setInterval(() => { if (Date.now() - lastPing > 40000) ws.terminate(); }, 5000);
+    let lastActivity = Date.now();
+    let stableTimer = null;
+    const touch = () => {
+      lastActivity = Date.now();
+      if (this.presence === ws) this.presenceLastActivity = lastActivity;
+    };
+    this.presenceLastActivity = lastActivity;
+    ws.on('ping', () => { touch(); this.deviceRetryAttempt = 0; });
+    ws.on('pong', () => { touch(); this.deviceRetryAttempt = 0; });
+    const pingTimer = setInterval(() => {
+      if (this.presence !== ws) return;
+      if (ws.readyState === WebSocket.OPEN) {
+        try { ws.ping(); } catch {}
+      }
+    }, this.timing.wsPingIntervalMs);
+    pingTimer.unref?.();
+    const watchdog = setInterval(() => {
+      if (Date.now() - lastActivity > this.timing.deviceWatchdogMs) ws.terminate();
+    }, this.timing.watchdogTickMs);
+    watchdog.unref?.();
     ws.once('open', () => {
+      if (this.presence !== ws) { ws.terminate(); return; }
+      touch();
+      this.presenceOpenedAt = Date.now();
+      this.serverOfflineSince = 0;
       ws._socket?.setKeepAlive?.(true, 15000);
+      stableTimer = setTimeout(() => { if (this.presence === ws) this.deviceRetryAttempt = 0; }, 5000);
+      stableTimer.unref?.();
       for (const p of this.locals.values()) this.connectProject(signed, ws, p);
     });
     ws.once('close', () => {
-      clearInterval(timer);
+      clearInterval(pingTimer);
+      clearInterval(watchdog);
+      if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; }
+      if (this.presenceProbeTimer) { clearTimeout(this.presenceProbeTimer); this.presenceProbeTimer = null; }
       if (this.presence !== ws) return;
       this.presence = null;
-      for (const p of this.locals.values()) { clearTimeout(p.retry); p.rpc?.close(); }
-      if (this.signed === signed) this.retry = setTimeout(() => this.connect(signed), 1000);
+      this.presenceOpenedAt = 0;
+      this.serverOfflineSince = 0;
+      for (const p of this.locals.values()) {
+        clearTimeout(p.retry); p.retry = null;
+        if (p.probeTimer) { clearTimeout(p.probeTimer); p.probeTimer = null; }
+        p.rpc?.close();
+      }
+      const delayMs = backoffDelay(this.deviceRetryAttempt++, this.timing.deviceRetryBaseMs, this.timing.retryMaxMs);
+      if (this.signed === signed) { this.retry = setTimeout(() => this.connect(signed), delayMs); this.retry.unref?.(); }
     });
     ws.once('unexpected-response', (_req, res) => {
       res.resume(); ws.terminate();
@@ -374,42 +470,119 @@ export class DeviceClient {
   }
   connectProject(signed, presence, p) {
     if (!p.available || this.signed !== signed || this.presence !== presence || presence?.readyState !== WebSocket.OPEN) return;
+    if (p.rpc && p.rpc.ws.readyState < WebSocket.CLOSING) return;
     clearTimeout(p.retry);
+    p.retry = null;
+    if (p.probeTimer) { clearTimeout(p.probeTimer); p.probeTimer = null; }
     const ws = this.ws('/ws/projects/' + p.id);
     const rpc = new Rpc(ws, (m, params, frame) => {
       if (this.signed !== signed || this.presence !== presence || p.rpc !== rpc) throw Error('STALE_CONNECTION');
       return p.agent.handle(m, params, frame.epoch);
     });
     p.rpc = rpc;
+    p.notReadySince = 0;
+    p.rpcStartedAt = Date.now();
     let lastActivity = Date.now();
-    const touch = () => { lastActivity = Date.now(); };
+    const touch = () => {
+      lastActivity = Date.now();
+      if (p.rpc === rpc) p.lastActivity = lastActivity;
+    };
+    p.lastActivity = lastActivity;
     ws.on('message', touch);
     ws.on('ping', touch);
     ws.on('pong', touch);
+    const pingTimer = setInterval(() => {
+      if (p.rpc !== rpc) return;
+      if (ws.readyState === WebSocket.OPEN) {
+        try { ws.ping(); } catch {}
+      }
+    }, this.timing.wsPingIntervalMs);
+    pingTimer.unref?.();
     const watchdog = setInterval(() => {
-      if (Date.now() - lastActivity > 30000) rpc.close();
-    }, 5000);
+      if (Date.now() - lastActivity > this.timing.projectWatchdogMs) rpc.close();
+    }, this.timing.watchdogTickMs);
+    watchdog.unref?.();
     ws.once('open', async () => {
+      if (p.rpc !== rpc || this.signed !== signed || this.presence !== presence) { rpc.close(); return; }
       touch();
       ws._socket?.setKeepAlive?.(true, 15000);
       try {
         const hello = await rpc.request('hello', { deviceId: signed.deviceId, instanceId: p.agent.instanceId, capabilities: CAPABILITIES });
+        if (p.rpc !== rpc || this.signed !== signed || this.presence !== presence) { rpc.close(); return; }
         p.agent.attach(hello.connectionEpoch); rpc.epoch = hello.connectionEpoch; await rpc.request('ready', {});
+        if (p.rpc === rpc) p.retryAttempt = 0;
       } catch { rpc.close(); }
     });
     rpc.once('closed', () => {
+      clearInterval(pingTimer);
       clearInterval(watchdog);
+      if (p.probeTimer) { clearTimeout(p.probeTimer); p.probeTimer = null; }
       if (p.rpc !== rpc) return;
       p.rpc = null;
-      if (this.signed === signed && this.presence === presence) p.retry = setTimeout(() => this.connectProject(signed, presence, p), 600);
+      if (this.signed === signed && this.presence === presence) {
+        const delayMs = backoffDelay(p.retryAttempt ?? 0, this.timing.projectRetryBaseMs, this.timing.retryMaxMs);
+        p.retryAttempt = (p.retryAttempt ?? 0) + 1;
+        p.retry = setTimeout(() => this.connectProject(signed, presence, p), delayMs);
+        p.retry.unref?.();
+      }
     });
+  }
+  probeConnections() {
+    if (!this.signed) { this.nextRestore = 0; return { ok: true, probed: false }; }
+    this.deviceRetryAttempt = 0;
+    this.serverOfflineSince = 0;
+    if (!this.presence || this.presence.readyState >= WebSocket.CLOSING) {
+      clearTimeout(this.retry); this.retry = null;
+      if (this.presence) { try { this.presence.terminate(); } catch {} }
+      this.connect(this.signed);
+    } else if (this.presence.readyState === WebSocket.OPEN) {
+      const ws = this.presence;
+      const before = this.presenceLastActivity;
+      try { ws.ping(); } catch {}
+      if (this.presenceProbeTimer) clearTimeout(this.presenceProbeTimer);
+      this.presenceProbeTimer = setTimeout(() => {
+        this.presenceProbeTimer = null;
+        if (this.presence === ws && ws.readyState === WebSocket.OPEN && this.presenceLastActivity === before) ws.terminate();
+      }, this.timing.probeTimeoutMs);
+      this.presenceProbeTimer.unref?.();
+    }
+    for (const p of this.locals.values()) {
+      p.retryAttempt = 0;
+      p.notReadySince = 0;
+      if (!p.available) continue;
+      if (this.presence?.readyState === WebSocket.OPEN) {
+        if (!p.rpc) {
+          this.connectProject(this.signed, this.presence, p);
+        } else if (p.rpc.ws.readyState >= WebSocket.CLOSING) {
+          p.rpc.close();
+        } else if (p.rpc.ws.readyState === WebSocket.OPEN) {
+          const rpc = p.rpc;
+          const before = p.lastActivity;
+          try { rpc.ws.ping(); } catch {}
+          if (p.probeTimer) clearTimeout(p.probeTimer);
+          p.probeTimer = setTimeout(() => {
+            p.probeTimer = null;
+            if (p.rpc === rpc && rpc.ws.readyState === WebSocket.OPEN && p.lastActivity === before) rpc.close();
+          }, this.timing.probeTimeoutMs);
+          p.probeTimer.unref?.();
+        }
+      }
+    }
+    if (this.streamReq && Date.now() - this.streamLastDataAt > Math.min(20000, this.timing.streamIdleMs)) {
+      this.dropActiveStream?.('system_resume');
+    }
+    return { ok: true, probed: true };
   }
   async disconnect(revoke) {
     this.closeStream();
-    this.signed = null; clearTimeout(this.retry);
+    this.signed = null; clearTimeout(this.retry); this.retry = null;
+    if (this.presenceProbeTimer) { clearTimeout(this.presenceProbeTimer); this.presenceProbeTimer = null; }
+    this.presenceOpenedAt = 0; this.serverOfflineSince = 0; this.deviceRetryAttempt = 0;
     const presence = this.presence; this.presence = null; presence?.terminate();
     for (const p of this.locals.values()) {
-      clearTimeout(p.retry); p.rpc?.close();
+      clearTimeout(p.retry); p.retry = null;
+      if (p.probeTimer) { clearTimeout(p.probeTimer); p.probeTimer = null; }
+      p.rpc?.close();
       if (revoke) this.setMode(p, 'revoked');
       await p.agent.close(); p.store.close();
     }
@@ -470,6 +643,7 @@ export class DeviceClient {
     }
     if (method === 'login') return this.login(p);
     if (method === 'logout') { await this.signout(); return { ok: true }; }
+    if (method === 'reconnect') return this.probeConnections();
     if (!this.signed) { if (method === 'state') return this.restore(); throw Error('LOGIN_REQUIRED'); }
     if (method === 'registerWorkspace' && this.cfg.workspacePicker) return this.registerWorkspace(p.path);
     if (method === 'removeWorkspace' && this.cfg.workspacePicker) return this.removeWorkspace(p.workspaceId);
@@ -561,6 +735,25 @@ export class DeviceClient {
     throw Error('INVALID_FIELDS');
   }
   localState(state) {
+    if (this.signed && Array.isArray(state.devices)) {
+      const selfDevice = state.devices.find(d => d.id === state.deviceId);
+      if (selfDevice?.online) {
+        this.serverOfflineSince = 0;
+      } else if (selfDevice && !selfDevice.disabled) {
+        if (!this.presence) {
+          this.deviceRetryAttempt = 0;
+          this.connect(this.signed);
+        } else if (this.presence.readyState === WebSocket.OPEN && this.presenceOpenedAt &&
+            Date.now() - this.presenceOpenedAt > this.timing.serverOfflineGraceMs) {
+          this.serverOfflineSince ||= Date.now();
+          if (Date.now() - this.serverOfflineSince > this.timing.serverOfflineGraceMs) {
+            this.serverOfflineSince = 0;
+            this.deviceRetryAttempt = 0;
+            this.presence.terminate();
+          }
+        }
+      }
+    }
     for (const project of state.projects) {
       const local = this.locals.get(project.id);
       if (!local) {
@@ -581,9 +774,13 @@ export class DeviceClient {
           local.notReadySince = 0;
         } else {
           local.notReadySince ||= Date.now();
-          if (Date.now() - local.notReadySince > 15000) {
+          const rpcAge = Date.now() - (local.rpcStartedAt ?? 0);
+          if (Date.now() - local.notReadySince > this.timing.projectNotReadyMs && (!local.rpc || rpcAge > this.timing.projectNotReadyMs)) {
             local.notReadySince = Date.now();
-            if (local.rpc) local.rpc.close();
+            if (local.rpc) {
+              local.retryAttempt = 0;
+              local.rpc.close();
+            }
             else this.connectProject(this.signed, this.presence, local);
           }
         }

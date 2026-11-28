@@ -251,10 +251,24 @@ export class WindowsClient extends DeviceClient {
     }
   }
   async recover(signed) {
-    if(!signed || this.signed!==signed || ((this.directMode || this.peer.child) && this.tunnelReady && !this.httpFailures && this.presence?.readyState===1)) return;
+    if(!signed || this.signed!==signed) return;
+    if((this.directMode || this.peer.child) && this.tunnelReady && !this.httpFailures && this.presence?.readyState===1) {
+      for (const local of this.locals.values()) {
+        if (local.available && !local.rpc) this.connectProject(signed, this.presence, local);
+      }
+      return;
+    }
     try { await this.currentState(); }
     catch(error) {
       if(['LOGIN_REQUIRED','DEVICE_DISABLED','LOGIN_BINDING_MISMATCH'].includes(error.message)) await this.signout(false);
     }
+  }
+  async probeConnections() {
+    this.retryNetworkAt = 0;
+    this.nextRestore = 0;
+    const res = super.probeConnections();
+    const signed = this.signed;
+    if (signed) await this.recover(signed);
+    return res;
   }
 }

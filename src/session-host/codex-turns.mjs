@@ -770,7 +770,7 @@ export class CodexTurns {
     const resetIdle = () => {
       if (run.pendingQuestionId) return;
       if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => run.end.reject(Error('CODEX_TURN_TIMEOUT')), 240000);
+      idleTimer = setTimeout(() => run.end.reject(Error('CODEX_TURN_TIMEOUT')), 600000);
     };
     run.touch = resetIdle;
     run.pauseIdle = pauseIdle;
