@@ -35,6 +35,9 @@ import {
 
 const MCP_NAME = 'anywhere_workspace';
 const MCP_PREFIX = `mcp_${MCP_NAME}_`;
+const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const DEFAULT_MAX_TURN_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+const DEFAULT_MAX_SCHEDULE_IDLE_MS = 35 * 60 * 1000;
 const IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
 const DEFAULT_MODELS = {
@@ -109,7 +112,47 @@ function groupAvailableModels(session) {
 
 function deviceInstructions(hasAttachments) {
   const att = hasAttachments ? ' Use session_read_attachment/session_send_attachment for non-image attachments.' : '';
-  return `The project is on a remote device; this host has no project files. Never call built-in local file/shell tools—only use ${MCP_NAME} (${MCP_PREFIX}*) tools with relative paths.${att}`;
+  return `The project is on a remote device; this host has no project files. Never call built-in local file/shell tools—only use ${MCP_NAME} (${MCP_PREFIX}*) tools with relative paths. When waiting on long-running background commands, keep any single schedule timer <= 300 seconds (5 minutes) and re-check progress rather than sleeping silently for longer.${att}`;
+}
+
+export function isScheduleToolUpdate(update) {
+  if (!update || typeof update !== 'object') return false;
+  const name = String(update.name ?? update.toolName ?? '').trim().toLowerCase();
+  if (name === 'schedule') return true;
+  if (typeof update.title === 'string' && /^schedule\b/i.test(update.title.trim())) return true;
+  return false;
+}
+
+export function extractScheduleWaitMs(update, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, maxScheduleIdleMs = DEFAULT_MAX_SCHEDULE_IDLE_MS) {
+  if (!isScheduleToolUpdate(update)) return 0;
+  const bufferMs = Math.min(idleTimeoutMs, 180000);
+  const input = update.args ?? update.rawInput ?? update.input ?? {};
+  const rawSecs = input?.DurationSeconds ?? input?.durationSeconds ?? input?.duration_seconds;
+  const secs = Number(rawSecs);
+  if (Number.isFinite(secs) && secs > 0) {
+    return Math.min(Math.round(secs * 1000) + bufferMs, maxScheduleIdleMs);
+  }
+  if (typeof update.title === 'string') {
+    const m = update.title.match(/(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|m|min|mins|minute|minutes|s|sec|secs|second|seconds)\b/i);
+    if (m) {
+      const value = Number(m[1]);
+      const unit = m[2].toLowerCase();
+      const mult = unit.startsWith('h') ? 3600000 : unit.startsWith('m') ? 60000 : 1000;
+      if (Number.isFinite(value) && value > 0) {
+        return Math.min(Math.round(value * mult) + bufferMs, maxScheduleIdleMs);
+      }
+    }
+  }
+  if (typeof (input?.CronExpression ?? input?.cronExpression) === 'string' && String(input.CronExpression ?? input.cronExpression).trim()) {
+    return Math.min(Math.max(idleTimeoutMs, 20 * 60 * 1000), maxScheduleIdleMs);
+  }
+  return 0;
+}
+
+function formatAntigravityInterruptLabel(error) {
+  if (error === 'ANTIGRAVITY_IDLE_TIMEOUT') return 'Antigravity 回合中断：长时间无响应（ANTIGRAVITY_IDLE_TIMEOUT）';
+  if (error === 'ANTIGRAVITY_MAX_TURN_TIMEOUT') return 'Antigravity 回合中断：达到单回合最大时长上限（ANTIGRAVITY_MAX_TURN_TIMEOUT）';
+  return error ? `Antigravity 回合中断：${error}` : 'Antigravity 回合中断，请查看工具记录后重新发送。';
 }
 
 function describeAttachments(text, atts) {
@@ -351,7 +394,7 @@ async function configureAcpSession(acp, session, { model, effort } = {}) {
 }
 
 export class AntigravityTurns {
-  constructor(host, socketPath, cwd, { bridgePath, nodePath = process.execPath, mcpDir, toolBudget } = {}) {
+  constructor(host, socketPath, cwd, { bridgePath, nodePath = process.execPath, mcpDir, toolBudget, idleTimeoutMs, maxTurnTimeoutMs, maxScheduleIdleMs } = {}) {
     this.host = host;
     this.db = host.store;
     this.socketPath = socketPath;
@@ -360,6 +403,11 @@ export class AntigravityTurns {
     this.nodePath = nodePath;
     this.mcpDir = mcpDir || tmpdir();
     this.toolBudget = resolveToolBudget(toolBudget);
+    this.idleTimeoutMs = Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0 ? idleTimeoutMs : DEFAULT_IDLE_TIMEOUT_MS;
+    this.maxTurnTimeoutMs = Number.isFinite(maxTurnTimeoutMs) && maxTurnTimeoutMs > 0 ? maxTurnTimeoutMs : DEFAULT_MAX_TURN_TIMEOUT_MS;
+    this.maxScheduleIdleMs = Number.isFinite(maxScheduleIdleMs) && maxScheduleIdleMs > 0
+      ? maxScheduleIdleMs
+      : Math.min(this.maxTurnTimeoutMs, DEFAULT_MAX_SCHEDULE_IDLE_MS);
     this.active = new Map();
     this.modelCache = null;
     this.modelCacheAt = 0;
@@ -861,7 +909,7 @@ export class AntigravityTurns {
     socket.on('error', () => {});
     const run = {
       socket, acp: null, sessionId: null, mcpServer: null, queue: Promise.resolve(),
-      tools: new Set(), callSeq: 0, ending: false, prompting: false,
+      tools: new Set(), callSeq: 0, ending: false, prompting: false, timeoutCode: null,
       text: '', thinking: '', usage: null, context: null, model: null,
       pendingQuestion: null, suppressQuestionFallback: false, questionFallbackBuf: '',
       guard: new TurnToolGuard(this.toolBudget, this.db.listTurnCalls(t.id)),
@@ -870,14 +918,34 @@ export class AntigravityTurns {
     const initialModel = (() => { try { return this.host.session(t.sessionId)?.options?.model ?? null; } catch { return null; } })();
     this.host?.emit?.('turn_start', { turnId: t.id, sessionId: t.sessionId, engine: 'antigravity', model: initialModel, startedAt });
     let outcome = 'interrupted';
+    let persistedOutput = false;
     let idleTimer = null;
-    const resetIdle = () => {
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => { run.acp?.close(Error('ANTIGRAVITY_TURN_TIMEOUT')); }, 600000);
+    let idleDeadline = 0;
+    let cancelCloseTimer = null;
+    const triggerTimeout = code => {
+      if (run.timeoutCode || run.ending) return;
+      run.timeoutCode = code;
+      run.ending = true;
+      if (run.acp && run.sessionId && run.prompting) {
+        try { run.acp.notify('session/cancel', { sessionId: run.sessionId }); } catch {}
+        cancelCloseTimer = setTimeout(() => { run.acp?.close(Error(code)); }, 50);
+        cancelCloseTimer.unref?.();
+      } else {
+        run.acp?.close(Error(code));
+      }
     };
+    const armIdle = (waitMs, { preserveLonger = true } = {}) => {
+      const desired = Date.now() + waitMs;
+      const nextDeadline = preserveLonger ? Math.max(idleDeadline, desired) : desired;
+      idleDeadline = nextDeadline;
+      if (idleTimer) clearTimeout(idleTimer);
+      const delayMs = Math.max(1, nextDeadline - Date.now());
+      idleTimer = setTimeout(() => { triggerTimeout('ANTIGRAVITY_IDLE_TIMEOUT'); }, delayMs);
+    };
+    const resetIdle = () => armIdle(this.idleTimeoutMs, { preserveLonger: true });
     run.touch = resetIdle;
     resetIdle();
-    const maxTimer = setTimeout(() => { run.acp?.close(Error('ANTIGRAVITY_TURN_TIMEOUT')); }, 1800000);
+    const maxTimer = setTimeout(() => { triggerTimeout('ANTIGRAVITY_MAX_TURN_TIMEOUT'); }, this.maxTurnTimeoutMs);
     try {
       const [tools] = await Promise.all([this.workspaceTools(t), connected]);
       run.tools = new Set(tools.map(tool => tool.name));
@@ -929,6 +997,13 @@ export class AntigravityTurns {
                 this.host.delta(t.sessionId, { kind: 'text', id: t.id, text: run.questionFallbackBuf });
                 run.questionFallbackBuf = '';
               }
+            }
+          } else if (run.prompting && (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') && isScheduleToolUpdate(u)) {
+            if (u.status === 'completed' || u.status === 'failed' || u.status === 'cancelled') {
+              armIdle(this.idleTimeoutMs, { preserveLonger: false });
+            } else {
+              const waitMs = extractScheduleWaitMs(u, this.idleTimeoutMs, this.maxScheduleIdleMs);
+              if (waitMs > 0) armIdle(waitMs, { preserveLonger: true });
             }
           } else if (run.prompting && u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && u.content.text) {
             if (run.suppressQuestionFallback) {
@@ -1017,6 +1092,7 @@ export class AntigravityTurns {
       }, 0);
       await run.queue;
       if (this.turn(t.id).cancelRequested) throw Error('TURN_STOPPED');
+      if (run.timeoutCode) throw Error(run.timeoutCode);
       if (result?.stopReason && result.stopReason !== 'end_turn') {
         throw Error(`ANTIGRAVITY_STOP:${result.stopReason}`);
       }
@@ -1053,18 +1129,36 @@ export class AntigravityTurns {
           });
         }
         this.save(t.id, { modelFinished: true, durationMs, usage, ...(run.context ? { context: run.context } : {}), model: run.model });
+        persistedOutput = true;
       });
       outcome = 'succeeded';
     } catch (error) {
-      this.save(t.id, {
-        error: String(error.message).slice(0, 280),
-        durationMs: Date.now() - startedAt,
-        ...(run.context ? { context: run.context } : {}),
-        ...(run.model ? { model: run.model } : {}),
+      const cancelRequested = Boolean(this.turn(t.id).cancelRequested);
+      const rawErr = cancelRequested ? 'TURN_STOPPED' : (run.timeoutCode || String(error.message));
+      this.db.tx(() => {
+        if (!persistedOutput) {
+          if (run.thinking.trim()) {
+            this.db.append(t.sessionId, { type: 'thinking', id: randomUUID(), text: run.thinking.trim().slice(0, 6000), engine: 'antigravity' });
+          }
+          if (run.text.trim()) {
+            for (let pos = 0; pos < run.text.length; pos += 16000) {
+              this.db.append(t.sessionId, { type: 'assistant_text', id: t.id + '-partial-' + pos, text: run.text.slice(pos, pos + 16000), engine: 'antigravity' });
+            }
+          }
+          persistedOutput = true;
+        }
+        this.save(t.id, {
+          error: rawErr.slice(0, 280),
+          durationMs: Date.now() - startedAt,
+          circuitBroken: Boolean(run.guard?.circuitBroken),
+          ...(run.context ? { context: run.context } : {}),
+          ...(run.model ? { model: run.model } : {}),
+        });
       });
-      if (this.turn(t.id).cancelRequested) outcome = 'cancelled';
+      if (cancelRequested) outcome = 'cancelled';
     } finally {
       if (idleTimer) clearTimeout(idleTimer);
+      if (cancelCloseTimer) clearTimeout(cancelCloseTimer);
       clearTimeout(maxTimer);
       run.ending = true;
       run.prompting = false;
@@ -1149,8 +1243,8 @@ export class AntigravityTurns {
     this.db.tx(() => {
       if (this.turn(t.id).consumed) return;
       finalized = true;
-      const label = state === 'cancelled' ? '已停止生成。' : (latest.error ? `Antigravity 回合中断：${latest.error}` : 'Antigravity 回合中断，请查看工具记录后重新发送。');
-      this.db.append(t.sessionId, {
+      const label = state === 'cancelled' ? '已停止生成。' : formatAntigravityInterruptLabel(latest.error);
+      const endRow = this.db.append(t.sessionId, {
         type: 'turn_end', turnId: t.id, ok: state === 'succeeded', engine: 'antigravity',
         ...(state === 'succeeded' ? {} : { error: label }),
         ...(latest.durationMs ? { durationMs: latest.durationMs } : {}),
@@ -1159,7 +1253,7 @@ export class AntigravityTurns {
         ...(latest.context ? { context: latest.context } : {}),
         ...(toolCalls ? { toolCalls } : {}),
       });
-      this.save(t.id, { state, done: true, consumed: true });
+      this.save(t.id, { state, done: true, consumed: true, endedSeq: endRow.seq });
       for (const opId of opIds) this.db.deleteRecord('agyResults', opId);
       for (const call of finalCalls) {
         if (call.operationId) this.db.deleteRecord('agyResults', call.operationId);
@@ -1188,6 +1282,7 @@ export class AntigravityTurns {
     await this.host.closeHost(t.id);
     this.host.emit('events', t.sessionId);
     this.host.emit('state');
+    if (finalized) this.host.scheduleAutoResume?.(this.turn(t.id));
   }
 
   async compact(session) {

@@ -1523,15 +1523,16 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
       div.append(icon('compress'), element('span', label));
       output.append(div);
     } else if (event.type === 'turn_notice') {
-      const div = element('div', undefined, 'turn-notice');
+      const isRecovery = event.code === 'auto_resume';
+      const div = element('div', undefined, isRecovery ? 'turn-notice turn-notice-recovery' : 'turn-notice');
       div.setAttribute('role', 'status');
       if (event.code) div.dataset.noticeCode = event.code;
       const body = element('div', undefined, 'turn-notice-body');
       body.append(element('strong', event.title || '回合提示'));
       if (event.detail) body.append(element('span', event.detail));
-      div.append(icon('alert'), body);
+      div.append(icon(isRecovery ? 'refresh' : 'alert'), body);
       const laterRows = rows.slice(i + 1);
-      const hasLaterUserMessage = laterRows.some(r => r?.event?.type === 'user_message');
+      const hasLaterUserMessage = laterRows.some(r => r?.event?.type === 'user_message' || (r?.event?.type === 'turn_notice' && r?.event?.code === 'auto_resume'));
       const hasLaterTurnEnd = laterRows.some(r => r?.event?.type === 'turn_end');
       if (event.canContinue && !hasLaterUserMessage) {
         const btn = element('button', '继续执行', 'secondary turn-continue-btn');

@@ -29,6 +29,8 @@ import {
   normalizeSubmittedAnswers,
 } from './questions.mjs';
 
+const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const DEFAULT_MAX_TURN_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const DEFAULT_MODELS = {
   models: [
@@ -86,6 +88,12 @@ function extractPdfText(filePath) {
 const workspaceNames = new Set(CATALOG.map(tool => tool.name));
 const failure = text => ({ success: false, contentItems: [{ type: 'inputText', text }] });
 const turnScope = t => ({ sessionId: t.sessionId, turnId: t.binding.turnId, turnEpoch: t.binding.turnEpoch });
+
+function formatCodexInterruptLabel(error) {
+  if (error === 'CODEX_IDLE_TIMEOUT') return 'Codex 回合中断：长时间无响应（CODEX_IDLE_TIMEOUT）';
+  if (error === 'CODEX_MAX_TURN_TIMEOUT') return 'Codex 回合中断：达到单回合最大时长上限（CODEX_MAX_TURN_TIMEOUT）';
+  return 'Codex 回合中断，请查看工具记录后重新发送。';
+}
 
 function parseEpochMs(value) {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
@@ -186,12 +194,14 @@ export function normalizeCodexQuota(raw, acct = null) {
 }
 
 export class CodexTurns {
-  constructor(host, socketPath, cwd, { toolBudget } = {}) {
+  constructor(host, socketPath, cwd, { toolBudget, idleTimeoutMs, maxTurnTimeoutMs } = {}) {
     this.host = host;
     this.db = host.store;
     this.socketPath = socketPath;
     this.cwd = cwd;
     this.toolBudget = resolveToolBudget(toolBudget);
+    this.idleTimeoutMs = Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0 ? idleTimeoutMs : DEFAULT_IDLE_TIMEOUT_MS;
+    this.maxTurnTimeoutMs = Number.isFinite(maxTurnTimeoutMs) && maxTurnTimeoutMs > 0 ? maxTurnTimeoutMs : DEFAULT_MAX_TURN_TIMEOUT_MS;
     this.active = new Map();
     this.modelCache = null;
     this.modelCacheAt = 0;
@@ -743,14 +753,14 @@ export class CodexTurns {
     const socket = createConnection(this.socketPath);
     const connected = once(socket, 'connect');
     socket.on('error', () => {});
-    const run = { socket, ready: Promise.withResolvers(), end: Promise.withResolvers(), queue: Promise.resolve(), messages: [], thoughts: [], usage: null, context: null, model: null, tools: new Set(), pendingQuestionId: null, guard: new TurnToolGuard(this.toolBudget, this.db.listTurnCalls(t.id)) };
+    const run = { socket, ready: Promise.withResolvers(), end: Promise.withResolvers(), queue: Promise.resolve(), messages: [], thoughts: [], deltaByItem: new Map(), timeoutCode: null, usage: null, context: null, model: null, tools: new Set(), pendingQuestionId: null, guard: new TurnToolGuard(this.toolBudget, this.db.listTurnCalls(t.id)) };
     run.end.promise.catch(() => {});
     this.active.set(t.id, run);
     const initialModel = (() => { try { return this.host.session(t.sessionId)?.options?.model ?? null; } catch { return null; } })();
     this.host?.emit?.('turn_start', { turnId: t.id, sessionId: t.sessionId, engine: 'codex', model: initialModel, startedAt });
     const app = new CodexAppServer({
       experimentalApi: true, initializeTimeoutMs: 85000, transport: { input: socket, output: socket },
-      onExit: () => run.end.reject(Error('CODEX_DISCONNECTED')),
+      onExit: () => run.end.reject(Error(run.timeoutCode || 'CODEX_DISCONNECTED')),
       onRequest: (method, params) => {
         if (method === 'item/tool/requestUserInput') {
           const work = run.queue.then(() => this.handleRequestUserInput(t, run, params));
@@ -764,22 +774,40 @@ export class CodexTurns {
     });
     run.app = app;
     let idleTimer = null;
+    let interruptCloseTimer = null;
+    const triggerTimeout = code => {
+      if (run.timeoutCode || run.ending) return;
+      run.timeoutCode = code;
+      if (run.turnId) {
+        const settle = () => {
+          if (interruptCloseTimer) { clearTimeout(interruptCloseTimer); interruptCloseTimer = null; }
+          run.end.reject(Error(code));
+        };
+        interruptCloseTimer = setTimeout(settle, 80);
+        interruptCloseTimer.unref?.();
+        run.app.call('turn/interrupt', { threadId: run.threadId, turnId: run.turnId }).then(settle, settle);
+      } else {
+        run.end.reject(Error(code));
+      }
+    };
     const pauseIdle = () => {
       if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
     };
     const resetIdle = () => {
       if (run.pendingQuestionId) return;
       if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => run.end.reject(Error('CODEX_TURN_TIMEOUT')), 600000);
+      idleTimer = setTimeout(() => triggerTimeout('CODEX_IDLE_TIMEOUT'), this.idleTimeoutMs);
     };
     run.touch = resetIdle;
     run.pauseIdle = pauseIdle;
     resetIdle();
-    const maxTimer = setTimeout(() => run.end.reject(Error('CODEX_TURN_TIMEOUT')), 1800000);
+    const maxTimer = setTimeout(() => triggerTimeout('CODEX_MAX_TURN_TIMEOUT'), this.maxTurnTimeoutMs);
     app.onNotification((method, p) => {
       if (p.threadId !== run.threadId || !p.threadId) return;
       resetIdle();
       if (method === 'item/agentMessage/delta' && typeof p.delta === 'string' && p.delta) {
+        const key = String(p.itemId ?? t.id);
+        run.deltaByItem.set(key, (run.deltaByItem.get(key) ?? '') + p.delta);
         this.host.delta(t.sessionId, { kind: 'text', id: p.itemId ?? t.id, text: p.delta });
       }
       if ((method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') && typeof p.delta === 'string' && p.delta) {
@@ -810,12 +838,16 @@ export class CodexTurns {
           typeof p.item.text === 'string' ? p.item.text.trim() : '';
         if (text) run.thoughts.push({ turnId: p.turnId, id: p.item.id, text: text.slice(0, 6000) });
       }
-      if (method === 'item/completed' && p.item?.type === 'agentMessage' && p.item.phase !== 'commentary') {
-        run.messages.push({ turnId: p.turnId, id: p.item.id, text: p.item.text });
+      if (method === 'item/completed' && p.item?.type === 'agentMessage') {
+        if (p.item.id) run.deltaByItem.delete(String(p.item.id));
+        if (p.item.phase !== 'commentary') {
+          run.messages.push({ turnId: p.turnId, id: p.item.id, text: p.item.text });
+        }
       }
       if (method === 'turn/completed') run.end.resolve(p.turn);
     });
     let outcome = 'interrupted';
+    let persistedOutput = false;
     try {
       const [tools] = await Promise.all([this.workspaceTools(t), connected]);
       run.tools = new Set(tools.map(tool => tool.name));
@@ -876,6 +908,7 @@ export class CodexTurns {
       run.ready.resolve(turn.id);
       if (this.turn(t.id).cancelRequested) await this.interrupt(t.id);
       const ended = await run.end.promise;
+      if (run.timeoutCode) throw Error(run.timeoutCode);
       if (ended.id !== turn.id || ended.status !== 'completed') throw Error('CODEX_TURN_INCOMPLETE');
       await run.queue;
       if (this.turn(t.id).cancelRequested) throw Error('TURN_STOPPED');
@@ -894,20 +927,46 @@ export class CodexTurns {
           }
         }
         this.save(t.id, { modelFinished: true, durationMs, usage, ...(run.context ? { context: run.context } : {}), model: run.model });
+        persistedOutput = true;
       });
       outcome = 'succeeded';
     } catch (error) {
+      const cancelRequested = Boolean(this.turn(t.id).cancelRequested);
+      const rawErr = cancelRequested ? 'TURN_STOPPED' : (run.timeoutCode || String(error.message));
       const usage = run.usage ? { inputTokens: run.usage.inputTokens, outputTokens: run.usage.outputTokens, cachedInputTokens: run.usage.cachedInputTokens } : undefined;
-      this.save(t.id, {
-        error: String(error.message).slice(0, 280),
-        durationMs: Date.now() - startedAt,
-        ...(usage ? { usage } : {}),
-        ...(run.context ? { context: run.context } : {}),
-        ...(run.model ? { model: run.model } : {}),
+      this.db.tx(() => {
+        if (!persistedOutput) {
+          const partialThoughts = run.thoughts.filter(th => (!run.turnId || th.turnId === run.turnId) && th.text);
+          for (const th of partialThoughts) {
+            this.db.append(t.sessionId, { type: 'thinking', id: th.id, text: th.text, engine: 'codex' });
+          }
+          const completedMsgs = run.messages.filter(m => (!run.turnId || m.turnId === run.turnId) && typeof m.text === 'string' && m.text.trim());
+          for (const m of completedMsgs) {
+            for (let pos = 0; pos < m.text.length; pos += 16000) {
+              this.db.append(t.sessionId, { type: 'assistant_text', id: m.id + '-partial-' + pos, text: m.text.slice(pos, pos + 16000), engine: 'codex' });
+            }
+          }
+          for (const [itemId, txt] of run.deltaByItem.entries()) {
+            if (!txt || !txt.trim()) continue;
+            for (let pos = 0; pos < txt.length; pos += 16000) {
+              this.db.append(t.sessionId, { type: 'assistant_text', id: itemId + '-partial-' + pos, text: txt.slice(pos, pos + 16000), engine: 'codex' });
+            }
+          }
+          persistedOutput = true;
+        }
+        this.save(t.id, {
+          error: rawErr.slice(0, 280),
+          durationMs: Date.now() - startedAt,
+          circuitBroken: Boolean(run.guard?.circuitBroken),
+          ...(usage ? { usage } : {}),
+          ...(run.context ? { context: run.context } : {}),
+          ...(run.model ? { model: run.model } : {}),
+        });
       });
-      if (this.turn(t.id).cancelRequested) outcome = 'cancelled';
+      if (cancelRequested) outcome = 'cancelled';
     } finally {
       if (idleTimer) clearTimeout(idleTimer);
+      if (interruptCloseTimer) clearTimeout(interruptCloseTimer);
       clearTimeout(maxTimer);
       run.ending = true;
       run.ready.resolve(null);
@@ -991,8 +1050,8 @@ export class CodexTurns {
     this.db.tx(() => {
       if (this.turn(t.id).consumed) return;
       finalized = true;
-      const label = state === 'cancelled' ? '已停止生成。' : 'Codex 回合中断，请查看工具记录后重新发送。';
-      this.db.append(t.sessionId, {
+      const label = state === 'cancelled' ? '已停止生成。' : formatCodexInterruptLabel(latest.error);
+      const endRow = this.db.append(t.sessionId, {
         type: 'turn_end', turnId: t.id, ok: state === 'succeeded', engine: 'codex',
         ...(state === 'succeeded' ? {} : { error: label }),
         ...(latest.durationMs ? { durationMs: latest.durationMs } : {}),
@@ -1001,7 +1060,7 @@ export class CodexTurns {
         ...(latest.context ? { context: latest.context } : {}),
         ...(toolCalls ? { toolCalls } : {}),
       });
-      this.save(t.id, { state, done: true, consumed: true });
+      this.save(t.id, { state, done: true, consumed: true, endedSeq: endRow.seq });
       for (const opId of opIds) this.db.deleteRecord('codexResults', opId);
       for (const call of finalCalls) {
         if (call.operationId) this.db.deleteRecord('codexResults', call.operationId);
@@ -1030,6 +1089,7 @@ export class CodexTurns {
     await this.host.closeHost(t.id);
     this.host.emit('events', t.sessionId);
     this.host.emit('state');
+    if (finalized) this.host.scheduleAutoResume?.(this.turn(t.id));
   }
 
   async compact(session) {

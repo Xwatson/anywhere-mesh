@@ -484,9 +484,11 @@ input:focus-visible, select:focus-visible { border-color: var(--accent); box-sha
 .context-compacted { display: flex; align-items: center; justify-content: center; gap: 6px; margin: 4px 0; padding: 5px 12px; border-radius: 999px; background: var(--bubble); border: 1px solid var(--soft-line); color: var(--muted); font-size: 12px; width: fit-content; justify-self: center; }
 .context-compacted .icon { width: 13px; height: 13px; color: var(--accent); }
 .turn-notice { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 10px; background: var(--warning-bg); border: 1px solid color-mix(in srgb, var(--warning) 28%, transparent); color: var(--warning); font-size: 12.5px; line-height: 1.5; }
+.turn-notice.turn-notice-recovery { background: var(--accent-fill); border-color: color-mix(in srgb, var(--accent) 32%, transparent); color: var(--accent); }
 .turn-notice .icon { flex: none; width: 16px; height: 16px; }
 .turn-notice-body { display: grid; gap: 2px; flex: 1 1 auto; min-width: 0; }
 .turn-notice-body strong { font-weight: 600; color: var(--warning); }
+.turn-notice.turn-notice-recovery .turn-notice-body strong { color: var(--accent); }
 .turn-notice-body span { color: var(--text); font-size: 12px; }
 .turn-continue-btn { flex: none; min-height: 30px; padding: 4px 11px; font-size: 12px; border-radius: 8px; white-space: nowrap; }
 .thinking-step { color: var(--muted); font-size: 12.5px; }

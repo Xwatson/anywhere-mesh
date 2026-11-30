@@ -48,6 +48,36 @@ function createDirectWorkspaceClient(executor, { waitMs = 0 } = {}) {
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const sanitizeFileName = name => basename(String(name || 'file')).replace(/[\x00-\x1f/\\<>:"|?*]/g, '_').trim().slice(0, 120) || 'file';
 
+const AUTO_RESUME_ERRORS = new Set([
+  'ANTIGRAVITY_IDLE_TIMEOUT',
+  'ANTIGRAVITY_MAX_TURN_TIMEOUT',
+  'CODEX_IDLE_TIMEOUT',
+  'CODEX_MAX_TURN_TIMEOUT',
+]);
+const DEFAULT_AUTO_RESUME = Object.freeze({ enabled: true, maxAttempts: 2, delayMs: 800 });
+
+function resolveAutoResumeConfig(raw) {
+  if (raw === false) return { enabled: false, maxAttempts: 0, delayMs: 0 };
+  const cfg = raw && typeof raw === 'object' ? raw : {};
+  const enabled = cfg.enabled !== false;
+  const maxAttempts = Number.isInteger(cfg.maxAttempts) && cfg.maxAttempts >= 0 ? cfg.maxAttempts : DEFAULT_AUTO_RESUME.maxAttempts;
+  const delayMs = Number.isFinite(cfg.delayMs) && cfg.delayMs >= 0 ? cfg.delayMs : DEFAULT_AUTO_RESUME.delayMs;
+  return { enabled, maxAttempts, delayMs };
+}
+
+function timeoutReasonLabel(code) {
+  if (code === 'ANTIGRAVITY_IDLE_TIMEOUT' || code === 'CODEX_IDLE_TIMEOUT') return '长时间无响应超时';
+  if (code === 'ANTIGRAVITY_MAX_TURN_TIMEOUT' || code === 'CODEX_MAX_TURN_TIMEOUT') return '达到单回合最大时长上限';
+  return '超时';
+}
+
+function buildAutoResumePrompt(code, attempt, maxAttempts) {
+  return (
+    `[系统自动恢复通知 · 第 ${attempt}/${maxAttempts} 次] 上一回合因${timeoutReasonLabel(code)}（${code}）中断，服务端已自动恢复继续本次任务。` +
+    '请先核对已有文件变更、工具记录和后台任务状态（如有后台任务请先查看其输出），不要重复执行已完成的步骤，直接从中断处继续完成剩余任务。'
+  );
+}
+
 export class SessionHost extends EventEmitter {
   constructor(config) {
     super(); this.config = config; this.store = new SessionStore(config.stateDir + '/history.sqlite');
@@ -58,6 +88,9 @@ export class SessionHost extends EventEmitter {
     this.compacting = new Set();
     this.workspaceLocks = config.workspaceLocks ?? new Map();
     this.projectDocInflight = new Map();
+    this.autoResume = resolveAutoResumeConfig(config.autoResume);
+    this.autoResuming = new Set();
+    this.closeController = new AbortController();
   }
   withWorkspaceLock(workspaceId, fn) {
     const prev = this.workspaceLocks.get(workspaceId) ?? Promise.resolve();
@@ -839,5 +872,166 @@ export class SessionHost extends EventEmitter {
     }
     return result;
   }
-  async close(){this.closing=true;clearInterval(this.timer);for(const id of [...this.queued])this.launchLimiter?.cancel(id);if(this.ownsLimiter)this.launchLimiter?.close();await this.codex?.close();await this.antigravity?.close();await Promise.allSettled([...this.work]);for(const id of [...this.hosts.keys()])await this.closeHost(id);this.store.close();}
+  scheduleAutoResume(turn) {
+    if (!turn || this.closing || !this.autoResume.enabled || this.autoResume.maxAttempts <= 0) return;
+    if (turn.state !== 'interrupted' || turn.cancelRequested || turn.circuitBroken || turn.autoResumeHandled) return;
+    if (!AUTO_RESUME_ERRORS.has(turn.error)) return;
+    if (turn.engine !== 'antigravity' && turn.engine !== 'codex') return;
+    if (turn.engine === 'antigravity' && !this.antigravity) return;
+    if (turn.engine === 'codex' && !this.codex) return;
+    if (this.autoResuming.has(turn.id)) return;
+    this.autoResuming.add(turn.id);
+
+    const prevAttempts = Number.isInteger(turn.autoResumeAttempt) && turn.autoResumeAttempt >= 0 ? turn.autoResumeAttempt : 0;
+    const maxAttempts = this.autoResume.maxAttempts;
+
+    const appendNoticeAndMarkHandled = (notice) => {
+      let emitted = false;
+      this.store.tx(() => {
+        const latestTurn = this.store.get('turns', turn.id);
+        if (!latestTurn || latestTurn.autoResumeHandled || latestTurn.cancelRequested) return;
+        let curSession;
+        try { curSession = this.session(turn.sessionId); } catch { return; }
+        if (curSession.activeTurnId) return;
+        if (latestTurn.endedSeq != null && curSession.lastSeq !== latestTurn.endedSeq) return;
+        this.store.put('turns', turn.id, { ...latestTurn, autoResumeHandled: true });
+        this.store.append(curSession.id, { type: 'turn_notice', engine: turn.engine, ...notice });
+        emitted = true;
+      });
+      if (emitted) {
+        this.emit('events', turn.sessionId);
+        this.emit('state');
+      }
+    };
+
+    this.track((async () => {
+      try {
+        if (prevAttempts >= maxAttempts) {
+          appendNoticeAndMarkHandled({
+            code: 'auto_resume_exhausted',
+            title: `自动恢复已达上限（已自动续跑 ${maxAttempts} 次）`,
+            detail: `连续因${timeoutReasonLabel(turn.error)}中断已达自动恢复上限，请核对后台任务与进度后决定是否继续。`,
+            canContinue: true,
+            continuePrompt: '请先检查已有文件变更和后台任务状态，不要重复已完成步骤，从上次中断处继续完成剩余任务。',
+          });
+          return;
+        }
+        if (this.autoResume.delayMs > 0) {
+          try {
+            await delay(this.autoResume.delayMs, undefined, { signal: this.closeController.signal });
+          } catch {
+            return;
+          }
+        }
+        if (this.closing) return;
+        let s;
+        let w;
+        try {
+          s = this.session(turn.sessionId);
+          w = this.workspace(s.workspaceId);
+        } catch {
+          return;
+        }
+        if (s.activeTurnId) return;
+        if (turn.endedSeq != null && s.lastSeq !== turn.endedSeq) return;
+
+        let remote;
+        try {
+          remote = await this.broker(w, 'workspace');
+        } catch {
+          appendNoticeAndMarkHandled({
+            code: 'auto_resume_skipped',
+            title: '检测到超时中断，设备暂不可用未自动恢复',
+            detail: '校验工作区状态失败，请在设备在线后手动点击继续执行。',
+            canContinue: true,
+            continuePrompt: '请先检查已有文件变更和后台任务状态，不要重复已完成步骤，从上次中断处继续完成剩余任务。',
+          });
+          return;
+        }
+        if (this.closing) return;
+        if (this.config.requireDeviceBinding && (remote.grant.accountId !== s.accountId ||
+            remote.grant.deviceId !== s.deviceId || remote.grant.workspaceId !== s.workspaceId)) {
+          return;
+        }
+        const hasUnknown = Array.isArray(remote.unknownOperations) ? remote.unknownOperations.length > 0 : Boolean(remote.blockers?.length);
+        const modeOk = ['read', 'edit', 'execute'].includes(remote.grant?.mode);
+        if (!remote.confirmed || hasUnknown || !modeOk) {
+          appendNoticeAndMarkHandled({
+            code: 'auto_resume_skipped',
+            title: hasUnknown ? '检测到超时中断，存在待核对操作未自动恢复' : '检测到超时中断，设备暂不可用未自动恢复',
+            detail: hasUnknown
+              ? '当前项目存在未确认的未知操作，为避免重复副作用已跳过自动续跑，请先核对后再继续。'
+              : (!modeOk ? '当前项目权限已撤销，已跳过自动续跑。' : '目标设备暂未就绪，请在恢复在线后手动继续。'),
+            canContinue: !hasUnknown && modeOk,
+            continuePrompt: '请先检查已有文件变更和后台任务状态，不要重复已完成步骤，从上次中断处继续完成剩余任务。',
+          });
+          return;
+        }
+        try {
+          this.store.ensureCapacity(1024 * 1024);
+        } catch {
+          return;
+        }
+        if (this.store.all('turns').length >= 2000) return;
+
+        const nextAttempt = prevAttempts + 1;
+        const binding = Object.fromEntries(['accountId', 'deviceId', 'workspaceId', 'grantVersion'].map(k => [k, remote.grant[k]]));
+        const nextTurn = this.store.tx(() => {
+          const latestTurn = this.store.get('turns', turn.id);
+          if (!latestTurn || latestTurn.autoResumeHandled || latestTurn.cancelRequested) return null;
+          const curSession = this.session(s.id);
+          if (curSession.activeTurnId) return null;
+          if (latestTurn.endedSeq != null && curSession.lastSeq !== latestTurn.endedSeq) return null;
+
+          const nextTurnId = randomUUID();
+          this.store.put('turns', turn.id, { ...latestTurn, autoResumeHandled: true, autoResumedTurnId: nextTurnId });
+          this.store.append(s.id, {
+            type: 'turn_notice',
+            code: 'auto_resume',
+            engine: turn.engine,
+            attempt: nextAttempt,
+            maxAttempts,
+            reason: turn.error,
+            fromTurnId: turn.id,
+            toTurnId: nextTurnId,
+            title: `中断后系统已自动恢复继续（第 ${nextAttempt}/${maxAttempts} 次）`,
+            detail: `上一回合因${timeoutReasonLabel(turn.error)}中断，服务端已自动发起续跑（先核对后台任务与已有进度）。`,
+            canContinue: false,
+          });
+          const latestSession = this.session(s.id);
+          const created = {
+            id: nextTurnId,
+            sessionId: s.id,
+            workspaceId: w.id,
+            createdAt: Date.now(),
+            state: 'preparing',
+            done: false,
+            consumed: false,
+            engine: turn.engine,
+            text: buildAutoResumePrompt(turn.error, nextAttempt, maxAttempts),
+            attachments: [],
+            calls: [],
+            autoResume: true,
+            autoResumeAttempt: nextAttempt,
+            autoResumeRootTurnId: turn.autoResumeRootTurnId ?? turn.id,
+            autoResumeFromTurnId: turn.id,
+            historyBefore: latestSession.lastSeq,
+            binding: { ...binding, sessionId: s.id, turnId: nextTurnId, turnEpoch: 1 },
+          };
+          latestSession.activeTurnId = nextTurnId;
+          this.store.put('sessions', s.id, latestSession);
+          this.store.put('turns', nextTurnId, created);
+          return created;
+        });
+
+        if (!nextTurn || this.closing) return;
+        this.emit('events', s.id);
+        this.emit('state');
+        this.scheduleAiTurn(nextTurn);
+      } finally {
+        this.autoResuming.delete(turn.id);
+      }
+    })());
+  }
+  async close(){this.closing=true;this.closeController.abort();clearInterval(this.timer);for(const id of [...this.queued])this.launchLimiter?.cancel(id);if(this.ownsLimiter)this.launchLimiter?.close();await this.codex?.close();await this.antigravity?.close();await Promise.allSettled([...this.work]);for(const id of [...this.hosts.keys()])await this.closeHost(id);this.store.close();}
 }

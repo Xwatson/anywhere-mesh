@@ -459,6 +459,20 @@ test('renderThread renders turn_notice banner with latest-only continue button a
     ], { isWeb: true, hasActiveTurn: true });
     const activeBtn = container.querySelectorAll(n => n.className.includes('turn-continue-btn'))[0];
     assert.equal(activeBtn.disabled, true);
+
+    // Auto-resume notice renders recovery variant with refresh icon, no continue button, and supersedes older continue buttons
+    renderThread(container, [
+      { seq: 1, event: { type: 'user_message', text: '长任务' } },
+      { seq: 2, event: { type: 'turn_notice', code: 'tool_limit', title: '旧提示', detail: '旧详情', canContinue: true } },
+      { seq: 3, event: { type: 'turn_end', ok: false, error: 'Antigravity 回合中断：长时间无响应（ANTIGRAVITY_IDLE_TIMEOUT）' } },
+      { seq: 4, event: { type: 'turn_notice', code: 'auto_resume', title: '中断后系统已自动恢复继续（第 1/2 次）', detail: '服务端已自动发起续跑。', canContinue: false } },
+    ], { isWeb: true, hasActiveTurn: true });
+    const recoveryNotices = container.querySelectorAll(n => n.className.includes('turn-notice-recovery'));
+    assert.equal(recoveryNotices.length, 1);
+    assert.equal(recoveryNotices[0].dataset.noticeCode, 'auto_resume');
+    const iconUses = recoveryNotices[0].querySelectorAll(n => n.localName === 'use');
+    assert.equal(iconUses[0].attributes.href, '#i-refresh');
+    assert.equal(container.querySelectorAll(n => n.className.includes('turn-continue-btn')).length, 0);
   } finally {
     globalThis.document = prevDoc;
   }
