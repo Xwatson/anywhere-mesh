@@ -40,15 +40,16 @@ function readInstalledVersion(dir) {
   return app.getVersion();
 }
 
-function isMacBundleWritable(bundleDir, appDirPath) {
-  if (!bundleDir || !appDirPath || bundleDir.includes('/AppTranslocation/')) return false;
+function macInstallBlockReason(bundleDir, appDirPath) {
+  if (!bundleDir || !appDirPath) return 'DEV_MODE';
+  if (bundleDir.includes('/AppTranslocation/')) return 'MACOS_TRANSLOCATED';
   try {
     accessSync(appDirPath, constants.W_OK);
     accessSync(resolve(appDirPath, '..'), constants.W_OK);
     accessSync(resolve(bundleDir, 'Contents/Info.plist'), constants.W_OK);
-    return true;
+    return null;
   } catch {
-    return false;
+    return 'MACOS_READONLY';
   }
 }
 
@@ -88,7 +89,7 @@ function request(method, params) {
   const id = nextId++;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => { pending.delete(id); reject(Error('DESKTOP_REQUEST_TIMEOUT')); }, standaloneDevice && (method === 'login' || method === 'state') ? 65000 : 40000);
-    pending.set(id, { resolve, reject, timer });
+    pending.set(id, { method, resolve, reject, timer });
     child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
   });
 }
@@ -182,6 +183,10 @@ if (single) app.whenReady().then(async () => {
     if (!msg.id) return;
     const waiter = pending.get(msg.id); if (!waiter) return;
     pending.delete(msg.id); clearTimeout(waiter.timer);
+    if (!msg.error && waiter.method === 'state' && msg.value && typeof msg.value === 'object') {
+      if (typeof msg.value.serverUrl === 'string') updater?.setBaseUrl(msg.value.serverUrl);
+      if (typeof msg.value.appVersion === 'string') updater?.notifyServerVersion(msg.value.appVersion);
+    }
     msg.error ? waiter.reject(Error(msg.error)) : waiter.resolve(msg.value);
   });
   if (windowsDevice || linuxDesktop || installedMac) {
@@ -191,9 +196,11 @@ if (single) app.whenReady().then(async () => {
       : (installedWindows || installedLinux) ? resolve(process.resourcesPath, '..') : null;
     const relaunchExe = installedWindows ? process.execPath :
       installedLinux ? resolve(process.resourcesPath, '../bin/anywhere-mesh') : process.execPath;
+    const macBlockReason = installedMac ? macInstallBlockReason(macBundleDir, packageRootDir) : null;
     const canInstall = installedWindows || installedLinux ||
-      (installedMac && isMacBundleWritable(macBundleDir, packageRootDir)) ||
+      (installedMac && !macBlockReason) ||
       process.env.ANYWHERE_MESH_UPDATE_ALLOW_DEV === '1';
+    const canInstallReason = canInstall ? null : (macBlockReason || 'DEV_MODE');
     updater = new DesktopUpdater({
       dataRoot,
       appDir: packageRootDir,
@@ -201,6 +208,7 @@ if (single) app.whenReady().then(async () => {
       nodeBin: backend,
       relaunchExe,
       canInstall,
+      canInstallReason,
       getExtraPids: () => (child?.pid ? [child.pid] : []),
       onStateChange: snap => {
         if (win && !win.isDestroyed()) {
@@ -293,6 +301,7 @@ if (single) app.whenReady().then(async () => {
     win.show();
   });
   win.on('focus', () => updater?.onWindowFocus());
+  win.on('restore', () => updater?.onWindowFocus());
   win.on('closed', () => {
     win = null;
     void builtinBrowser?.dispose?.().catch(() => {});
@@ -301,6 +310,7 @@ if (single) app.whenReady().then(async () => {
     powerMonitor.on('resume', () => {
       if (!stopping && !childExited) void request('reconnect', {}).catch(() => {});
       if (win && !win.isDestroyed()) win.webContents.send('desktop:event', { type: 'system_resume', payload: {} });
+      updater?.onSystemResume();
     });
   }
   await win.loadURL('anywhere-desktop://app/index.html');

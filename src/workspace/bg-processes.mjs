@@ -10,15 +10,19 @@ const MAX_RECORDS = 16;
 const MAX_OUTPUT_BYTES = 65536;
 const MAX_TTL_MS = 30 * 60 * 1000;
 
-function killProcessTree(pid, isWin = process.platform === 'win32') {
-  if (!pid) return;
+function killProcessTree(pid, isWin = process.platform === 'win32', onDone = null) {
+  if (!pid) {
+    onDone?.();
+    return;
+  }
   if (isWin) {
     try {
-      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, () => {});
-    } catch {}
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, () => { onDone?.(); });
+    } catch { onDone?.(); }
   } else {
     try { process.kill(-pid, 'SIGKILL'); } catch {}
     try { process.kill(pid, 'SIGKILL'); } catch {}
+    onDone?.();
   }
 }
 
@@ -261,8 +265,11 @@ export class BackgroundProcessManager {
   async stop({ processId }) {
     const entry = this.get(processId);
     if (entry.running) {
-      killProcessTree(entry.pid, this.isWin);
-      try { entry.child.kill('SIGKILL'); } catch {}
+      killProcessTree(entry.pid, this.isWin, () => {
+        if (entry.running) {
+          try { entry.child.kill('SIGKILL'); } catch {}
+        }
+      });
       await new Promise(resolve => {
         if (!entry.running) { resolve(); return; }
         let settled = false;

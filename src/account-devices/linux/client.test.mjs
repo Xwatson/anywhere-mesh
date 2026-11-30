@@ -15,6 +15,8 @@ import {
   parseDiskutilVolumeUuid,
   resolveMacVolumeUuid,
 } from '../linux-workspace.mjs';
+import { hash } from '../../execution/protocol.mjs';
+import { normalize } from '../../workspace/catalog.mjs';
 
 function makeCert(dir) {
   const certPath = join(dir, 'cert.pem');
@@ -290,4 +292,88 @@ test('LinuxClient auto-migrates legacy macOS st.dev:st.ino records after APFS re
 
   // Replaced directory (inode mismatch) is still rejected on registerWorkspace
   await assert.rejects(client.registerWorkspace(replacedRepo), /WORKSPACE_ROOT_CHANGED/);
+});
+
+test('linuxWorkspace.getRunningBgProcesses and DeviceClient.localState track local bg processes and clean up on disconnect', async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'anywhere-linux-bg-state-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = join(dir, 'data');
+  const defaultProj = join(root, 'project');
+  const stateDir = join(root, 'state');
+  mkdirSync(defaultProj, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  const { certPath } = makeCert(dir);
+
+  const ws = linuxWorkspace();
+  const client = new LinuxClient(
+    { name: 'Linux BG Test', url: 'https://mesh.example.com', ca: certPath, stateDir, projects: [{ label: 'Default', path: defaultProj }] },
+    ws,
+    { peer: { child: null, stop: async () => {} }, privatePaths: [root] },
+  );
+  t.after(async () => { await client.disconnect(false); });
+
+  const deviceId = randomUUID();
+  const wsDefaultId = randomUUID();
+  const localDefaultId = client.profile.projects[0].localId;
+  const signed = {
+    token: 'tok-test',
+    deviceId,
+    user: { id: 8, username: 'xingxing' },
+    projects: [
+      { id: wsDefaultId, deviceId, localId: localDefaultId, label: 'Default', mode: 'execute', ready: true },
+    ],
+  };
+  client.signed = signed;
+  client.attachProjects(signed, false);
+  const local = client.local(wsDefaultId);
+  client.setMode(local, 'execute');
+
+  assert.deepEqual(ws.getRunningBgProcesses(), []);
+  const beforeView = client.localState({ deviceId, projects: signed.projects.map(p => ({ ...p })) });
+  assert.deepEqual(beforeView.localBgProcesses, []);
+  assert.equal(beforeView.localRunningOps, undefined);
+
+  const makeEnv = reqBody => {
+    const req = {
+      scope: { accountId: String(signed.user.id), deviceId, workspaceId: wsDefaultId, grantVersion: local.agent.grant.grantVersion, sessionId: 's1', turnId: randomUUID(), turnEpoch: 1 },
+      toolCallId: randomUUID(),
+      ...reqBody,
+      expiresAt: Date.now() + 20000,
+    };
+    return { operationId: randomUUID(), requestHash: hash(req), request: req };
+  };
+
+  const bgEnv = makeEnv(normalize('workspace_bg_start', { command: 'echo BG_TEST_UP; sleep 60', waitMs: 300 }));
+  local.agent.start(bgEnv);
+  let bgOp;
+  for (let i = 0; i < 100; i++) {
+    bgOp = local.agent.journal.get('ops', bgEnv.operationId);
+    if (bgOp.state === 'succeeded' || bgOp.state === 'failed') break;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.equal(bgOp.state, 'succeeded');
+  const bgInfo = JSON.parse(bgOp.result.tool.response.content[0].text);
+  assert.equal(bgInfo.running, true);
+
+  // Start a foreground run op so localRunningOps > 0 is also exercised
+  const runEnv = makeEnv(normalize('workspace_run', { command: 'sleep 5' }));
+  local.agent.start(runEnv);
+  for (let i = 0; i < 40 && local.agent.children.size === 0; i++) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(local.agent.children.size, 1);
+
+  const duringView = client.localState({ deviceId, projects: signed.projects.map(p => ({ ...p })) });
+  assert.equal(duringView.localRunningOps, 1);
+  assert.equal(duringView.localBgProcesses.length, 1);
+  assert.equal(duringView.localBgProcesses[0].workspaceId, wsDefaultId);
+  assert.equal(duringView.localBgProcesses[0].workspaceLabel, 'Default');
+  assert.equal(duringView.localBgProcesses[0].pid, bgInfo.pid);
+  assert.match(duringView.localBgProcesses[0].command, /sleep 60/);
+
+  await client.disconnect(false);
+  assert.deepEqual(ws.getRunningBgProcesses(), []);
+  let alive = true;
+  try { process.kill(bgInfo.pid, 0); } catch { alive = false; }
+  assert.equal(alive, false, 'disconnect/onClose must terminate local background processes');
 });

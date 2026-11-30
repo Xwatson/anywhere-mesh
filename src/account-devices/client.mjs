@@ -158,9 +158,10 @@ function installation(cfg, identifyRoot, canMigrateRoot) {
   return { file, secret: identity.secret, projects };
 }
 export class DeviceClient {
-  constructor(cfg, { identifyRoot = rootInfo, canMigrateRoot = null, launcher = makeLauncher, modes, sandbox, getSandbox, onGrantChange, onClose, browserManager = null, loginProtection, onStream, timing } = {}) {
+  constructor(cfg, { identifyRoot = rootInfo, canMigrateRoot = null, launcher = makeLauncher, modes, sandbox, getSandbox, onGrantChange, onClose, getRunningBgProcesses = null, browserManager = null, loginProtection, onStream, timing } = {}) {
     this.cfg = cfg; this.identifyRoot = identifyRoot; this.canMigrateRoot = canMigrateRoot; this.launcher = launcher; this.modes = modes;
     this.sandbox = sandbox; this.getSandbox = getSandbox; this.onGrantChange = onGrantChange; this.onClose = onClose;
+    this.getRunningBgProcesses = getRunningBgProcesses;
     this.browserManager = browserManager;
     this.onStream = onStream;
     this.timing = { ...DEFAULT_TIMING, ...(timing ?? {}) };
@@ -360,7 +361,7 @@ export class DeviceClient {
         },
         launcher: (op, g) => { if (this.identifyRoot(root.path) !== root.inode) throw Error('WORKSPACE_ROOT_CHANGED'); return launch(op, g); },
       });
-      const local = { agent, store, id: mapped.id, localId: root.localId, path: root.path, available };
+      const local = { agent, store, id: mapped.id, localId: root.localId, path: root.path, label: root.label, stateDir, available };
       if (freshLogin) this.setMode(local, 'revoked');
       this.locals.set(mapped.id, local);
       agent.on('changed', () => local.rpc?.notify('changed', {}));
@@ -817,6 +818,20 @@ export class DeviceClient {
         }
       }
     }
+    const localBgProcesses = [];
+    let localRunningOps = 0;
+    for (const local of this.locals.values()) {
+      localRunningOps += local.agent?.children?.size ?? 0;
+      if (this.getRunningBgProcesses && local.stateDir) {
+        for (const proc of this.getRunningBgProcesses(local.stateDir)) {
+          localBgProcesses.push({
+            workspaceId: local.id,
+            workspaceLabel: local.label || '',
+            ...proc,
+          });
+        }
+      }
+    }
     return {
       ...state,
       localName: this.cfg.name,
@@ -824,6 +839,8 @@ export class DeviceClient {
       ...(clientVersion ? { clientVersion } : {}),
       ...(this.cfg.workspacePicker ? { workspacePicker: true } : {}),
       ...(this.browserManager ? { localBrowser: this.browserManager.publicState() } : {}),
+      ...(this.getRunningBgProcesses ? { localBgProcesses } : {}),
+      ...(localRunningOps > 0 ? { localRunningOps } : {}),
     };
   }
   enqueue(work) {

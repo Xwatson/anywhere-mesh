@@ -6,6 +6,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_UPDATE_PUBLIC_KEY,
@@ -660,4 +661,478 @@ test('macOS updater targets darwin-arm64/x64, places backup & runner node outsid
   assert.equal(job.backupDir, join(dataRoot, 'updates/app.prev'));
   assert.equal(job.backupDir.startsWith(bundleDir), false);
   assert.equal(job.installDir, bundleDir);
+});
+
+test('notifyServerVersion bypasses focus cooldown, deduplicates hints, and replays pre-init hint', async t => {
+  const { publicKey, privateKey } = makeKeyPair();
+  const runtimeAbi = 'e45.3.3-n24.21.0-et2.6.4-test';
+  const platformKey = `${process.platform}-${process.arch}`;
+  const bundleBytes = createTarGz([
+    { name: 'package.json', content: JSON.stringify({ name: 'anywhere-mesh', version: '0.5.9', runtimeAbi, main: 'src/desktop/main.cjs' }) },
+    { name: 'src/desktop/main.cjs', content: '// v0.5.9\n' },
+  ]);
+  const bundleSha = sha256(bundleBytes);
+  const makeSignedManifest = version => signManifest({
+    schemaVersion: 1,
+    channel: 'stable',
+    version,
+    publishedAt: '2026-11-30T12:00:00Z',
+    notes: `release ${version}`,
+    targets: {
+      [platformKey]: {
+        bundle: { url: `/updates/app-${version}.tar.gz`, sha256: bundleSha, size: bundleBytes.length, runtimeAbi },
+      },
+    },
+  }, privateKey);
+
+  let activeManifest = makeSignedManifest('0.5.8');
+  let manifestRequests = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/updates/manifest.json') {
+      manifestRequests += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(activeManifest));
+      return;
+    }
+    if (req.url === '/updates/app-0.5.9.tar.gz') {
+      res.writeHead(200, { 'Content-Type': 'application/gzip', 'Content-Length': bundleBytes.length });
+      res.end(bundleBytes);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const dir = mkdtempSync(join(tmpdir(), 'anywhere-hint-upd-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const appDir = join(dir, 'app');
+  mkdirSync(join(appDir, 'src/desktop'), { recursive: true });
+  writeFileSync(join(appDir, 'package.json'), JSON.stringify({ name: 'anywhere-mesh', version: '0.5.8', runtimeAbi, main: 'src/desktop/main.cjs' }));
+  writeFileSync(join(appDir, 'src/desktop/main.cjs'), '// v0.5.8\n');
+
+  const updater = new DesktopUpdater({
+    dataRoot: join(dir, 'data'),
+    appDir,
+    nodeBin: process.execPath,
+    relaunchExe: process.execPath,
+    canInstall: true,
+    updateBaseUrl: baseUrl,
+    publicKeyPem: publicKey,
+    allowHttpLocalhost: true,
+    initialDelayMs: 60000,
+    checkIntervalMs: 60000,
+    focusMinGapMs: 30 * 60 * 1000,
+    serverHintCooldownMs: 120,
+  });
+  t.after(() => updater.dispose());
+
+  await updater.init();
+  await updater.check({ manual: false });
+  assert.equal(manifestRequests, 1);
+  assert.equal(updater.status, 'up-to-date');
+
+  // Focus check is throttled for 30m; equal server hint is ignored
+  updater.onWindowFocus();
+  assert.equal(updater.notifyServerVersion('0.5.8'), false);
+  assert.equal(manifestRequests, 1);
+
+  // Newer server hint triggers immediate check even right after a check
+  assert.equal(updater.notifyServerVersion('0.5.9'), true);
+  for (let i = 0; i < 40 && manifestRequests < 2; i++) {
+    await new Promise(r => setTimeout(r, 15));
+  }
+  while (updater.checkInFlight) await updater.checkInFlight;
+  assert.equal(manifestRequests, 2);
+
+  // Within serverHintCooldownMs, repeated hint for same version is throttled
+  assert.equal(updater.notifyServerVersion('0.5.9'), false);
+  assert.equal(manifestRequests, 2);
+
+  // Once cooldown expires and manifest is updated, hint detects and auto-downloads 0.5.9
+  await new Promise(r => setTimeout(r, 140));
+  activeManifest = makeSignedManifest('0.5.9');
+  assert.equal(updater.notifyServerVersion('0.5.9'), true);
+  for (let i = 0; i < 60 && updater.status !== 'ready'; i++) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.equal(manifestRequests, 3);
+  assert.equal(updater.status, 'ready');
+  assert.equal(updater.snapshot().update.version, '0.5.9');
+  assert.equal(updater.notifyServerVersion('0.5.9'), false);
+
+  // Pre-init server version hint is queued and replayed once init() completes
+  const preUpdater = new DesktopUpdater({
+    dataRoot: join(dir, 'data-pre'),
+    appDir,
+    nodeBin: process.execPath,
+    relaunchExe: process.execPath,
+    canInstall: true,
+    updateBaseUrl: baseUrl,
+    publicKeyPem: publicKey,
+    allowHttpLocalhost: true,
+    initialDelayMs: 60000,
+    checkIntervalMs: 60000,
+  });
+  t.after(() => preUpdater.dispose());
+  assert.equal(preUpdater.notifyServerVersion('0.5.9'), false);
+  await preUpdater.init();
+  for (let i = 0; i < 60 && preUpdater.status !== 'ready'; i++) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.equal(manifestRequests, 4);
+  assert.equal(preUpdater.status, 'ready');
+  assert.equal(preUpdater.snapshot().update.version, '0.5.9');
+});
+
+test('onSystemResume triggers delayed check when resumeMinGapMs elapsed', async t => {
+  const { publicKey, privateKey } = makeKeyPair();
+  const runtimeAbi = 'e45.3.3-n24.21.0-et2.6.4-test';
+  const platformKey = `${process.platform}-${process.arch}`;
+  const signedManifest = signManifest({
+    schemaVersion: 1,
+    channel: 'stable',
+    version: '0.5.9',
+    publishedAt: '2026-11-30T12:00:00Z',
+    notes: 'resume check',
+    targets: {
+      [platformKey]: {
+        bundle: { url: '/updates/app-0.5.9.tar.gz', sha256: 'a'.repeat(64), size: 1234, runtimeAbi },
+      },
+    },
+  }, privateKey);
+
+  let manifestRequests = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/updates/manifest.json') {
+      manifestRequests += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(signedManifest));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const dir = mkdtempSync(join(tmpdir(), 'anywhere-resume-upd-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const appDir = join(dir, 'app');
+  mkdirSync(appDir, { recursive: true });
+  writeFileSync(join(appDir, 'package.json'), JSON.stringify({ name: 'anywhere-mesh', version: '0.5.8', runtimeAbi, main: 'src/desktop/main.cjs' }));
+
+  const updater = new DesktopUpdater({
+    dataRoot: join(dir, 'data'),
+    appDir,
+    nodeBin: process.execPath,
+    relaunchExe: process.execPath,
+    canInstall: false,
+    updateBaseUrl: baseUrl,
+    publicKeyPem: publicKey,
+    allowHttpLocalhost: true,
+    initialDelayMs: 60000,
+    checkIntervalMs: 60000,
+    resumeMinGapMs: 100,
+    resumeDelayMs: 30,
+  });
+  t.after(() => updater.dispose());
+
+  await updater.init();
+  updater.persisted.lastCheckedAt = Date.now();
+  updater.onSystemResume();
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(manifestRequests, 0);
+
+  await new Promise(r => setTimeout(r, 60));
+  updater.onSystemResume();
+  for (let i = 0; i < 40 && updater.status !== 'available'; i++) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  assert.equal(manifestRequests, 1);
+  assert.equal(updater.status, 'available');
+  assert.equal(updater.snapshot().update.version, '0.5.9');
+});
+
+test('background check failure retries with backoff up to maxBgRetries and recovers', async t => {
+  const { publicKey, privateKey } = makeKeyPair();
+  const runtimeAbi = 'e45.3.3-n24.21.0-et2.6.4-test';
+  const platformKey = `${process.platform}-${process.arch}`;
+  const signedManifest = signManifest({
+    schemaVersion: 1,
+    channel: 'stable',
+    version: '0.5.9',
+    publishedAt: '2026-11-30T12:00:00Z',
+    notes: 'retry recovery',
+    targets: {
+      [platformKey]: {
+        bundle: { url: '/updates/app-0.5.9.tar.gz', sha256: 'b'.repeat(64), size: 1234, runtimeAbi },
+      },
+    },
+  }, privateKey);
+
+  let manifestRequests = 0;
+  let succeedAfter = 2;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/updates/manifest.json') {
+      manifestRequests += 1;
+      if (manifestRequests <= succeedAfter) {
+        res.writeHead(503);
+        res.end('unavailable');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(signedManifest));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const dir = mkdtempSync(join(tmpdir(), 'anywhere-retry-upd-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const appDir = join(dir, 'app');
+  mkdirSync(appDir, { recursive: true });
+  writeFileSync(join(appDir, 'package.json'), JSON.stringify({ name: 'anywhere-mesh', version: '0.5.8', runtimeAbi, main: 'src/desktop/main.cjs' }));
+
+  const updater = new DesktopUpdater({
+    dataRoot: join(dir, 'data'),
+    appDir,
+    nodeBin: process.execPath,
+    relaunchExe: process.execPath,
+    canInstall: false,
+    updateBaseUrl: baseUrl,
+    publicKeyPem: publicKey,
+    allowHttpLocalhost: true,
+    initialDelayMs: 60000,
+    checkIntervalMs: 60000,
+    retryDelayMs: 30,
+    maxBgRetries: 2,
+  });
+  t.after(() => updater.dispose());
+
+  await updater.init();
+  await updater.check({ manual: false });
+  assert.equal(manifestRequests, 1);
+  assert.equal(updater.status, 'idle');
+  assert.equal(updater.error, 'UPDATE_HTTP_503');
+  assert.equal(updater.bgRetryCount, 1);
+
+  for (let i = 0; i < 40 && updater.status !== 'available'; i++) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.equal(manifestRequests, 3);
+  assert.equal(updater.status, 'available');
+  assert.equal(updater.bgRetryCount, 0);
+  assert.equal(updater.snapshot().update.version, '0.5.9');
+
+  // Verify retries stop after maxBgRetries when server stays unhealthy
+  succeedAfter = 999;
+  manifestRequests = 0;
+  const bounded = new DesktopUpdater({
+    dataRoot: join(dir, 'data-bounded'),
+    appDir,
+    nodeBin: process.execPath,
+    relaunchExe: process.execPath,
+    canInstall: false,
+    updateBaseUrl: baseUrl,
+    publicKeyPem: publicKey,
+    allowHttpLocalhost: true,
+    initialDelayMs: 60000,
+    checkIntervalMs: 60000,
+    retryDelayMs: 25,
+    maxBgRetries: 2,
+  });
+  t.after(() => bounded.dispose());
+  await bounded.init();
+  await bounded.check({ manual: false });
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(manifestRequests, 3);
+  assert.equal(bounded.bgRetryCount, 2);
+});
+
+test('markBootHealthy called before init() is applied once init() completes', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'anywhere-prehealthy-upd-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dataRoot = join(dir, 'data');
+  const appDir = join(dir, 'app');
+  const backupDir = appDir + '.prev';
+  mkdirSync(appDir, { recursive: true });
+  mkdirSync(backupDir, { recursive: true });
+  writeFileSync(join(appDir, 'package.json'), JSON.stringify({ name: 'anywhere-mesh', version: '0.5.9', main: 'src/desktop/main.cjs' }));
+  writeFileSync(join(backupDir, 'package.json'), JSON.stringify({ name: 'anywhere-mesh', version: '0.5.8', main: 'src/desktop/main.cjs' }));
+
+  const stateFile = join(dataRoot, 'updates', 'state.json');
+  const st = loadUpdateState(stateFile);
+  st.appliedAttempt = {
+    fromVersion: '0.5.8',
+    toVersion: '0.5.9',
+    mode: 'bundle',
+    appDir,
+    backupDir,
+    appliedAt: Date.now(),
+    bootCount: 1,
+  };
+  saveUpdateState(stateFile, st);
+
+  const updater = new DesktopUpdater({
+    dataRoot,
+    appDir,
+    nodeBin: process.execPath,
+    relaunchExe: process.execPath,
+    canInstall: true,
+    initialDelayMs: 60000,
+    checkIntervalMs: 60000,
+  });
+  t.after(() => updater.dispose());
+
+  updater.markBootHealthy();
+  assert.equal(updater.bootHealthyPending, true);
+  assert.equal(existsSync(backupDir), true);
+
+  const snap = await updater.init();
+  assert.equal(updater.bootHealthyPending, false);
+  assert.equal(existsSync(backupDir), false);
+  assert.equal(snap.justUpdatedFrom, '0.5.8');
+  assert.equal(loadUpdateState(stateFile).appliedAttempt, null);
+});
+
+test('snapshot exposes canInstallReason for macOS translocation, readonly, dev mode, and installable builds', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'anywhere-reason-upd-'));
+  const appDir = join(dir, 'app');
+  mkdirSync(appDir, { recursive: true });
+  writeFileSync(join(appDir, 'package.json'), JSON.stringify({ name: 'anywhere-mesh', version: '0.5.9', main: 'src/desktop/main.cjs' }));
+
+  try {
+    const installable = new DesktopUpdater({
+      dataRoot: join(dir, 'd1'),
+      appDir,
+      nodeBin: process.execPath,
+      relaunchExe: process.execPath,
+      canInstall: true,
+    });
+    assert.equal(installable.snapshot().canInstall, true);
+    assert.equal(installable.snapshot().canInstallReason, null);
+    installable.dispose();
+
+    const devMode = new DesktopUpdater({
+      dataRoot: join(dir, 'd2'),
+      appDir,
+      nodeBin: process.execPath,
+      relaunchExe: process.execPath,
+      canInstall: false,
+    });
+    assert.equal(devMode.snapshot().canInstall, false);
+    assert.equal(devMode.snapshot().canInstallReason, 'DEV_MODE');
+    devMode.dispose();
+
+    const translocated = new DesktopUpdater({
+      dataRoot: join(dir, 'd3'),
+      appDir,
+      nodeBin: process.execPath,
+      relaunchExe: process.execPath,
+      canInstall: false,
+      canInstallReason: 'MACOS_TRANSLOCATED',
+    });
+    assert.equal(translocated.snapshot().canInstall, false);
+    assert.equal(translocated.snapshot().canInstallReason, 'MACOS_TRANSLOCATED');
+    translocated.dispose();
+
+    const readonly = new DesktopUpdater({
+      dataRoot: join(dir, 'd4'),
+      appDir,
+      nodeBin: process.execPath,
+      relaunchExe: process.execPath,
+      canInstall: false,
+      canInstallReason: 'MACOS_READONLY',
+    });
+    assert.equal(readonly.snapshot().canInstall, false);
+    assert.equal(readonly.snapshot().canInstallReason, 'MACOS_READONLY');
+    readonly.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('UI localUpdateImpact ignores remote machine active turns and warns non-blockingly about local tasks & bg processes', () => {
+  const appPath = resolve(repoRoot, 'src/account-devices/ui/app.js');
+  const appSrc = readFileSync(appPath, 'utf8');
+  const start = appSrc.indexOf('function localUpdateImpact()');
+  const end = appSrc.indexOf('function formatUpdateTime(ts)');
+  assert.ok(start > 0 && end > start, 'localUpdateImpact block must exist in ui/app.js');
+  const snippet = appSrc.slice(start, end) + '\n;({ localUpdateImpact, formatLocalUpdateWarning });';
+
+  const evalImpact = (state, native = {}) => {
+    const ctx = vm.createContext({ native, state });
+    const fns = vm.runInContext(snippet, ctx);
+    const impact = fns.localUpdateImpact();
+    return { impact, warning: fns.formatLocalUpdateWarning(impact) };
+  };
+
+  const localDev = 'dev-local';
+  const remoteDev = 'dev-remote';
+  const projects = [
+    { id: 'ws-local', deviceId: localDev, label: 'Local App' },
+    { id: 'ws-remote', deviceId: remoteDev, label: 'Remote Server' },
+  ];
+
+  // 1. Remote machine has activeTurn, local machine is idle -> no warning
+  const remoteOnly = evalImpact({
+    deviceId: localDev,
+    projects,
+    sessions: [{ id: 's-r', workspaceId: 'ws-remote', activeTurn: { id: 't1' } }],
+    localBgProcesses: [],
+  });
+  assert.equal(remoteOnly.impact.hasLocalTurn, false);
+  assert.equal(remoteOnly.impact.hasAny, false);
+  assert.equal(remoteOnly.warning, '');
+
+  // 2. Local machine has activeTurn -> warns about interrupting local task
+  const localTurnOnly = evalImpact({
+    deviceId: localDev,
+    projects,
+    sessions: [
+      { id: 's-r', workspaceId: 'ws-remote', activeTurn: { id: 't1' } },
+      { id: 's-l', workspaceId: 'ws-local', activeTurn: { id: 't2' } },
+    ],
+    localBgProcesses: [],
+  });
+  assert.equal(localTurnOnly.impact.hasLocalTurn, true);
+  assert.equal(localTurnOnly.impact.localTurnCount, 1);
+  assert.match(localTurnOnly.warning, /本机.*1 个.*AI 任务/);
+
+  // 3. Local machine has localRunningOps > 0 without synced activeTurn -> still warns
+  const localOpsOnly = evalImpact({
+    deviceId: localDev,
+    projects,
+    sessions: [],
+    localRunningOps: 1,
+    localBgProcesses: [],
+  });
+  assert.equal(localOpsOnly.impact.hasLocalTurn, true);
+  assert.match(localOpsOnly.warning, /本机.*AI 任务/);
+
+  // 4. Remote activeTurn + local bg processes -> non-blocking warning about closing bg services
+  const bgOnly = evalImpact({
+    deviceId: localDev,
+    projects,
+    sessions: [{ id: 's-r', workspaceId: 'ws-remote', activeTurn: { id: 't1' } }],
+    localBgProcesses: [
+      { workspaceId: 'ws-local', processId: 'bg-1', command: 'npm run dev -- --port 5173' },
+      { workspaceId: 'ws-local', processId: 'bg-2', command: 'python3 -m http.server 8000' },
+      { workspaceId: 'ws-local', processId: 'bg-3', command: 'vite preview' },
+    ],
+  });
+  assert.equal(bgOnly.impact.hasLocalTurn, false);
+  assert.equal(bgOnly.impact.hasAny, true);
+  assert.match(bgOnly.warning, /3 个由 AnywhereMesh 启动的后台进程.*等 3 个.*会一并关闭这些后台服务/);
+
+  // 5. Confirm button stays non-blocking in renderUpdateDialog
+  assert.match(appSrc, /installBtn\.disabled = updateActionBusy \|\| isInstalling;/);
 });

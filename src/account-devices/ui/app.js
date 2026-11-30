@@ -353,8 +353,45 @@ async function triggerPwaInstall() {
   openInstallGuide();
 }
 
-function hasActiveTurn() {
-  return Boolean(state?.sessions?.some(s => s.activeTurn));
+function localUpdateImpact() {
+  const localIds = new Set(
+    (native && state?.deviceId && Array.isArray(state?.projects))
+      ? state.projects.filter(p => p.deviceId === state.deviceId).map(p => p.id)
+      : []
+  );
+  const localTurns = Array.isArray(state?.sessions)
+    ? state.sessions.filter(s => Boolean(s?.activeTurn) && localIds.has(s.workspaceId)).length
+    : 0;
+  const localOps = Number.isInteger(state?.localRunningOps) && state.localRunningOps > 0
+    ? state.localRunningOps
+    : 0;
+  const bgProcs = Array.isArray(state?.localBgProcesses) ? state.localBgProcesses : [];
+  return {
+    hasLocalTurn: localTurns > 0 || localOps > 0,
+    localTurnCount: localTurns,
+    localOpsCount: localOps,
+    bgProcs,
+    hasAny: localTurns > 0 || localOps > 0 || bgProcs.length > 0,
+  };
+}
+function formatBgProcPreview(bgProcs) {
+  const names = bgProcs.slice(0, 2).map(p => {
+    const cmd = String(p?.command || p?.processId || '后台进程').replace(/\s+/g, ' ').trim();
+    return cmd.length > 36 ? cmd.slice(0, 35) + '…' : cmd;
+  });
+  return bgProcs.length > 2 ? `${names.join('、')} 等 ${bgProcs.length} 个` : names.join('、');
+}
+function formatLocalUpdateWarning(impact) {
+  if (!impact?.hasAny) return '';
+  const bgCount = impact.bgProcs.length;
+  const preview = bgCount > 0 ? formatBgProcPreview(impact.bgProcs) : '';
+  if (impact.hasLocalTurn && bgCount > 0) {
+    return `本机当前有正在执行的 AI 任务，且有 ${bgCount} 个由 AnywhereMesh 启动的后台进程正在运行（${preview}）。点击「立即重启并更新」将中断本机任务并关闭这些后台服务；建议等待完成后再重启，或先选择「退出时更新」。`;
+  }
+  if (impact.hasLocalTurn) {
+    return `本机当前仍有${impact.localTurnCount > 0 ? ' ' + impact.localTurnCount + ' 个' : ''}正在执行的 AI 任务。点击「立即重启并更新」将中断本机执行中的操作；建议等待完成后再重启，或先选择「退出时更新」。`;
+  }
+  return `本机当前有 ${bgCount} 个由 AnywhereMesh 启动的后台进程正在运行（${preview}）。点击「立即重启并更新」会一并关闭这些后台服务并完成更新，也可先选择「退出时更新」。`;
 }
 function formatUpdateTime(ts) {
   if (!Number.isFinite(ts) || ts <= 0) return '';
@@ -394,7 +431,7 @@ function triggerUpdateRestart(fromQuickButton = false) {
     openUpdateDialog(false);
     return;
   }
-  if (fromQuickButton && hasActiveTurn()) {
+  if (fromQuickButton && localUpdateImpact().hasAny) {
     openUpdateDialog(false);
     return;
   }
@@ -600,7 +637,10 @@ function renderUpdateDialog() {
     $('update-progress-fill').style.width = pct + '%';
   }
 
-  activeWarn.hidden = !(st.status === 'ready' && hasActiveTurn());
+  const localImpact = st.status === 'ready' ? localUpdateImpact() : null;
+  const warnText = localImpact?.hasAny ? formatLocalUpdateWarning(localImpact) : '';
+  activeWarn.textContent = warnText;
+  activeWarn.hidden = !warnText;
 
   let alertText = '';
   if (st.error) {
@@ -610,7 +650,13 @@ function renderUpdateDialog() {
   } else if (upd?.blockedByFailure) {
     alertText = `版本 ${ver} 此前多次安装未成功，已暂停自动下载；如已修复，可点击「立即下载」手动重试。`;
   } else if (upd && !st.canInstall) {
-    alertText = '当前为开发源码运行模式，可查看新版本信息，不支持自动覆盖安装。';
+    if (st.canInstallReason === 'MACOS_TRANSLOCATED') {
+      alertText = '当前应用正从系统临时隔离目录（AppTranslocation）运行，无法自动更新；请将 AnywhereMesh.app 拖入「应用程序」文件夹后重新打开。';
+    } else if (st.canInstallReason === 'MACOS_READONLY') {
+      alertText = '当前 AnywhereMesh.app 所在目录没有写入权限，无法自动覆盖更新；请将其移至当前用户可写的应用程序目录后重试。';
+    } else {
+      alertText = '当前为开发源码运行模式，可查看新版本信息，不支持自动覆盖安装。';
+    }
   }
   errBox.textContent = alertText;
   errBox.hidden = !alertText;

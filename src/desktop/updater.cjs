@@ -5,8 +5,13 @@ const { basename, dirname, join, resolve } = require('node:path');
 const { pathToFileURL } = require('node:url');
 
 const CHECK_INITIAL_DELAY_MS = 12 * 1000;
-const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
-const CHECK_FOCUS_MIN_GAP_MS = 30 * 60 * 1000;
+const CHECK_INTERVAL_MS = 30 * 60 * 1000;
+const CHECK_FOCUS_MIN_GAP_MS = 5 * 60 * 1000;
+const CHECK_RESUME_MIN_GAP_MS = 60 * 1000;
+const CHECK_RESUME_DELAY_MS = 5 * 1000;
+const CHECK_SERVER_HINT_COOLDOWN_MS = 2 * 60 * 1000;
+const CHECK_RETRY_DELAY_MS = 60 * 1000;
+const CHECK_MAX_BG_RETRIES = 2;
 
 let corePromise = null;
 function loadCore() {
@@ -114,6 +119,15 @@ class DesktopUpdater {
     this.relaunchExe = opts.relaunchExe;
     this.relaunchArgs = opts.relaunchArgs || [];
     this.canInstall = Boolean(opts.canInstall);
+    this.canInstallReason = this.canInstall ? null : (opts.canInstallReason || 'DEV_MODE');
+    this.initialDelayMs = Number.isFinite(opts.initialDelayMs) ? opts.initialDelayMs : CHECK_INITIAL_DELAY_MS;
+    this.checkIntervalMs = Number.isFinite(opts.checkIntervalMs) ? opts.checkIntervalMs : CHECK_INTERVAL_MS;
+    this.focusMinGapMs = Number.isFinite(opts.focusMinGapMs) ? opts.focusMinGapMs : CHECK_FOCUS_MIN_GAP_MS;
+    this.resumeMinGapMs = Number.isFinite(opts.resumeMinGapMs) ? opts.resumeMinGapMs : CHECK_RESUME_MIN_GAP_MS;
+    this.resumeDelayMs = Number.isFinite(opts.resumeDelayMs) ? opts.resumeDelayMs : CHECK_RESUME_DELAY_MS;
+    this.serverHintCooldownMs = Number.isFinite(opts.serverHintCooldownMs) ? opts.serverHintCooldownMs : CHECK_SERVER_HINT_COOLDOWN_MS;
+    this.retryDelayMs = Number.isFinite(opts.retryDelayMs) ? opts.retryDelayMs : CHECK_RETRY_DELAY_MS;
+    this.maxBgRetries = Number.isInteger(opts.maxBgRetries) && opts.maxBgRetries >= 0 ? opts.maxBgRetries : CHECK_MAX_BG_RETRIES;
     this.platform = opts.platform || process.platform;
     this.arch = opts.arch || process.arch;
     const savedServer = readJsonSafe(join(this.dataRoot, 'server.json'))?.serverUrl;
@@ -148,94 +162,180 @@ class DesktopUpdater {
     this.quitJob = null;
     this.initialTimer = null;
     this.intervalTimer = null;
+    this.retryTimer = null;
+    this.initPromise = null;
+    this.bootHealthyPending = false;
+    this.pendingServerHint = null;
+    this.serverHintChecked = new Map();
+    this.bgRetryCount = 0;
     this.destroyed = false;
   }
 
   async init() {
-    const core = await loadCore();
-    this.core = core;
-    if (!this.publicKeyPem) this.publicKeyPem = core.DEFAULT_UPDATE_PUBLIC_KEY;
-    this.persisted = core.loadUpdateState(this.stateFile);
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = (async () => {
+      const core = await loadCore();
+      this.core = core;
+      if (!this.publicKeyPem) this.publicKeyPem = core.DEFAULT_UPDATE_PUBLIC_KEY;
+      this.persisted = core.loadUpdateState(this.stateFile);
 
-    const pending = this.persisted.pendingInstall;
-    if (pending && pending.version && core.isValidSemver(pending.version) && core.isValidSemver(this.currentVersion)) {
-      if (core.compareVersions(pending.version, this.currentVersion) > 0 && pending.filePath && existsSync(pending.filePath)) {
-        try {
-          const sha = await core.computeFileSha256(pending.filePath);
-          if (sha === pending.sha256) {
-            this.selected = {
-              version: pending.version,
-              publishedAt: pending.publishedAt ?? null,
-              notes: pending.notes ?? '',
-              channel: pending.channel ?? 'stable',
-              mode: pending.mode,
-              kind: pending.kind,
-              artifact: {
-                url: pending.url || '',
-                sha256: pending.sha256,
-                size: pending.size || 0,
-              },
-              blockedByFailure: false,
-            };
-            this.status = 'ready';
-            this.progress = { downloadedBytes: pending.size || 0, totalBytes: pending.size || 0, percent: 100, speedBps: 0 };
-          } else {
+      const pending = this.persisted.pendingInstall;
+      if (pending && pending.version && core.isValidSemver(pending.version) && core.isValidSemver(this.currentVersion)) {
+        if (core.compareVersions(pending.version, this.currentVersion) > 0 && pending.filePath && existsSync(pending.filePath)) {
+          try {
+            const sha = await core.computeFileSha256(pending.filePath);
+            if (sha === pending.sha256) {
+              this.selected = {
+                version: pending.version,
+                publishedAt: pending.publishedAt ?? null,
+                notes: pending.notes ?? '',
+                channel: pending.channel ?? 'stable',
+                mode: pending.mode,
+                kind: pending.kind,
+                artifact: {
+                  url: pending.url || '',
+                  sha256: pending.sha256,
+                  size: pending.size || 0,
+                },
+                blockedByFailure: false,
+              };
+              this.status = 'ready';
+              this.progress = { downloadedBytes: pending.size || 0, totalBytes: pending.size || 0, percent: 100, speedBps: 0 };
+            } else {
+              this.persisted.pendingInstall = null;
+              this.savePersisted();
+            }
+          } catch {
             this.persisted.pendingInstall = null;
             this.savePersisted();
           }
-        } catch {
+        } else {
           this.persisted.pendingInstall = null;
           this.savePersisted();
         }
-      } else {
-        this.persisted.pendingInstall = null;
+      }
+
+      if (this.persisted.lastUpdatedTo?.version === this.currentVersion && !this.persisted.lastUpdatedTo.seen) {
+        this.justUpdatedFrom = this.persisted.lastUpdatedTo.fromVersion || null;
+        this.persisted.lastUpdatedTo = { ...this.persisted.lastUpdatedTo, seen: true };
         this.savePersisted();
       }
-    }
+      if (this.persisted.lastRollback?.version && !this.persisted.lastRollback.seen) {
+        this.rolledBackVersion = this.persisted.lastRollback.version;
+        this.persisted.lastRollback = { ...this.persisted.lastRollback, seen: true };
+        this.savePersisted();
+      }
 
-    if (this.persisted.lastUpdatedTo?.version === this.currentVersion && !this.persisted.lastUpdatedTo.seen) {
-      this.justUpdatedFrom = this.persisted.lastUpdatedTo.fromVersion || null;
-      this.persisted.lastUpdatedTo = { ...this.persisted.lastUpdatedTo, seen: true };
-      this.savePersisted();
-    }
-    if (this.persisted.lastRollback?.version && !this.persisted.lastRollback.seen) {
-      this.rolledBackVersion = this.persisted.lastRollback.version;
-      this.persisted.lastRollback = { ...this.persisted.lastRollback, seen: true };
-      this.savePersisted();
-    }
+      if (this.bootHealthyPending) {
+        this.markBootHealthy();
+      }
 
-    this.scheduleTimers();
-    this.emit();
-    return this.snapshot();
+      this.scheduleTimers();
+      this.emit();
+      if (this.pendingServerHint) {
+        const hinted = this.pendingServerHint;
+        this.pendingServerHint = null;
+        this.notifyServerVersion(hinted);
+      }
+      return this.snapshot();
+    })().catch(err => {
+      this.initPromise = null;
+      throw err;
+    });
+    return this.initPromise;
   }
 
   scheduleTimers() {
     clearTimeout(this.initialTimer);
     clearInterval(this.intervalTimer);
-    if (this.destroyed || !this.persisted?.autoCheck) return;
+    if (this.destroyed || !this.persisted?.autoCheck) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      return;
+    }
     this.initialTimer = setTimeout(() => {
       if (!this.destroyed && this.persisted?.autoCheck) {
         void this.check({ manual: false }).catch(() => {});
       }
-    }, CHECK_INITIAL_DELAY_MS);
+    }, this.initialDelayMs);
+    this.initialTimer.unref?.();
     this.intervalTimer = setInterval(() => {
       if (!this.destroyed && this.persisted?.autoCheck) {
         void this.check({ manual: false }).catch(() => {});
       }
-    }, CHECK_INTERVAL_MS);
+    }, this.checkIntervalMs);
+    this.intervalTimer.unref?.();
   }
 
   onWindowFocus() {
     if (this.destroyed || !this.persisted?.autoCheck) return;
     if (this.status === 'downloading' || this.status === 'ready' || this.status === 'installing') return;
     const last = this.persisted.lastCheckedAt ?? 0;
-    if (Date.now() - last >= CHECK_FOCUS_MIN_GAP_MS) {
+    if (Date.now() - last >= this.focusMinGapMs) {
       void this.check({ manual: false }).catch(() => {});
     }
   }
 
+  onSystemResume() {
+    if (this.destroyed || !this.persisted?.autoCheck) return;
+    if (this.status === 'downloading' || this.status === 'ready' || this.status === 'installing') return;
+    const last = this.persisted.lastCheckedAt ?? 0;
+    if (Date.now() - last >= this.resumeMinGapMs) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        if (!this.destroyed && this.persisted?.autoCheck && !this.checkInFlight && !this.downloadInFlight) {
+          void this.check({ manual: false }).catch(() => {});
+        }
+      }, this.resumeDelayMs);
+      this.retryTimer.unref?.();
+    }
+  }
+
+  notifyServerVersion(serverVersion) {
+    if (this.destroyed || typeof serverVersion !== 'string') return false;
+    const trimmed = serverVersion.trim();
+    if (!trimmed) return false;
+    if (!this.core || !this.persisted) {
+      this.pendingServerHint = trimmed;
+      return false;
+    }
+    if (!this.persisted.autoCheck || !this.updateBaseUrl || this.checkInFlight || this.downloadInFlight || this.status === 'installing') {
+      return false;
+    }
+    if (!this.core.isValidSemver(trimmed) || !this.core.isValidSemver(this.currentVersion)) {
+      return false;
+    }
+    if (this.core.compareVersions(trimmed, this.currentVersion) <= 0) {
+      return false;
+    }
+    if (
+      this.selected?.version &&
+      this.core.isValidSemver(this.selected.version) &&
+      this.core.compareVersions(this.selected.version, trimmed) >= 0 &&
+      (this.status === 'ready' || this.status === 'available')
+    ) {
+      return false;
+    }
+    const lastHintAt = this.serverHintChecked.get(trimmed) ?? 0;
+    if (Date.now() - lastHintAt < this.serverHintCooldownMs) {
+      return false;
+    }
+    if (this.serverHintChecked.size >= 16) {
+      const oldest = this.serverHintChecked.keys().next().value;
+      if (oldest !== undefined) this.serverHintChecked.delete(oldest);
+    }
+    this.serverHintChecked.set(trimmed, Date.now());
+    void this.check({ manual: false }).catch(() => {});
+    return true;
+  }
+
   markBootHealthy() {
-    if (!this.persisted || !this.core) return;
+    if (!this.persisted || !this.core) {
+      this.bootHealthyPending = true;
+      return;
+    }
+    this.bootHealthyPending = false;
     const attempt = this.persisted.appliedAttempt;
     if (!attempt) return;
 
@@ -283,6 +383,7 @@ class DesktopUpdater {
     return {
       supported: true,
       canInstall: this.canInstall,
+      canInstallReason: this.canInstall ? null : this.canInstallReason,
       platform: `${this.platform}-${this.arch}`,
       currentVersion: this.currentVersion,
       runtimeAbi: this.runtimeAbi,
@@ -341,6 +442,11 @@ class DesktopUpdater {
 
     this.checkInFlight = (async () => {
       const prevStatus = this.status;
+      if (manual) {
+        this.bgRetryCount = 0;
+        clearTimeout(this.retryTimer);
+        this.retryTimer = null;
+      }
       if (manual || (prevStatus !== 'ready' && prevStatus !== 'installing')) {
         this.status = 'checking';
         this.error = null;
@@ -351,6 +457,9 @@ class DesktopUpdater {
           publicKeyPem: this.publicKeyPem,
           allowHttpLocalhost: this.allowHttpLocalhost,
         });
+        this.bgRetryCount = 0;
+        clearTimeout(this.retryTimer);
+        this.retryTimer = null;
         this.persisted.lastCheckedAt = Date.now();
         this.savePersisted();
 
@@ -407,6 +516,17 @@ class DesktopUpdater {
           this.error = code;
         }
         this.emit();
+        if (!manual && !this.destroyed && this.persisted?.autoCheck && this.bgRetryCount < this.maxBgRetries) {
+          this.bgRetryCount += 1;
+          clearTimeout(this.retryTimer);
+          this.retryTimer = setTimeout(() => {
+            this.retryTimer = null;
+            if (!this.destroyed && this.persisted?.autoCheck && !this.checkInFlight && !this.downloadInFlight) {
+              void this.check({ manual: false }).catch(() => {});
+            }
+          }, this.retryDelayMs * this.bgRetryCount);
+          this.retryTimer.unref?.();
+        }
         return this.snapshot();
       }
     })().finally(() => { this.checkInFlight = null; });
@@ -614,6 +734,8 @@ class DesktopUpdater {
     this.destroyed = true;
     clearTimeout(this.initialTimer);
     clearInterval(this.intervalTimer);
+    clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     if (this.downloadAbort) this.downloadAbort.abort();
   }
 }

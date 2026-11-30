@@ -701,6 +701,21 @@ export function linuxWorkspace({ browserManager = null } = {}) {
       if (stateDir) await bgByWorkspace.get(stateDir)?.stopAll();
       else await Promise.allSettled([...bgByWorkspace.values()].map(m => m.stopAll()));
     },
+    getRunningBgProcesses(stateDir) {
+      const listFor = mgr => mgr.list().filter(p => p.running).map(p => ({
+        processId: p.processId,
+        pid: p.pid,
+        command: p.command,
+        startedAt: p.startedAt,
+      }));
+      if (stateDir) {
+        const mgr = bgByWorkspace.get(stateDir);
+        return mgr ? listFor(mgr) : [];
+      }
+      const out = [];
+      for (const mgr of bgByWorkspace.values()) out.push(...listFor(mgr));
+      return out;
+    },
     launcher,
   };
 }
