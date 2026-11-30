@@ -29,7 +29,46 @@ export function icon(name) {
 // Construct text nodes even when model output or a file contains HTML.
 const ALERT_LABELS = { NOTE: '说明', TIP: '提示', IMPORTANT: '重要', WARNING: '注意', CAUTION: '警告' };
 
-function parseFileUrl(rawUrl) {
+const SERVER_PLACEHOLDER_ROOTS = [
+  '/var/lib/anywhere-wan-agy',
+  '/var/lib/anywhere-wan-codex',
+];
+
+function stripServerPlaceholderRoot(rawPath) {
+  const path = String(rawPath || '').replace(/\\/g, '/');
+  for (const root of SERVER_PLACEHOLDER_ROOTS) {
+    if (path === root || path === root + '/') return { path: '.', stripped: true };
+    if (path.startsWith(root + '/')) {
+      const rel = path.slice(root.length + 1).replace(/^\/+/, '');
+      return { path: rel || '.', stripped: true };
+    }
+  }
+  return { path: rawPath, stripped: false };
+}
+
+function resolveWorkspacePath(relPath, workspaceRoot) {
+  const root = typeof workspaceRoot === 'string' ? workspaceRoot.trim() : '';
+  if (!root || !relPath) return relPath;
+  if (
+    relPath.startsWith('/') ||
+    relPath.startsWith('\\') ||
+    relPath.startsWith('#') ||
+    /^[A-Za-z]:[\\/]/.test(relPath) ||
+    /^[a-z][a-z0-9+.-]*:/i.test(relPath)
+  ) {
+    return relPath;
+  }
+  const cleaned = relPath.replace(/^(?:\.\/)+/, '').replace(/\\/g, '/');
+  if (!cleaned || cleaned === '.') return root;
+  const parts = cleaned.split('/').filter(Boolean);
+  if (parts.includes('..')) return relPath;
+  const winStyle = /^[A-Za-z]:[\\/]/.test(root) || root.includes('\\');
+  const sep = winStyle ? '\\' : '/';
+  const base = root.replace(/[\\/]+$/, '');
+  return base + sep + parts.join(sep);
+}
+
+function parseFileUrl(rawUrl, ctx = null) {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== 'file:') return null;
@@ -37,10 +76,47 @@ function parseFileUrl(rawUrl) {
     if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1);
     const hashMatch = (u.hash || '').match(/^#L(\d+)(?:-L?(\d+))?$/i);
     const lineRange = hashMatch ? (hashMatch[2] ? `${hashMatch[1]}-${hashMatch[2]}` : hashMatch[1]) : '';
-    return { path: path || rawUrl, lineRange };
+    const hostOk = !u.hostname || u.hostname.toLowerCase() === 'localhost';
+    const { path: strippedPath, stripped } = hostOk ? stripServerPlaceholderRoot(path) : { path, stripped: false };
+    const finalPath = stripped
+      ? resolveWorkspacePath(strippedPath, ctx?.workspaceRoot)
+      : (strippedPath || rawUrl);
+    return { path: finalPath, lineRange, stripped, rawUrl: stripped ? '' : rawUrl };
   } catch {
     return null;
   }
+}
+
+function parseRelativeFileTarget(rawTarget, ctx = null) {
+  if (/^conversation:\/\//i.test(rawTarget) || rawTarget.startsWith('#')) {
+    return { path: rawTarget, lineRange: '', stripped: false, rawUrl: '' };
+  }
+  const hashIdx = rawTarget.indexOf('#');
+  let pathPart = rawTarget;
+  let lineRange = '';
+  if (hashIdx > 0) {
+    const hashMatch = rawTarget.slice(hashIdx).match(/^#L(\d+)(?:-L?(\d+))?$/i);
+    if (hashMatch) {
+      pathPart = rawTarget.slice(0, hashIdx);
+      lineRange = hashMatch[2] ? `${hashMatch[1]}-${hashMatch[2]}` : hashMatch[1];
+    }
+  }
+  let decoded = pathPart;
+  try { decoded = decodeURIComponent(pathPart); } catch {}
+  const { path: strippedPath, stripped } = stripServerPlaceholderRoot(decoded);
+  const finalPath = resolveWorkspacePath(strippedPath, ctx?.workspaceRoot);
+  return { path: finalPath, lineRange, stripped, rawUrl: '' };
+}
+
+function cleanPlaceholderLabel(label) {
+  const trimmed = String(label || '').trim();
+  if (!trimmed) return label;
+  if (/^file:\/\//i.test(trimmed)) {
+    const info = parseFileUrl(trimmed);
+    if (info?.stripped) return info.lineRange ? `${info.path}:${info.lineRange}` : info.path;
+  }
+  const stripped = stripServerPlaceholderRoot(trimmed);
+  return stripped.stripped ? stripped.path : label;
 }
 
 function makeFileChip(label, copyPath, lineRange = '', rawUrl = '') {
@@ -94,12 +170,13 @@ function findMarkdownLink(text, startIdx) {
   return { rawLabel, rawTarget, endIdx: j + 1 };
 }
 
-function renderLinkNode(rawLabel, rawTarget) {
+function renderLinkNode(rawLabel, rawTarget, ctx = null) {
   const cleanLabel = unwrapCodeLabel(rawLabel);
   if (/^file:\/\//i.test(rawTarget)) {
-    const info = parseFileUrl(rawTarget);
+    const info = parseFileUrl(rawTarget, ctx);
     const filePath = info?.path || rawTarget.replace(/^file:\/\//i, '');
-    return makeFileChip(cleanLabel, filePath, info?.lineRange || '', rawTarget);
+    const label = info?.stripped ? cleanPlaceholderLabel(cleanLabel) : cleanLabel;
+    return makeFileChip(label, filePath, info?.lineRange || '', info?.rawUrl ?? rawTarget);
   }
   if (/^https?:\/\//i.test(rawTarget)) {
     try {
@@ -109,18 +186,20 @@ function renderLinkNode(rawLabel, rawTarget) {
         a.href = u.href;
         a.target = '_blank';
         a.rel = 'noopener noreferrer';
-        inline(a, cleanLabel, false);
+        inline(a, cleanLabel, false, ctx);
         return a;
       }
     } catch {}
   }
   if (/^conversation:\/\//i.test(rawTarget) || !/^[a-z][a-z0-9+.-]*:/i.test(rawTarget)) {
-    return makeFileChip(cleanLabel, rawTarget, '', rawTarget);
+    const info = parseRelativeFileTarget(rawTarget, ctx);
+    const label = cleanPlaceholderLabel(cleanLabel);
+    return makeFileChip(label, info.path, info.lineRange, info.rawUrl);
   }
   return document.createTextNode(cleanLabel);
 }
 
-function renderImageNode(rawAlt, rawTarget) {
+function renderImageNode(rawAlt, rawTarget, ctx = null) {
   const alt = rawAlt.trim() || '图片';
   if (/^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(rawTarget)) {
     const img = element('img', undefined, 'md-inline-img');
@@ -130,10 +209,10 @@ function renderImageNode(rawAlt, rawTarget) {
     return img;
   }
   if (/^https?:\/\//i.test(rawTarget)) {
-    return renderLinkNode(alt, rawTarget);
+    return renderLinkNode(alt, rawTarget, ctx);
   }
   if (/^file:\/\//i.test(rawTarget) || !/^[a-z][a-z0-9+.-]*:/i.test(rawTarget)) {
-    return renderLinkNode(alt, rawTarget);
+    return renderLinkNode(alt, rawTarget, ctx);
   }
   return document.createTextNode(alt);
 }
@@ -200,7 +279,7 @@ function trimAutolinkUrl(raw) {
   return url;
 }
 
-function inline(parent, text, allowLinks = true) {
+function inline(parent, text, allowLinks = true, ctx = null) {
   let cursor = 0;
   let plainStart = 0;
   const flushPlain = end => {
@@ -233,7 +312,7 @@ function inline(parent, text, allowLinks = true) {
       const img = findMarkdownLink(text, cursor + 1);
       if (img) {
         flushPlain(cursor);
-        parent.append(renderImageNode(img.rawLabel, img.rawTarget));
+        parent.append(renderImageNode(img.rawLabel, img.rawTarget, ctx));
         cursor = plainStart = img.endIdx;
         continue;
       }
@@ -248,7 +327,7 @@ function inline(parent, text, allowLinks = true) {
           flushPlain(cursor);
           const strong = element('strong');
           const em = element('em');
-          inline(em, text.slice(cursor + 3, close), allowLinks);
+          inline(em, text.slice(cursor + 3, close), allowLinks, ctx);
           strong.append(em);
           parent.append(strong);
           cursor = plainStart = close + 3;
@@ -266,7 +345,7 @@ function inline(parent, text, allowLinks = true) {
         if (close > cursor + 2) {
           flushPlain(cursor);
           const strong = element('strong');
-          inline(strong, text.slice(cursor + 2, close), allowLinks);
+          inline(strong, text.slice(cursor + 2, close), allowLinks, ctx);
           parent.append(strong);
           cursor = plainStart = close + 2;
           continue;
@@ -280,7 +359,7 @@ function inline(parent, text, allowLinks = true) {
         if (close > cursor + 2) {
           flushPlain(cursor);
           const del = element('del');
-          inline(del, text.slice(cursor + 2, close), allowLinks);
+          inline(del, text.slice(cursor + 2, close), allowLinks, ctx);
           parent.append(del);
           cursor = plainStart = close + 2;
           continue;
@@ -296,7 +375,7 @@ function inline(parent, text, allowLinks = true) {
         if (close > cursor + 1) {
           flushPlain(cursor);
           const em = element('em');
-          inline(em, text.slice(cursor + 1, close), allowLinks);
+          inline(em, text.slice(cursor + 1, close), allowLinks, ctx);
           parent.append(em);
           cursor = plainStart = close + 1;
           continue;
@@ -307,29 +386,40 @@ function inline(parent, text, allowLinks = true) {
       const m = text.slice(cursor).match(/^<(https?:\/\/[^\s<>]+)>/i);
       if (m) {
         flushPlain(cursor);
-        parent.append(renderLinkNode(m[1], m[1]));
+        parent.append(renderLinkNode(m[1], m[1], ctx));
         cursor = plainStart = cursor + m[0].length;
         continue;
+      }
+      const fm = text.slice(cursor).match(/^<(file:\/\/(?:localhost)?\/[^\s<>]+)>/i);
+      if (fm) {
+        const info = parseFileUrl(fm[1], ctx);
+        if (info?.path) {
+          flushPlain(cursor);
+          const base = info.path.split(/[\\/]/).filter(Boolean).at(-1) || info.path;
+          parent.append(makeFileChip(base, info.path, info.lineRange, info.rawUrl));
+          cursor = plainStart = cursor + fm[0].length;
+          continue;
+        }
       }
     }
     if (allowLinks && ch === '[') {
       const link = findMarkdownLink(text, cursor);
       if (link) {
         flushPlain(cursor);
-        parent.append(renderLinkNode(link.rawLabel, link.rawTarget));
+        parent.append(renderLinkNode(link.rawLabel, link.rawTarget, ctx));
         cursor = plainStart = link.endIdx;
         continue;
       }
     }
-    if (allowLinks && ch === 'f' && text.startsWith('file:///', cursor)) {
-      const m = text.slice(cursor).match(/^file:\/\/\/[^\s<>()`"'\]]+/);
+    if (allowLinks && (ch === 'f' || ch === 'F') && /^file:\/\/(?:localhost)?\//i.test(text.slice(cursor, cursor + 18))) {
+      const m = text.slice(cursor).match(/^file:\/\/(?:localhost)?\/[^\s<>()`"'\]]+/i);
       if (m) {
         const rawUrl = m[0].replace(/[.,;:!?。，；：！？]+$/, '');
-        const info = parseFileUrl(rawUrl);
+        const info = parseFileUrl(rawUrl, ctx);
         if (info?.path) {
           flushPlain(cursor);
-          const base = info.path.split('/').filter(Boolean).at(-1) || info.path;
-          parent.append(makeFileChip(base, info.path, info.lineRange, rawUrl));
+          const base = info.path.split(/[\\/]/).filter(Boolean).at(-1) || info.path;
+          parent.append(makeFileChip(base, info.path, info.lineRange, info.rawUrl));
           cursor = plainStart = cursor + rawUrl.length;
           continue;
         }
@@ -343,7 +433,7 @@ function inline(parent, text, allowLinks = true) {
           const url = trimAutolinkUrl(m[0]);
           if (url.length > 8) {
             flushPlain(cursor);
-            parent.append(renderLinkNode(url, url));
+            parent.append(renderLinkNode(url, url, ctx));
             cursor = plainStart = cursor + url.length;
             continue;
           }
@@ -872,7 +962,7 @@ function indentWidth(ws) {
   return width;
 }
 
-function renderBlocks(container, text) {
+function renderBlocks(container, text, ctx = null) {
   const lines = text.split(/\r?\n/);
   let i = 0;
   let paragraph = [];
@@ -881,7 +971,7 @@ function renderBlocks(container, text) {
   function flushParagraph() {
     if (!paragraph.length) return;
     const p = element('p');
-    inline(p, paragraph.join('\n'));
+    inline(p, paragraph.join('\n'), true, ctx);
     container.append(p);
     paragraph = [];
   }
@@ -939,7 +1029,7 @@ function renderBlocks(container, text) {
         for (let c = 0; c < colCount; c++) {
           const th = element('th');
           if (tableAligns[c]) th.style.textAlign = tableAligns[c];
-          inline(th, headerCells[c] ?? '');
+          inline(th, headerCells[c] ?? '', true, ctx);
           htr.append(th);
         }
         thead.append(htr);
@@ -958,7 +1048,7 @@ function renderBlocks(container, text) {
           for (let c = 0; c < colCount; c++) {
             const td = element('td');
             if (tableAligns[c]) td.style.textAlign = tableAligns[c];
-            inline(td, rowCells[c] ?? '');
+            inline(td, rowCells[c] ?? '', true, ctx);
             tr.append(td);
           }
           tbody.append(tr);
@@ -987,7 +1077,7 @@ function renderBlocks(container, text) {
       closeLists();
       const level = headingMatch[1].length;
       const h = element('h' + level, undefined, 'md-h md-h' + level);
-      inline(h, headingMatch[2]);
+      inline(h, headingMatch[2], true, ctx);
       container.append(h);
       i++;
       continue;
@@ -1014,7 +1104,7 @@ function renderBlocks(container, text) {
       if (kind && ALERT_LABELS[kind]) q.append(element('span', ALERT_LABELS[kind], 'md-alert-title'));
       if (quoteLines.length) {
         const content = element('div', undefined, 'md-quote-body');
-        renderBlocks(content, quoteLines.join('\n'));
+        renderBlocks(content, quoteLines.join('\n'), ctx);
         q.append(content);
       }
       container.append(q);
@@ -1065,11 +1155,11 @@ function renderBlocks(container, text) {
         box.setAttribute('disabled', '');
         if (checked) { box.checked = true; box.setAttribute('checked', ''); }
         const span = element('span', undefined, 'md-task-text');
-        inline(span, taskMatch[2]);
+        inline(span, taskMatch[2], true, ctx);
         li.append(box, span);
       } else {
         li = element('li');
-        inline(li, itemText);
+        inline(li, itemText, true, ctx);
       }
       top.el.append(li);
       top.lastLi = li;
@@ -1082,7 +1172,7 @@ function renderBlocks(container, text) {
       const lastLi = listStack[listStack.length - 1].lastLi;
       if (lastLi) {
         lastLi.append(element('br'));
-        inline(lastLi, line.trim());
+        inline(lastLi, line.trim(), true, ctx);
         i++;
         continue;
       }
@@ -1096,9 +1186,9 @@ function renderBlocks(container, text) {
   flushParagraph();
 }
 
-function formatted(text) {
+function formatted(text, ctx = null) {
   const body = element('div', undefined, 'answer');
-  renderBlocks(body, text);
+  renderBlocks(body, text, ctx);
   return body;
 }
 
@@ -1245,11 +1335,121 @@ export function extractLegacyQuestionPrompt(text) {
   return { introText, questions };
 }
 
+function sanitizePlaceholderTargetForCopy(rawTarget) {
+  const target = String(rawTarget || '').trim();
+  if (!target) return null;
+  if (/^file:\/\//i.test(target)) {
+    try {
+      const u = new URL(target);
+      if (u.protocol !== 'file:') return null;
+      if (u.hostname && u.hostname.toLowerCase() !== 'localhost') return null;
+      const { path, stripped } = stripServerPlaceholderRoot(u.pathname || '');
+      if (!stripped) return null;
+      return path + (u.hash || '');
+    } catch {
+      return null;
+    }
+  }
+  if (target.startsWith('/')) {
+    const hashIdx = target.indexOf('#');
+    const pathPart = hashIdx >= 0 ? target.slice(0, hashIdx) : target;
+    const hashPart = hashIdx >= 0 ? target.slice(hashIdx) : '';
+    const { path, stripped } = stripServerPlaceholderRoot(pathPart);
+    if (!stripped) return null;
+    return path + hashPart;
+  }
+  return null;
+}
+
+function sanitizeCopiedMarkdown(text) {
+  if (typeof text !== 'string' || !text) return text;
+  if (!SERVER_PLACEHOLDER_ROOTS.some(r => text.includes(r))) return text;
+  const parts = text.split(/(\r?\n)/);
+  let fenceChar = '';
+  let fenceLen = 0;
+  for (let i = 0; i < parts.length; i += 2) {
+    const line = parts[i];
+    if (fenceChar) {
+      const trimmed = line.trim();
+      if (trimmed.length >= fenceLen && trimmed === fenceChar.repeat(trimmed.length)) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch && !(fenceMatch[1][0] === '`' && fenceMatch[2].includes('`'))) {
+      fenceChar = fenceMatch[1][0];
+      fenceLen = fenceMatch[1].length;
+      continue;
+    }
+    if (!SERVER_PLACEHOLDER_ROOTS.some(r => line.includes(r))) continue;
+    let out = '';
+    let cursor = 0;
+    let plainStart = 0;
+    const flush = end => { if (end > plainStart) out += line.slice(plainStart, end); };
+    while (cursor < line.length) {
+      const ch = line[cursor];
+      if (ch === '\\' && cursor + 1 < line.length) { cursor += 2; continue; }
+      if (ch === '`') {
+        let ticks = 1;
+        while (line[cursor + ticks] === '`') ticks++;
+        const close = findCodeSpanClose(line, cursor + ticks, ticks);
+        if (close >= 0) { cursor = close + ticks; continue; }
+        cursor += ticks;
+        continue;
+      }
+      if (ch === '[') {
+        const link = findMarkdownLink(line, cursor);
+        if (link) {
+          const rewritten = sanitizePlaceholderTargetForCopy(link.rawTarget);
+          if (rewritten !== null) {
+            flush(cursor);
+            const trimmedLabel = link.rawLabel.trim();
+            const isCode = trimmedLabel.length >= 2 && trimmedLabel.startsWith('`') && trimmedLabel.endsWith('`') && !trimmedLabel.slice(1, -1).includes('`');
+            const innerLabel = isCode ? trimmedLabel.slice(1, -1) : trimmedLabel;
+            const cleanedLabel = cleanPlaceholderLabel(innerLabel);
+            const finalLabel = cleanedLabel === innerLabel ? link.rawLabel : (isCode ? '`' + cleanedLabel + '`' : cleanedLabel);
+            out += `[${finalLabel}](${rewritten})`;
+            cursor = plainStart = link.endIdx;
+            continue;
+          }
+          cursor = link.endIdx;
+          continue;
+        }
+      }
+      if ((ch === 'f' || ch === 'F') && /^file:\/\/(?:localhost)?\//i.test(line.slice(cursor, cursor + 18))) {
+        const m = line.slice(cursor).match(/^file:\/\/(?:localhost)?\/[^\s<>()`"'\]]+/i);
+        if (m) {
+          const rawUrl = m[0].replace(/[.,;:!?。，；：！？]+$/, '');
+          const rewritten = sanitizePlaceholderTargetForCopy(rawUrl);
+          if (rewritten !== null) {
+            flush(cursor);
+            const pathOnly = rewritten.split('#')[0];
+            let decoded = pathOnly;
+            try { decoded = decodeURIComponent(pathOnly); } catch {}
+            const base = decoded.split('/').filter(Boolean).at(-1) || decoded;
+            out += `[${base}](${rewritten})`;
+            cursor = plainStart = cursor + rawUrl.length;
+            continue;
+          }
+          cursor += rawUrl.length;
+          continue;
+        }
+      }
+      cursor++;
+    }
+    flush(line.length);
+    parts[i] = out;
+  }
+  return parts.join('');
+}
+
 function makeAssistantActions(text) {
   const bar = element('div', undefined, 'assistant-actions');
   const btn = element('button', undefined, 'msg-action-btn msg-copy-btn');
   btn.type = 'button';
-  btn.dataset.copyText = text;
+  btn.dataset.copyText = sanitizeCopiedMarkdown(text);
   btn.dataset.tooltip = '复制回答';
   btn.setAttribute('aria-label', '复制回答');
   btn.append(icon('copy'));
@@ -1429,7 +1629,8 @@ function makeQuestionCard(prompt, { answerEvent = null, superseded = false, hasA
   return card;
 }
 
-export function renderThread(container, rows, { sessionId, isWeb = false, liveToolOutput = new Map(), hasActiveTurn = false, questionDrafts = new Map(), questionMeta = null } = {}) {
+export function renderThread(container, rows, { sessionId, isWeb = false, liveToolOutput = new Map(), hasActiveTurn = false, questionDrafts = new Map(), questionMeta = null, workspaceRoot = '' } = {}) {
+  const renderCtx = workspaceRoot ? { workspaceRoot } : null;
   const latest = new Map();
   const questionAnswers = new Map();
   const expandedTools = new Set([...container.querySelectorAll('details.tool-step[open]')].map(d => d.dataset.call));
@@ -1489,7 +1690,7 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
       author.append(mark, element('span', engineDisplayName(event.engine)));
       if (legacyParsed) {
         if (legacyParsed.introText) {
-          message.append(author, formatted(legacyParsed.introText), makeAssistantActions(text));
+          message.append(author, formatted(legacyParsed.introText, renderCtx), makeAssistantActions(text));
           output.append(message);
         }
         const legacyId = `legacy-${group || seq}`;
@@ -1497,7 +1698,7 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
         questionMeta?.set?.(legacyId, legacyPrompt);
         output.append(makeQuestionCard(legacyPrompt, { hasActiveTurn, draft: questionDrafts.get(legacyId) }));
       } else {
-        message.append(author, formatted(text));
+        message.append(author, formatted(text, renderCtx));
         if (text && text.trim()) message.append(makeAssistantActions(text));
         output.append(message);
       }
@@ -1560,10 +1761,11 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
   container.replaceChildren(output);
 }
 
-export function renderLive(container, live, engineLabel = 'Codex') {
+export function renderLive(container, live, engineLabel = 'Codex', { workspaceRoot = '' } = {}) {
   const hasContent = Boolean(live.thinking || live.text);
   container.hidden = !hasContent;
   if (!hasContent) { container.replaceChildren(); return; }
+  const renderCtx = workspaceRoot ? { workspaceRoot } : null;
   const frag = document.createDocumentFragment();
   if (live.thinking) {
     const details = element('details', undefined, 'thinking-step');
@@ -1578,7 +1780,7 @@ export function renderLive(container, live, engineLabel = 'Codex') {
     const author = element('div', undefined, 'author'), mark = element('span', undefined, 'brand-mark');
     mark.append(icon('terminal'));
     author.append(mark, element('span', engineLabel));
-    msg.append(author, formatted(live.text));
+    msg.append(author, formatted(live.text, renderCtx));
     frag.append(msg);
   }
   container.replaceChildren(frag);

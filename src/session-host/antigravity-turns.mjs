@@ -32,6 +32,7 @@ import {
   normalizeQuestions,
   stripAgyQuestionFallback,
 } from './questions.mjs';
+import { sanitizeHostPlaceholderLinks } from './file-links.mjs';
 
 const MCP_NAME = 'anywhere_workspace';
 const MCP_PREFIX = `mcp_${MCP_NAME}_`;
@@ -110,9 +111,10 @@ function groupAvailableModels(session) {
   }));
 }
 
-function deviceInstructions(hasAttachments) {
+function deviceInstructions(hasAttachments, cwd = '') {
   const att = hasAttachments ? ' Use session_read_attachment/session_send_attachment for non-image attachments.' : '';
-  return `The project is on a remote device; this host has no project files. Never call built-in local file/shell tools—only use ${MCP_NAME} (${MCP_PREFIX}*) tools with relative paths. When waiting on long-running background commands, keep any single schedule timer <= 300 seconds (5 minutes) and re-check progress rather than sleeping silently for longer.${att}`;
+  const placeholderHint = cwd ? ` (${cwd})` : '';
+  return `The project is on a remote device; this host has no project files. Never call built-in local file/shell tools—only use ${MCP_NAME} (${MCP_PREFIX}*) tools with relative paths. When referencing project files in your replies, use workspace-relative markdown links such as [notes.md](docs/notes.md) or [notes.md](docs/notes.md#L10-L20)—never prepend this host's placeholder working directory${placeholderHint} or emit file:// URLs pointing to it. When waiting on long-running background commands, keep any single schedule timer <= 300 seconds (5 minutes) and re-check progress rather than sleeping silently for longer.${att}`;
 }
 
 export function isScheduleToolUpdate(update) {
@@ -1055,7 +1057,7 @@ export class AntigravityTurns {
       const sessionParams = {
         cwd: this.cwd,
         mcpServers,
-        _meta: { antigravity: { systemPrompt: { append: [deviceInstructions(hasAtts), browserHint, memoryInstructions].filter(Boolean).join('\n\n') } } },
+        _meta: { antigravity: { systemPrompt: { append: [deviceInstructions(hasAtts, this.cwd), browserHint, memoryInstructions].filter(Boolean).join('\n\n') } } },
       };
       if (this.turn(t.id).cancelRequested) throw Error('TURN_STOPPED');
       const acpSession = resume
@@ -1114,8 +1116,9 @@ export class AntigravityTurns {
           this.db.append(t.sessionId, { type: 'thinking', id: randomUUID(), text: run.thinking.trim().slice(0, 6000), engine: 'antigravity' });
         }
         if (run.text.trim()) {
-          for (let pos = 0; pos < run.text.length; pos += 16000) {
-            this.db.append(t.sessionId, { type: 'assistant_text', id: t.id + '-' + pos, text: run.text.slice(pos, pos + 16000), engine: 'antigravity' });
+          const cleanText = sanitizeHostPlaceholderLinks(run.text, this.cwd);
+          for (let pos = 0; pos < cleanText.length; pos += 16000) {
+            this.db.append(t.sessionId, { type: 'assistant_text', id: t.id + '-' + pos, text: cleanText.slice(pos, pos + 16000), engine: 'antigravity' });
           }
         }
         if (run.pendingQuestion) {
@@ -1141,8 +1144,9 @@ export class AntigravityTurns {
             this.db.append(t.sessionId, { type: 'thinking', id: randomUUID(), text: run.thinking.trim().slice(0, 6000), engine: 'antigravity' });
           }
           if (run.text.trim()) {
-            for (let pos = 0; pos < run.text.length; pos += 16000) {
-              this.db.append(t.sessionId, { type: 'assistant_text', id: t.id + '-partial-' + pos, text: run.text.slice(pos, pos + 16000), engine: 'antigravity' });
+            const cleanText = sanitizeHostPlaceholderLinks(run.text, this.cwd);
+            for (let pos = 0; pos < cleanText.length; pos += 16000) {
+              this.db.append(t.sessionId, { type: 'assistant_text', id: t.id + '-partial-' + pos, text: cleanText.slice(pos, pos + 16000), engine: 'antigravity' });
             }
           }
           persistedOutput = true;

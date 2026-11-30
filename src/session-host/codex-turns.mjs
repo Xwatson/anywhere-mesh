@@ -28,6 +28,7 @@ import {
   normalizeQuestions,
   normalizeSubmittedAnswers,
 } from './questions.mjs';
+import { sanitizeHostPlaceholderLinks } from './file-links.mjs';
 
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 const DEFAULT_MAX_TURN_TIMEOUT_MS = 2 * 60 * 60 * 1000;
@@ -70,9 +71,10 @@ const SESSION_TOOLS = [
   },
 ];
 
-function deviceInstructions(hasAttachments) {
+function deviceInstructions(hasAttachments, cwd = '') {
   const att = hasAttachments ? ' Use session_read_attachment/session_send_attachment for non-image attachments.' : '';
-  return `The project is on a remote device; this host has no project files. Always use workspace_* tools with relative paths.${att}`;
+  const placeholderHint = cwd ? ` (${cwd})` : '';
+  return `The project is on a remote device; this host has no project files. Always use workspace_* tools with relative paths. When referencing project files in your replies, use workspace-relative markdown links such as [notes.md](docs/notes.md) or [notes.md](docs/notes.md#L10-L20)—never prepend this host's placeholder working directory${placeholderHint} or emit file:// URLs pointing to it.${att}`;
 }
 function describeAttachments(text, atts) {
   if (!atts?.length) return text;
@@ -870,7 +872,7 @@ export class CodexTurns {
       const common = {
         cwd: this.cwd, sandbox: 'read-only', approvalPolicy: 'never',
         ...(opts.model ? { model: opts.model } : {}),
-        developerInstructions: [deviceInstructions(hasAtts), browserHint, memoryInstructions].filter(Boolean).join('\n\n'),
+        developerInstructions: [deviceInstructions(hasAtts, this.cwd), browserHint, memoryInstructions].filter(Boolean).join('\n\n'),
         config: { web_search: 'disabled' },
       };
       if (this.turn(t.id).cancelRequested) throw Error('TURN_STOPPED');
@@ -922,8 +924,9 @@ export class CodexTurns {
           this.db.append(t.sessionId, { type: 'thinking', id: th.id, text: th.text, engine: 'codex' });
         }
         for (const m of messages) {
-          for (let pos = 0; pos < m.text.length; pos += 16000) {
-            this.db.append(t.sessionId, { type: 'assistant_text', id: m.id + '-' + pos, text: m.text.slice(pos, pos + 16000), engine: 'codex' });
+          const cleanText = sanitizeHostPlaceholderLinks(m.text, this.cwd);
+          for (let pos = 0; pos < cleanText.length; pos += 16000) {
+            this.db.append(t.sessionId, { type: 'assistant_text', id: m.id + '-' + pos, text: cleanText.slice(pos, pos + 16000), engine: 'codex' });
           }
         }
         this.save(t.id, { modelFinished: true, durationMs, usage, ...(run.context ? { context: run.context } : {}), model: run.model });
@@ -942,14 +945,16 @@ export class CodexTurns {
           }
           const completedMsgs = run.messages.filter(m => (!run.turnId || m.turnId === run.turnId) && typeof m.text === 'string' && m.text.trim());
           for (const m of completedMsgs) {
-            for (let pos = 0; pos < m.text.length; pos += 16000) {
-              this.db.append(t.sessionId, { type: 'assistant_text', id: m.id + '-partial-' + pos, text: m.text.slice(pos, pos + 16000), engine: 'codex' });
+            const cleanText = sanitizeHostPlaceholderLinks(m.text, this.cwd);
+            for (let pos = 0; pos < cleanText.length; pos += 16000) {
+              this.db.append(t.sessionId, { type: 'assistant_text', id: m.id + '-partial-' + pos, text: cleanText.slice(pos, pos + 16000), engine: 'codex' });
             }
           }
           for (const [itemId, txt] of run.deltaByItem.entries()) {
             if (!txt || !txt.trim()) continue;
-            for (let pos = 0; pos < txt.length; pos += 16000) {
-              this.db.append(t.sessionId, { type: 'assistant_text', id: itemId + '-partial-' + pos, text: txt.slice(pos, pos + 16000), engine: 'codex' });
+            const cleanText = sanitizeHostPlaceholderLinks(txt, this.cwd);
+            for (let pos = 0; pos < cleanText.length; pos += 16000) {
+              this.db.append(t.sessionId, { type: 'assistant_text', id: itemId + '-partial-' + pos, text: cleanText.slice(pos, pos + 16000), engine: 'codex' });
             }
           }
           persistedOutput = true;

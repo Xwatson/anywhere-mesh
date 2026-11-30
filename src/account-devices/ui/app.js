@@ -634,6 +634,7 @@ const projectById = id => state.projects.find(p => p.id === id);
 const deviceById = id => state.devices.find(d => d.id === id);
 const thread = () => state?.sessions.find(s => s.id === selected);
 const project = () => projectById(thread()?.workspaceId ?? projectId);
+const currentWorkspaceRoot = () => project()?.localPath || '';
 const isLocal = p => Boolean(native && p && p.deviceId === state.deviceId);
 const isRemoteAuthorized = p => Boolean(p && !isLocal(p) && p.ready && p.mode && p.mode !== 'revoked' && deviceById(p.deviceId)?.online && !deviceById(p.deviceId)?.disabled);
 const selectableProjects = () => [...mine(), ...state.projects.filter(isRemoteAuthorized)];
@@ -771,7 +772,7 @@ function applyEventPage(page, target) {
   updateOlderUI();
   updateHistoryUI();
   historyDirty = !drawHistory(rows, !hadRows);
-  renderLive($('live'), live, engineLabel());
+  renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot() });
   historyProblem = false;
   const turnEnded = Boolean(page.events?.some(r => r.event?.type === 'turn_end'));
   for (const r of page.events ?? []) {
@@ -995,10 +996,10 @@ function applyStreamMessage(msg) {
     const pinned = view.scrollHeight - view.clientHeight - view.scrollTop < 72;
     if (d.kind === 'text' && typeof d.text === 'string') {
       live.text += d.text;
-      renderLive($('live'), live, engineLabel());
+      renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot() });
     } else if (d.kind === 'thinking' && typeof d.text === 'string') {
       live.thinking += d.text;
-      renderLive($('live'), live, engineLabel());
+      renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot() });
     } else if (d.kind === 'tool_output' && d.id && typeof d.text === 'string') {
       const prev = live.toolOutput.get(d.id) ?? '';
       live.toolOutput.set(d.id, (prev + d.text).slice(-12000));
@@ -2464,6 +2465,7 @@ function drawHistory(next, fromStart = false) {
     hasActiveTurn: Boolean(thread()?.activeTurn),
     questionDrafts,
     questionMeta,
+    workspaceRoot: currentWorkspaceRoot(),
   });
   if (focusRestore) {
     const targetInput = events.querySelector(
@@ -2731,7 +2733,7 @@ async function loadOlderHistory() {
       firstSeq = merged.state.firstSeq;
       seq = merged.state.throughSeq;
       hasOlder = merged.state.hasOlder;
-      renderThread($('events'), rows, { sessionId: selected, isWeb: !native, liveToolOutput: live.toolOutput, hasActiveTurn: Boolean(thread()?.activeTurn), questionDrafts, questionMeta });
+      renderThread($('events'), rows, { sessionId: selected, isWeb: !native, liveToolOutput: live.toolOutput, hasActiveTurn: Boolean(thread()?.activeTurn), questionDrafts, questionMeta, workspaceRoot: currentWorkspaceRoot() });
       view.scrollTop = prevTop + (view.scrollHeight - prevHeight);
       persistCurrentSession(target);
     } else {
@@ -3816,7 +3818,7 @@ function handleRichContextMenu(e) {
         if (await writeClipboard(copyPath)) flashCopied(target);
       });
     }
-    if (rawUrl && rawUrl !== copyPath) {
+    if (rawUrl && rawUrl !== copyPath && /^file:\/\//i.test(rawUrl)) {
       addItem('复制原始链接 (file://)', 'copy', async () => {
         if (await writeClipboard(rawUrl)) flashCopied(target);
       });
