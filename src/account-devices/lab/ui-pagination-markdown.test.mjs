@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
+import vm from 'node:vm';
 import { SessionStore } from '../../session-host/store.mjs';
 import { formatTokenCount, highlightCode, renderThread } from '../ui/thread.js';
 
@@ -477,3 +478,192 @@ test('renderThread renders turn_notice banner with latest-only continue button a
     globalThis.document = prevDoc;
   }
 });
+
+test('new chat requires explicit engine, model, and effort selection while preserving legacy existing-session defaults', () => {
+  const html = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
+  const appSrc = readFileSync(new URL('../ui/app.js', import.meta.url), 'utf8');
+
+  assert.ok(!html.includes('发给 Codex'), 'index.html should not hardcode 发给 Codex');
+  assert.match(html, /<span id="engine" class="engine" hidden>.*<span id="engine-name">AI<\/span><\/span>/);
+
+  const helperStart = appSrc.indexOf('function availableEngines()');
+  const helperEnd = appSrc.indexOf('function notify(text = \'\')');
+  const renderStart = appSrc.indexOf('function renderModelControls()');
+  const renderEnd = appSrc.indexOf('const CTX_RING_CIRCUMFERENCE');
+  assert.ok(helperStart > 0 && helperEnd > helperStart, 'engine/pending helper block must exist in ui/app.js');
+  assert.ok(renderStart > 0 && renderEnd > renderStart, 'renderModelControls block must exist in ui/app.js');
+
+  const snippet = appSrc.slice(helperStart, helperEnd) + '\n' + appSrc.slice(renderStart, renderEnd) +
+    '\n;({ availableEngines, resetPendingSelection, activeEngine, engineLabel, modelsForEngine, pendingSelectionMissing, renderModelControls });';
+
+  const makeSelect = () => {
+    const classes = new Set();
+    return {
+      hidden: true,
+      disabled: false,
+      value: '',
+      options: [],
+      replaceChildren(...opts) {
+        this.options = opts;
+      },
+      classList: {
+        toggle(name, force) {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name);
+            else classes.add(name);
+          } else if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        remove(name) { classes.delete(name); },
+        contains(name) { return classes.has(name); },
+      },
+    };
+  };
+
+  const makeHarness = ({ state, currentThread = null }) => {
+    const els = {
+      engine: { hidden: true },
+      'engine-select': makeSelect(),
+      'model-select': makeSelect(),
+      'effort-select': makeSelect(),
+    };
+    let activeThread = currentThread;
+    const ctx = vm.createContext({
+      $: id => els[id],
+      Option: function (text, value) { return { textContent: String(text), value: String(value) }; },
+      EFFORT_LABELS: { minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大' },
+      ENGINE_LABELS: { codex: 'Codex', antigravity: 'Antigravity', mock: '项目助手' },
+      state,
+      pendingAgent: null,
+      pendingModel: null,
+      pendingEffort: null,
+      busy: false,
+      online: true,
+      thread: () => activeThread,
+      fitAllModelSelects: () => {},
+      renderContextMeter: () => {},
+    });
+    const fns = vm.runInContext(snippet, ctx);
+    return {
+      els,
+      ctx,
+      fns,
+      setThread(next) { activeThread = next; },
+      setPending(agent, model, effort) {
+        ctx.pendingAgent = agent;
+        ctx.pendingModel = model;
+        ctx.pendingEffort = effort;
+      },
+    };
+  };
+
+  const multiState = {
+    chatEngine: 'codex',
+    engines: ['codex', 'antigravity'],
+    engineModels: {
+      codex: [
+        { id: 'gpt-5.4', name: 'GPT-5.4', efforts: ['low', 'medium', 'high', 'xhigh'], isDefault: true },
+      ],
+      antigravity: [
+        { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'], isDefault: true },
+        { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', efforts: [] },
+      ],
+    },
+  };
+
+  // 1. Fresh multi-engine new chat: nothing preselected
+  const h = makeHarness({ state: multiState });
+  h.fns.renderModelControls();
+  assert.equal(h.fns.activeEngine(), null);
+  assert.equal(h.els.engine.hidden, true);
+  assert.equal(h.els['engine-select'].hidden, false);
+  assert.equal(h.els['engine-select'].value, '');
+  assert.equal(h.els['engine-select'].options[0].textContent, '选择引擎');
+  assert.equal(h.els['engine-select'].classList.contains('unselected'), true);
+  assert.equal(h.els['model-select'].hidden, true);
+  assert.equal(h.els['effort-select'].hidden, true);
+  assert.equal(h.fns.pendingSelectionMissing()?.field, 'engine');
+
+  // 2. Pick engine 'antigravity': model selector opens unselected, effort stays hidden
+  h.setPending('antigravity', null, null);
+  h.fns.renderModelControls();
+  assert.equal(h.els['engine-select'].value, 'antigravity');
+  assert.equal(h.els['engine-select'].classList.contains('unselected'), false);
+  assert.equal(h.els['model-select'].hidden, false);
+  assert.equal(h.els['model-select'].value, '');
+  assert.equal(h.els['model-select'].options[0].textContent, '选择模型');
+  assert.equal(h.els['model-select'].classList.contains('unselected'), true);
+  assert.equal(h.els['effort-select'].hidden, true);
+  assert.equal(h.fns.pendingSelectionMissing()?.field, 'model');
+
+  // 3. Pick model 'gemini-4-neon': effort selector opens unselected
+  h.setPending('antigravity', 'gemini-4-neon', null);
+  h.fns.renderModelControls();
+  assert.equal(h.els['model-select'].value, 'gemini-4-neon');
+  assert.equal(h.els['model-select'].classList.contains('unselected'), false);
+  assert.equal(h.els['effort-select'].hidden, false);
+  assert.equal(h.els['effort-select'].value, '');
+  assert.equal(h.els['effort-select'].options[0].textContent, '选择推理');
+  assert.equal(h.els['effort-select'].classList.contains('unselected'), true);
+  assert.equal(h.fns.pendingSelectionMissing()?.field, 'effort');
+
+  // 4. Pick effort 'high': ready to send
+  h.setPending('antigravity', 'gemini-4-neon', 'high');
+  h.fns.renderModelControls();
+  assert.equal(h.els['effort-select'].value, 'high');
+  assert.equal(h.els['effort-select'].classList.contains('unselected'), false);
+  assert.equal(h.fns.pendingSelectionMissing(), null);
+
+  // 5. Pick Orchestrator (efforts: []): effort selector hidden and ready to send
+  h.setPending('antigravity', 'gemini-pro-orchestrator-neon', null);
+  h.fns.renderModelControls();
+  assert.equal(h.els['effort-select'].hidden, true);
+  assert.equal(h.fns.pendingSelectionMissing(), null);
+
+  // 6. Single-engine new chat: engine auto-bound, model still requires explicit selection
+  const singleH = makeHarness({
+    state: {
+      chatEngine: 'codex',
+      engines: ['codex'],
+      engineModels: { codex: multiState.engineModels.codex },
+    },
+  });
+  singleH.fns.renderModelControls();
+  assert.equal(singleH.fns.activeEngine(), 'codex');
+  assert.equal(singleH.els.engine.hidden, false);
+  assert.equal(singleH.els['engine-select'].hidden, true);
+  assert.equal(singleH.els['model-select'].hidden, false);
+  assert.equal(singleH.els['model-select'].value, '');
+  assert.equal(singleH.els['model-select'].options[0].textContent, '选择模型');
+  assert.equal(singleH.els['effort-select'].hidden, true);
+  assert.equal(singleH.fns.pendingSelectionMissing()?.field, 'model');
+
+  // 7. Existing legacy session with empty options falls back to first engine and allows sending
+  h.setPending(null, null, null);
+  h.setThread({ id: 'legacy-1', options: {} });
+  h.fns.renderModelControls();
+  assert.equal(h.fns.activeEngine(), 'codex');
+  assert.equal(h.els['engine-select'].value, 'codex');
+  assert.equal(h.els['engine-select'].options[0].value, 'codex');
+  assert.equal(h.els['model-select'].options[0].textContent, '默认模型');
+  assert.equal(h.els['effort-select'].hidden, false);
+  assert.equal(h.els['effort-select'].options[0].textContent, '推理: 默认');
+  assert.equal(h.fns.pendingSelectionMissing(), null);
+
+  // Existing Orchestrator session hides effort selector
+  h.setThread({ id: 'orch-1', options: { agent: 'antigravity', model: 'gemini-pro-orchestrator-neon' } });
+  h.fns.renderModelControls();
+  assert.equal(h.els['effort-select'].hidden, true);
+  assert.equal(h.fns.pendingSelectionMissing(), null);
+
+  // 8. Mock mode: no AI engines -> nothing missing and controls hidden
+  const mockH = makeHarness({ state: { chatEngine: 'mock', engines: [] } });
+  mockH.fns.renderModelControls();
+  assert.equal(mockH.fns.activeEngine(), 'mock');
+  assert.equal(mockH.els.engine.hidden, true);
+  assert.equal(mockH.els['engine-select'].hidden, true);
+  assert.equal(mockH.els['model-select'].hidden, true);
+  assert.equal(mockH.els['effort-select'].hidden, true);
+  assert.equal(mockH.fns.pendingSelectionMissing(), null);
+});
+

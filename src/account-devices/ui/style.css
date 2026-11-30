@@ -453,6 +453,8 @@ input:focus-visible, select:focus-visible { border-color: var(--accent); box-sha
 }
 #model-select { flex: 0 1 auto; min-width: 72px; }
 .pill-select:hover { color: var(--ink); border-color: var(--line); }
+.pill-select.unselected { border-style: dashed; border-color: color-mix(in srgb, var(--accent) 45%, var(--soft-line)); color: var(--ink); }
+.pill-select.unselected:hover { border-color: var(--accent); }
 .pill-select-sizer { position: fixed; top: -9999px; left: -9999px; visibility: hidden; pointer-events: none; white-space: pre; font: inherit; font-size: 11.5px; line-height: 1.4; }
 .ctx-ring-btn { flex: none; display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; background: var(--rail); border: 1px solid var(--soft-line); color: var(--online); transition: border-color .14s ease, background .14s ease; }
 .ctx-ring-btn:hover, .ctx-ring-btn[aria-expanded="true"] { border-color: var(--line); background: var(--hover); }

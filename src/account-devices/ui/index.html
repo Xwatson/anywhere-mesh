@@ -186,7 +186,7 @@
         </div>
         <form id="compose" aria-label="消息输入">
           <div id="pending-attachments" class="att-strip" hidden></div>
-          <label class="sr-only" for="draft" id="recipient">发给 Codex</label>
+          <label class="sr-only" for="draft" id="recipient">发给 AI</label>
           <textarea id="draft" rows="2" maxlength="65536" placeholder="描述任务，或问问项目里的代码…" spellcheck="false"></textarea>
           <div class="composer-tools">
             <div class="composer-context">
@@ -195,7 +195,7 @@
               <input id="file-input" type="file" multiple hidden>
             </div>
             <div class="composer-models" id="composer-models">
-              <span id="engine" class="engine"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-spark"></use></svg><span id="engine-name">Codex</span></span>
+              <span id="engine" class="engine" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-spark"></use></svg><span id="engine-name">AI</span></span>
               <select id="engine-select" class="pill-select" aria-label="AI 引擎" title="选择 AI 引擎" hidden></select>
               <select id="model-select" class="pill-select" aria-label="模型" title="选择模型" hidden></select>
               <select id="effort-select" class="pill-select" aria-label="推理强度" title="选择推理强度" hidden></select>

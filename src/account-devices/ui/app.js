@@ -285,7 +285,9 @@ function fitSelectWidth(sel) {
   const padRight = parseFloat(cs.paddingRight) || 22;
   const border = (parseFloat(cs.borderLeftWidth) || 1) + (parseFloat(cs.borderRightWidth) || 1);
   sel.style.width = Math.ceil(textWidth + padLeft + padRight + border + 2) + 'px';
-  if (sel === $('model-select')) sel.title = label ? '模型：' + label : '选择模型';
+  if (sel === $('engine-select')) sel.title = sel.value && label ? 'AI 引擎：' + label : '选择 AI 引擎';
+  if (sel === $('model-select')) sel.title = sel.value && label ? '模型：' + label : '选择模型';
+  if (sel === $('effort-select')) sel.title = sel.value && label ? label : '选择推理强度';
 }
 function fitAllModelSelects() {
   fitSelectWidth($('engine-select'));
@@ -711,19 +713,50 @@ function availableEngines() {
   if (Array.isArray(state?.engines) && state.engines.length) return state.engines;
   return state?.chatEngine && state.chatEngine !== 'mock' ? [state.chatEngine] : [];
 }
+function resetPendingSelection() {
+  pendingAgent = null;
+  pendingModel = null;
+  pendingEffort = null;
+}
 function activeEngine() {
   const list = availableEngines();
   if (!list.length) return 'mock';
-  const chosen = thread()?.options?.agent ?? pendingAgent;
-  return chosen && list.includes(chosen) ? chosen : list[0];
+  const s = thread();
+  if (s) {
+    const chosen = s.options?.agent;
+    return chosen && list.includes(chosen) ? chosen : list[0];
+  }
+  if (list.length === 1) return list[0];
+  return pendingAgent && list.includes(pendingAgent) ? pendingAgent : null;
 }
 function engineLabel(eng = activeEngine()) {
+  if (!eng) return 'AI';
   return ENGINE_LABELS[eng] ?? eng;
 }
 function modelsForEngine(eng = activeEngine()) {
+  if (!eng || eng === 'mock') return [];
   if (state?.engineModels && Array.isArray(state.engineModels[eng])) return state.engineModels[eng];
   if (eng === state?.chatEngine && Array.isArray(state?.models)) return state.models;
   return [];
+}
+function pendingSelectionMissing() {
+  if (thread()) return null;
+  const engines = availableEngines();
+  if (!engines.length) return null;
+  const eng = engines.length > 1
+    ? (pendingAgent && engines.includes(pendingAgent) ? pendingAgent : null)
+    : engines[0];
+  if (!eng) return { field: 'engine', targetId: 'engine-select', message: '请先选择 AI 引擎。' };
+  const models = modelsForEngine(eng);
+  if (models.length) {
+    const chosen = pendingModel ? models.find(m => m.id === pendingModel) : null;
+    if (!chosen) return { field: 'model', targetId: 'model-select', message: '请先选择模型。' };
+    const efforts = Array.isArray(chosen.efforts) ? chosen.efforts : [];
+    if (efforts.length && (!pendingEffort || !efforts.includes(pendingEffort))) {
+      return { field: 'effort', targetId: 'effort-select', message: '请先选择推理强度。' };
+    }
+  }
+  return null;
 }
 
 function notify(text = '') {
@@ -1332,6 +1365,7 @@ function select(id, { forceReload = false } = {}) {
   if (changed || forceReload) {
     resetHistory();
     if (changed) clearPendingAttachments();
+    if (changed && id === null) resetPendingSelection();
     if (changed) closeCtxPopover(true);
   }
   selected = id;
@@ -1396,6 +1430,7 @@ function startNewChatInProject(targetProjectId) {
   if (selected !== null) {
     resetHistory();
     clearPendingAttachments();
+    resetPendingSelection();
     selected = null;
   } else if (changedProject) {
     clearPendingAttachments();
@@ -1427,6 +1462,7 @@ function loginView(localName, restore = false, detail, serverUrl) {
     prunedSessionsKey = null;
     selected = projectId = consent = null;
     clearPendingAttachments();
+    resetPendingSelection();
     sidebarKey = searchKey = fleetKey = deviceKey = null;
     queueDeadlines.clear();
     clearWebStateCache();
@@ -2097,38 +2133,61 @@ function renderUsage() {
 function renderModelControls() {
   const engines = availableEngines();
   const eng = activeEngine();
-  const hasAI = eng !== 'mock';
+  const hasEngines = engines.length > 0;
+  const hasSelectedEngine = Boolean(eng && eng !== 'mock');
   const multiEngine = engines.length > 1;
   const models = modelsForEngine(eng);
   const s = thread();
+  const isNew = !s;
   const curModel = (s ? s.options?.model : pendingModel) ?? '';
   const curEffort = (s ? s.options?.effort : pendingEffort) ?? '';
-  $('engine').hidden = multiEngine;
+  $('engine').hidden = multiEngine || !hasEngines;
   $('engine-select').hidden = !multiEngine;
   if (multiEngine) {
-    const engineOpts = engines.map(e => new Option(engineLabel(e), e));
-    const prevKey = [...$('engine-select').options].map(o => o.value).join('|');
-    const nextKey = engineOpts.map(o => o.value).join('|');
+    const engineOpts = isNew
+      ? [new Option('选择引擎', ''), ...engines.map(e => new Option(engineLabel(e), e))]
+      : engines.map(e => new Option(engineLabel(e), e));
+    const prevKey = [...$('engine-select').options].map(o => o.value + ':' + o.textContent).join('|');
+    const nextKey = engineOpts.map(o => o.value + ':' + o.textContent).join('|');
     if (prevKey !== nextKey) $('engine-select').replaceChildren(...engineOpts);
-    $('engine-select').value = eng;
+    $('engine-select').value = hasSelectedEngine ? eng : '';
+    $('engine-select').classList.toggle('unselected', isNew && !hasSelectedEngine);
+  } else {
+    $('engine-select').classList.remove('unselected');
   }
-  $('model-select').hidden = !hasAI || !models.length;
-  $('effort-select').hidden = !hasAI;
-  if (hasAI && models.length) {
-    const modelOpts = [new Option('默认模型', ''), ...models.map(m => new Option(m.name || m.id, m.id))];
-    const prevKey = [...$('model-select').options].map(o => o.value).join('|');
-    const nextKey = modelOpts.map(o => o.value).join('|');
+  const showModel = hasSelectedEngine && models.length > 0;
+  $('model-select').hidden = !showModel;
+  if (showModel) {
+    const placeholder = isNew ? '选择模型' : '默认模型';
+    const modelOpts = [new Option(placeholder, ''), ...models.map(m => new Option(m.name || m.id, m.id))];
+    const prevKey = [...$('model-select').options].map(o => o.value + ':' + o.textContent).join('|');
+    const nextKey = modelOpts.map(o => o.value + ':' + o.textContent).join('|');
     if (prevKey !== nextKey) $('model-select').replaceChildren(...modelOpts);
-    $('model-select').value = models.some(m => m.id === curModel) ? curModel : '';
+    const validModel = models.some(m => m.id === curModel) ? curModel : '';
+    $('model-select').value = validModel;
+    $('model-select').classList.toggle('unselected', isNew && !validModel);
+  } else {
+    $('model-select').classList.remove('unselected');
   }
-  if (hasAI) {
-    const chosen = models.find(m => m.id === curModel) ?? models.find(m => m.isDefault) ?? models[0];
-    const efforts = chosen?.efforts?.length ? chosen.efforts : ['low', 'medium', 'high', 'xhigh'];
-    const effortOpts = [new Option('推理: 默认', ''), ...efforts.map(e => new Option('推理: ' + (EFFORT_LABELS[e] ?? e), e))];
-    const prevKey = [...$('effort-select').options].map(o => o.value).join('|');
-    const nextKey = effortOpts.map(o => o.value).join('|');
+  const chosen = !hasSelectedEngine
+    ? null
+    : isNew
+      ? (models.find(m => m.id === curModel) ?? null)
+      : (models.find(m => m.id === curModel) ?? models.find(m => m.isDefault) ?? models[0] ?? null);
+  const efforts = Array.isArray(chosen?.efforts) ? chosen.efforts : [];
+  const showEffort = hasSelectedEngine && efforts.length > 0;
+  $('effort-select').hidden = !showEffort;
+  if (showEffort) {
+    const placeholder = isNew ? '选择推理' : '推理: 默认';
+    const effortOpts = [new Option(placeholder, ''), ...efforts.map(e => new Option('推理: ' + (EFFORT_LABELS[e] ?? e), e))];
+    const prevKey = [...$('effort-select').options].map(o => o.value + ':' + o.textContent).join('|');
+    const nextKey = effortOpts.map(o => o.value + ':' + o.textContent).join('|');
     if (prevKey !== nextKey) $('effort-select').replaceChildren(...effortOpts);
-    $('effort-select').value = efforts.includes(curEffort) ? curEffort : '';
+    const validEffort = efforts.includes(curEffort) ? curEffort : '';
+    $('effort-select').value = validEffort;
+    $('effort-select').classList.toggle('unselected', isNew && !validEffort);
+  } else {
+    $('effort-select').classList.remove('unselected');
   }
   const locked = busy || !online || Boolean(s?.activeTurn);
   $('engine-select').disabled = locked;
@@ -2234,7 +2293,8 @@ function renderContextMeter() {
   const pop = $('ctx-popover');
   if (!btn || !pop) return;
   const s = thread();
-  const hasAI = activeEngine() !== 'mock';
+  const eng = activeEngine();
+  const hasAI = Boolean(eng && eng !== 'mock');
   const show = Boolean(state?.user && tab === 'chat' && hasAI && s);
   btn.hidden = !show;
   if (!show) {
@@ -2332,6 +2392,7 @@ function controls() {
   const localRevoked = isLocal(p) && (p.localMode ?? p.mode) === 'revoked';
   const uploadingAtt = pendingAttachments.some(a => a.status === 'uploading');
   const failedAtt = pendingAttachments.some(a => a.status === 'error');
+  const missingSelection = pendingSelectionMissing();
   $('send').hidden = Boolean(t);
   $('stop').hidden = !t;
   $('stop').disabled = busy || !online || Boolean(t?.cancelRequested);
@@ -2340,7 +2401,10 @@ function controls() {
   $('stop').setAttribute('aria-label', stopLabel);
   $('draft').readOnly = busy;
   $('send').disabled = busy || uploadingAtt || failedAtt || !online || !d?.online || d.disabled || !p?.ready || Boolean(t) ||
-    (!localRevoked && p.mode === 'revoked') || (!$('draft').value.trim() && !pendingAttachments.length);
+    Boolean(missingSelection) || (!localRevoked && p.mode === 'revoked') || (!$('draft').value.trim() && !pendingAttachments.length);
+  const sendLabel = missingSelection ? missingSelection.message : '发送消息 (Enter)';
+  $('send').title = sendLabel;
+  $('send').setAttribute('aria-label', missingSelection ? missingSelection.message : '发送消息');
   $('attach-file').disabled = busy || !online || Boolean(t) || pendingAttachments.length >= 8;
   $('context').disabled = busy || (!p && !(state.workspacePicker && !selected) && !selectableProjects().length);
   $('choose-workspace').disabled = busy || !online;
@@ -2442,7 +2506,7 @@ function render() {
   const canStart = Boolean(native || selectableProjects().length);
   const webEmpty = !s && !canStart, home = !s;
   const eng = activeEngine();
-  const hasAI = eng !== 'mock';
+  const hasAI = Boolean(eng && eng !== 'mock');
   const engine = engineLabel(eng);
   $('signin').hidden = true; $('app').hidden = false;
   $('account').textContent = state.user.username;
@@ -2483,7 +2547,7 @@ function render() {
   $('project-label').textContent = s && p ? modes[p.localMode ?? p.mode]?.[0] ?? '项目权限' : fullProjectLabel;
   $('context').querySelector('use').setAttribute('href', s ? '#i-lock' : '#i-folder');
   $('context').title = !s ? (p ? `目标项目：${fullProjectLabel}（点击切换）` : '选择本机或在线远程设备项目') : p ? '查看「' + p.label + '」项目与权限' : '暂无可用项目';
-  $('engine-name').textContent = engine; $('recipient').textContent = '发给' + (hasAI ? ' ' + engine : engine);
+  $('engine-name').textContent = engine; $('recipient').textContent = hasAI ? '发给 ' + engine : '发给 AI';
   $('draft').placeholder = home ? '描述任务，或问问项目里的代码…' : '继续对话…';
   $('working').hidden = !s?.activeTurn;
   $('working').className = s?.activeTurn?.queued && !s.activeTurn.cancelRequested ? 'working queued' : 'working';
@@ -3366,11 +3430,14 @@ async function sendMessage() {
   const requestId = entry.text === rawText && entry.requestId || crypto.randomUUID();
   let sessionId = selected;
   if (!sessionId) {
+    const missing = pendingSelectionMissing();
+    if (missing) { notify(missing.message); $(missing.targetId)?.focus?.(); return; }
     if (!isLocal(p) && !isRemoteAuthorized(p)) throw Error('请先在目标设备上给项目授权。');
     const title = entry.title || newTitle(text), createId = entry.createId || crypto.randomUUID();
     saveDraft(originalKey, { text: rawText, requestId, title, createId });
     const options = {};
-    if (pendingAgent) options.agent = pendingAgent;
+    const resolvedAgent = pendingAgent || (availableEngines().length === 1 ? availableEngines()[0] : null);
+    if (resolvedAgent) options.agent = resolvedAgent;
     if (pendingModel) options.model = pendingModel;
     if (pendingEffort) options.effort = pendingEffort;
     const s = await action('create', { requestId: createId, title, workspaceId: p.id, ...(Object.keys(options).length ? { options } : {}) });
@@ -3380,6 +3447,7 @@ async function sendMessage() {
     saveDraft(keyFor(sessionId), { text: rawText, requestId });
     sessionStorage.removeItem(originalKey);
     selected = sessionId;
+    resetPendingSelection();
     epoch = s.historyEpoch;
     seq = s.lastSeq ?? 0;
     firstSeq = 0; hasOlder = false;
@@ -3412,7 +3480,19 @@ async function sendMessage() {
   $('timeline').scrollTop = $('timeline').scrollHeight;
 }
 function requestSend() {
-  if (busy || $('send').disabled || $('send').hidden) return;
+  if (busy || $('send').hidden) return;
+  const missing = pendingSelectionMissing();
+  if (missing) {
+    const p = project(), d = p && deviceById(p.deviceId), t = thread()?.activeTurn;
+    const localRevoked = isLocal(p) && (p.localMode ?? p.mode) === 'revoked';
+    const hasContent = Boolean($('draft').value.trim() || pendingAttachments.length);
+    if (online && d?.online && !d.disabled && p?.ready && !t && (localRevoked || p.mode !== 'revoked') && hasContent) {
+      notify(missing.message);
+      $(missing.targetId)?.focus?.();
+    }
+    return;
+  }
+  if ($('send').disabled) return;
   const p = project();
   if (isLocal(p) && (p.localMode ?? p.mode) === 'revoked') {
     consent = { key: keyFor(), project: p.id, user: state.user.id };
@@ -3729,19 +3809,25 @@ $('engine-select').onchange = () => {
   fitSelectWidth($('engine-select'));
   const val = $('engine-select').value || null;
   if (selected) void perform(() => action('setSessionOptions', { sessionId: selected, agent: val, model: null, effort: null }));
-  else { pendingAgent = val; pendingModel = null; pendingEffort = null; render(); }
+  else { pendingAgent = val; pendingModel = null; pendingEffort = null; notify(); render(); }
 };
 $('model-select').onchange = () => {
   fitSelectWidth($('model-select'));
   const val = $('model-select').value || null;
-  if (selected) void perform(() => action('setSessionOptions', { sessionId: selected, model: val }));
-  else { pendingModel = val; renderModelControls(); }
+  if (selected) {
+    const s = thread();
+    const chosen = val ? modelsForEngine(activeEngine()).find(m => m.id === val) : null;
+    const efforts = Array.isArray(chosen?.efforts) ? chosen.efforts : [];
+    const curEffort = s?.options?.effort ?? null;
+    const keepEffort = Boolean(curEffort && efforts.includes(curEffort));
+    void perform(() => action('setSessionOptions', { sessionId: selected, model: val, ...(keepEffort ? {} : { effort: null }) }));
+  } else { pendingModel = val; pendingEffort = null; notify(); renderModelControls(); controls(); }
 };
 $('effort-select').onchange = () => {
   fitSelectWidth($('effort-select'));
   const val = $('effort-select').value || null;
   if (selected) void perform(() => action('setSessionOptions', { sessionId: selected, effort: val }));
-  else { pendingEffort = val; renderModelControls(); }
+  else { pendingEffort = val; notify(); renderModelControls(); controls(); }
 };
 $('ctx-meter-btn').onclick = e => {
   e.stopPropagation();
