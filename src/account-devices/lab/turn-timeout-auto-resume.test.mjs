@@ -76,6 +76,7 @@ test('Antigravity schedule tool extends idle deadline and preserves it across su
   const server = createNetServer(sock => {
     sock.on('error', () => {});
     const rl = createInterface({ input: sock });
+    rl.on('error', () => {});
     const send = obj => { if (!sock.destroyed) sock.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n'); };
     let sid = null;
     rl.on('line', line => {
@@ -138,6 +139,7 @@ test('Antigravity idle timeout preserves partial reply, sends session/cancel, wr
   const server = createNetServer(sock => {
     sock.on('error', () => {});
     const rl = createInterface({ input: sock });
+    rl.on('error', () => {});
     const send = obj => { if (!sock.destroyed) sock.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n'); };
     let sid = null;
     rl.on('line', line => {
@@ -225,6 +227,7 @@ test('Antigravity maxTurnTimeoutMs triggers ANTIGRAVITY_MAX_TURN_TIMEOUT and sto
   const server = createNetServer(sock => {
     sock.on('error', () => {});
     const rl = createInterface({ input: sock });
+    rl.on('error', () => {});
     const send = obj => { if (!sock.destroyed) sock.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n'); };
     let sid = null;
     rl.on('line', line => {
@@ -293,6 +296,7 @@ test('Auto-resume is skipped safely on unknownOperations, manual stop, and non-t
   const server = createNetServer(sock => {
     sock.on('error', () => {});
     const rl = createInterface({ input: sock });
+    rl.on('error', () => {});
     const send = obj => { if (!sock.destroyed) sock.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n'); };
     let sid = null;
     rl.on('line', line => {
@@ -367,6 +371,7 @@ test('Codex idle timeout preserves partial delta text, interrupts turn, and auto
   const server = createNetServer(sock => {
     sock.on('error', () => {});
     const rl = createInterface({ input: sock });
+    rl.on('error', () => {});
     const send = obj => { if (!sock.destroyed) sock.write(JSON.stringify(obj) + '\n'); };
     let threadId = null;
     let turnId = null;

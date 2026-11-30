@@ -304,4 +304,27 @@ test('host /api/admin/usage enforces admin role, meters live HTTP + WS traffic, 
   assert.ok(memberRow.traffic.totalBytes > adminRow.traffic.totalBytes);
   assert.ok(memberRow.traffic.sharePercent > 50);
   assert.ok(Math.abs((memberRow.traffic.sharePercent + adminRow.traffic.sharePercent) - 100) <= 0.2);
+
+  // Verify /api/state ETag + 304 Not Modified behavior and DeviceClient transparent caching
+  const { request } = await import('../client.mjs');
+  const first = await request(url, memberClient.tls, 'GET', '/api/state', undefined, memberClient.signed.token, { returnMeta: true });
+  assert.equal(first.notModified, false);
+  assert.ok(first.etag && first.etag.startsWith('"'));
+  const second = await request(url, memberClient.tls, 'GET', '/api/state', undefined, memberClient.signed.token, { ifNoneMatch: first.etag, returnMeta: true });
+  assert.equal(second.notModified, true);
+  assert.equal(second.data, null);
+
+  // DeviceClient.control('state') caches ETag and serves valid state on 304, then refreshes on mutation
+  const st1 = await memberClient.control('state');
+  const st2 = await memberClient.control('state');
+  assert.equal(st1.sessions.length, st2.sessions.length);
+  assert.ok(memberClient.stateEtagCache?.etag);
+  await memberClient.control('create', {
+    workspaceId: memberState.projects[0].id,
+    requestId: '22222222-2222-4222-8222-222222222222',
+    title: 'ETag Invalidation Check',
+  });
+  const st3 = await memberClient.control('state');
+  assert.equal(st3.sessions.length, st2.sessions.length + 1);
+  assert.notEqual(memberClient.stateEtagCache.etag, first.etag);
 });

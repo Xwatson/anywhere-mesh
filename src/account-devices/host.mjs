@@ -555,7 +555,7 @@ export async function startServer(config) {
       if (codexModels?.models) engineModels.codex = codexModels.models;
       if (agyModels?.models) engineModels.antigravity = agyModels.models;
       const fallbackModels = codexModels?.models ?? agyModels?.models ?? null;
-      json(res, 200, {
+      const payload = {
         user, deviceId, uiVersion,
         ...(appVersion ? { appVersion } : {}),
         chatEngine: engines[0] ?? 'mock',
@@ -563,7 +563,18 @@ export async function startServer(config) {
         ...(fallbackModels ? { models: fallbackModels } : {}),
         ...(Object.keys(engineModels).length ? { engineModels } : {}),
         devices: deviceRows(user.id), projects: workspaceRows(user.id, deviceId), sessions: host.sessions(),
-      }); return;
+      };
+      const bodyStr = JSON.stringify(payload);
+      const etag = '"' + createHash('sha256').update(bodyStr).digest('base64url').slice(0, 24) + '"';
+      const ifNoneMatch = String(req.headers['if-none-match'] ?? '').trim();
+      if (ifNoneMatch && ifNoneMatch.split(',').some(tag => tag.trim().replace(/^W\//, '') === etag)) {
+        res.writeHead(304, { 'ETag': etag, 'Cache-Control': 'private, no-cache' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'private, no-cache', 'ETag': etag });
+      res.end(bodyStr);
+      return;
     }
     if (req.method === 'GET' && path === '/api/quota') {
       json(res, 200, await readQuota(host, url.searchParams.get('refresh') === '1')); return;

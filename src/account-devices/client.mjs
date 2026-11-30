@@ -47,7 +47,7 @@ function backoffDelay(attempt, baseMs, maxMs) {
   const raw = Math.min(maxMs, baseMs * (2 ** Math.min(attempt, 6)));
   return Math.max(1, Math.round(raw * (0.85 + Math.random() * 0.3)));
 }
-function singleRequest(url, tls, method, path, raw, token, { idleMs, totalMs, freshSocket }) {
+function singleRequest(url, tls, method, path, raw, token, { idleMs, totalMs, freshSocket, ifNoneMatch, returnMeta }) {
   const deadline = AbortSignal.timeout(totalMs);
   return new Promise((resolve, reject) => {
     const req = https.request(new URL(path, url), {
@@ -55,24 +55,35 @@ function singleRequest(url, tls, method, path, raw, token, { idleMs, totalMs, fr
       headers: {
         'User-Agent': 'AnywhereMesh/1',
         ...(token ? { Authorization: 'Bearer ' + token } : {}),
+        ...(ifNoneMatch ? { 'If-None-Match': ifNoneMatch } : {}),
         ...(raw ? { 'Content-Type': 'application/json' } : {}),
       },
     }, res => {
       const chunks = []; let size = 0;
       res.on('error', reject); res.on('data', part => { size += part.length; if (size > 2 * 1024 * 1024) req.destroy(Error('RESPONSE_LIMIT')); else chunks.push(part); });
-      res.on('end', () => { try { const b = JSON.parse(Buffer.concat(chunks)); if (res.statusCode !== 200) throw Error(b.error ?? 'REMOTE_ERROR'); resolve(b); } catch (e) { reject(e); } });
+      res.on('end', () => {
+        try {
+          if (returnMeta && res.statusCode === 304) {
+            resolve({ notModified: true, etag: res.headers.etag ?? ifNoneMatch ?? null, data: null });
+            return;
+          }
+          const b = JSON.parse(Buffer.concat(chunks));
+          if (res.statusCode !== 200) throw Error(b.error ?? 'REMOTE_ERROR');
+          resolve(returnMeta ? { notModified: false, etag: res.headers.etag ?? null, data: b } : b);
+        } catch (e) { reject(e); }
+      });
     });
     req.on('error', error => reject(deadline.aborted ? Error('NETWORK_TIMEOUT') : error));
     req.on('timeout', () => req.destroy(Error('NETWORK_TIMEOUT'))); req.end(raw);
   });
 }
-export async function request(url, tls, method, path, data, token, {idleMs=15000,totalMs=25000}={}) {
+export async function request(url, tls, method, path, data, token, {idleMs=15000,totalMs=25000,ifNoneMatch,returnMeta=false}={}) {
   const raw = data === undefined ? undefined : JSON.stringify(data);
   try {
-    return await singleRequest(url, tls, method, path, raw, token, { idleMs, totalMs, freshSocket: false });
+    return await singleRequest(url, tls, method, path, raw, token, { idleMs, totalMs, freshSocket: false, ifNoneMatch, returnMeta });
   } catch (err) {
     if (method === 'GET' && RETRYABLE_SOCKET_ERR.test(String(err?.code ?? '') + ' ' + String(err?.message ?? ''))) {
-      return singleRequest(url, tls, method, path, raw, token, { idleMs, totalMs, freshSocket: true });
+      return singleRequest(url, tls, method, path, raw, token, { idleMs, totalMs, freshSocket: true, ifNoneMatch, returnMeta });
     }
     throw err;
   }
@@ -158,6 +169,7 @@ export class DeviceClient {
     this.locals = new Map(); this.queue = Promise.resolve(); this.nextRestore = 0;
     this.streamReq = null; this.streamSessionId = null; this.streamIdleTimer = null; this.streamLastDataAt = 0; this.dropActiveStream = null;
     this.presenceOpenedAt = 0; this.presenceLastActivity = 0; this.serverOfflineSince = 0; this.deviceRetryAttempt = 0; this.presenceProbeTimer = null;
+    this.stateEtagCache = null;
   }
   persistProfileProjects(projects = this.profile.projects) {
     if (!this.profile.file) return;
@@ -179,7 +191,7 @@ export class DeviceClient {
       local.agent.emit('changed');
     }
   }
-  api(method, path, data) { return request(this.cfg.url, this.tls, method, path, data, this.signed?.token); }
+  api(method, path, data, opts) { return request(this.cfg.url, this.tls, method, path, data, this.signed?.token, opts); }
   ws(path) {
     return new WebSocket(new URL(path, this.cfg.url.replace(/^https:/, 'wss:')), {
       ...this.tls, headers: { Authorization: 'Bearer ' + this.signed.token }, handshakeTimeout: 15000, maxPayload: 524288, perMessageDeflate: false
@@ -377,10 +389,28 @@ export class DeviceClient {
       return { user: signed.user, deviceId: signed.deviceId, ...(this.serverUrl ? { serverUrl: this.serverUrl } : {}) };
     } catch (error) { await this.signout(); throw error; }
   }
-  verifiedState(saved) {
-    return request(this.cfg.url, this.tls, 'GET', '/api/state', undefined, saved.token);
+  async fetchStateWithEtag(token, useApi = false) {
+    const cache = this.stateEtagCache;
+    const canUseCache = Boolean(cache && cache.url === this.cfg.url && cache.token === token && cache.etag && cache.data);
+    const reqOpts = { ...(canUseCache ? { ifNoneMatch: cache.etag } : {}), returnMeta: true };
+    const res = useApi
+      ? await this.api('GET', '/api/state', undefined, reqOpts)
+      : await request(this.cfg.url, this.tls, 'GET', '/api/state', undefined, token, reqOpts);
+    if (!res || typeof res !== 'object' || !('notModified' in res)) {
+      return res;
+    }
+    if (res.notModified && canUseCache) {
+      return structuredClone(cache.data);
+    }
+    if (res.etag && res.data) {
+      this.stateEtagCache = { url: this.cfg.url, token, etag: res.etag, data: res.data };
+    }
+    return structuredClone(res.data);
   }
-  currentState() { return this.api('GET', '/api/state'); }
+  verifiedState(saved) {
+    return this.fetchStateWithEtag(saved.token, false);
+  }
+  currentState() { return this.fetchStateWithEtag(this.signed?.token, true); }
   async restore() {
     const signedOut = () => ({ user: null, localName: this.cfg.name, ...(this.serverUrl ? { serverUrl: this.serverUrl } : {}) });
     const pending = () => ({ ...signedOut(), restoring: true, connectionError: this.restoreIssue });
@@ -575,6 +605,7 @@ export class DeviceClient {
   }
   async disconnect(revoke) {
     this.closeStream();
+    this.stateEtagCache = null;
     this.signed = null; clearTimeout(this.retry); this.retry = null;
     if (this.presenceProbeTimer) { clearTimeout(this.presenceProbeTimer); this.presenceProbeTimer = null; }
     this.presenceOpenedAt = 0; this.serverOfflineSince = 0; this.deviceRetryAttempt = 0;

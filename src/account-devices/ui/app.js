@@ -103,8 +103,11 @@ const WEB_REQUEST_TIMEOUT_MS = {
   uploadAttachment: 45000,
   compactSession: 180000,
 };
+let webStateEtag = null, webStateCache = null;
+function clearWebStateCache() { webStateEtag = null; webStateCache = null; }
 async function action(method, p = {}, opts = {}) {
   if (native) return native.request(method, p);
+  if (method === 'login' || method === 'logout' || method === 'changePassword') clearWebStateCache();
   let path, body, httpMethod = 'GET';
   switch (method) {
     case 'login': path = '/api/auth/login'; body = p; httpMethod = 'POST'; break;
@@ -174,16 +177,27 @@ async function action(method, p = {}, opts = {}) {
     opts.signal.addEventListener('abort', onExternalAbort, { once: true });
   }
   try {
+    const reqHeaders = {};
+    if (body) reqHeaders['Content-Type'] = 'application/json';
+    if (method === 'state' && webStateEtag && webStateCache) reqHeaders['If-None-Match'] = webStateEtag;
     const response = await fetch(path, {
       method: httpMethod, credentials: 'same-origin', cache: 'no-store', signal: ac.signal,
-      ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+      ...(Object.keys(reqHeaders).length ? { headers: reqHeaders } : {}),
+      ...(body ? { body: JSON.stringify(body) } : {}),
     });
+    if (response.status === 304 && method === 'state' && webStateCache) {
+      return webStateCache;
+    }
     let data = {};
     try { data = await response.json(); } catch {
       if (!response.ok) throw Error(response.status === 504 ? 'DESKTOP_REQUEST_TIMEOUT' : '连接失败。');
       throw Error('INVALID_RESPONSE');
     }
     if (!response.ok) throw Error(data.error || (response.status === 504 ? 'DESKTOP_REQUEST_TIMEOUT' : '连接失败。'));
+    if (method === 'state') {
+      const etag = response.headers.get('etag');
+      if (etag) { webStateEtag = etag; webStateCache = data; }
+    }
     return data;
   } catch (err) {
     if (err?.name === 'AbortError') throw Error(timedOut ? 'DESKTOP_REQUEST_TIMEOUT' : 'REQUEST_ABORTED');
@@ -195,6 +209,10 @@ async function action(method, p = {}, opts = {}) {
 }
 
 let state, selected, projectId, tab = 'chat', online = false, busy = false, generation = 0, polling, syncFailures = 0;
+const POLL_FAST_MS = 2000;
+const POLL_IDLE_MS = 15000;
+const ADMIN_POLL_MS = 15000;
+let pollTimer = null, lastAdminUsersSyncAt = 0, lastAdminDevicesSyncAt = 0, lastUsageSyncAt = 0;
 let knownUiVersion = null;
 const sessionCache = createSessionCache();
 const CONNECT_STEPS = [
@@ -1365,6 +1383,8 @@ function loginView(localName, restore = false, detail, serverUrl) {
     clearPendingAttachments();
     sidebarKey = searchKey = fleetKey = deviceKey = null;
     queueDeadlines.clear();
+    clearWebStateCache();
+    lastAdminUsersSyncAt = 0; lastAdminDevicesSyncAt = 0; lastUsageSyncAt = 0;
     groups.clear(); unfolded.clear(); fleet = []; adminUsers = []; adminUsage = null; usageLoading = false; usersKey = null; fleetKey = null; usageKey = null;
     quotaData = null; quotaLoading = false; quotaError = ''; quotaAutoLoaded = false;
     for (const id of ['sessions', 'devices', 'fleet', 'usage-summary-cards', 'usage-table', 'search-results', 'signed-user', 'account', 'notice', 'session-title', 'project', 'mode', 'consent-copy']) $(id).replaceChildren();
@@ -1836,6 +1856,7 @@ async function fetchAdminUsage(refreshQuota = false) {
     const data = await action('adminUsage', { range: usageRange, ...(refreshQuota ? { refreshQuota: true } : {}) });
     if (stamp !== generation || reqId !== usageReqSeq) return;
     adminUsage = data;
+    lastUsageSyncAt = Date.now();
     $('fleet-error').hidden = true;
   } catch (error) {
     if (stamp !== generation || reqId !== usageReqSeq) return;
@@ -2749,7 +2770,7 @@ async function loadOlderHistory() {
   }
 }
 
-async function sync() {
+async function sync({ forceAdmin = false } = {}) {
   const version = generation;
   let latest;
   try { latest = await action('state'); }
@@ -2806,26 +2827,57 @@ async function sync() {
   else if (state.user.isAdmin) {
     renderAdminTabs();
     const stamp = generation;
-    try {
-      const [list, users, usageRes] = await Promise.all([
-        action('admin'),
-        action('adminUsers'),
-        adminTab === 'usage' ? action('adminUsage', { range: usageRange }).catch(() => null) : Promise.resolve(null),
-      ]);
-      if (stamp !== generation || tab !== 'admin') return;
-      fleet = list; adminUsers = users;
-      if (usageRes) adminUsage = usageRes;
-      renderUsers(); renderFleet(); renderUsage(); $('fleet-error').hidden = true;
-    } catch (error) {
-      if (stamp !== generation || tab !== 'admin') return;
-      if (error.message.includes('LOGIN_REQUIRED')) { loginView(); return; }
-      $('fleet-error').hidden = false;
+    const now = Date.now();
+    const needDevices = adminTab === 'devices' && (forceAdmin || !fleet.length || now - lastAdminDevicesSyncAt >= ADMIN_POLL_MS);
+    const needUsers = adminTab === 'users' && (forceAdmin || !adminUsers.length || now - lastAdminUsersSyncAt >= ADMIN_POLL_MS);
+    const needUsage = adminTab === 'usage' && (forceAdmin || !adminUsage || now - lastUsageSyncAt >= ADMIN_POLL_MS);
+    if (needDevices || needUsers || needUsage) {
+      try {
+        const [list, users, usageRes] = await Promise.all([
+          needDevices ? action('admin') : Promise.resolve(null),
+          needUsers ? action('adminUsers') : Promise.resolve(null),
+          needUsage ? action('adminUsage', { range: usageRange }).catch(() => null) : Promise.resolve(null),
+        ]);
+        if (stamp !== generation || tab !== 'admin') return;
+        const doneAt = Date.now();
+        if (list) { fleet = list; lastAdminDevicesSyncAt = doneAt; }
+        if (users) { adminUsers = users; lastAdminUsersSyncAt = doneAt; }
+        if (usageRes) { adminUsage = usageRes; lastUsageSyncAt = doneAt; }
+        renderUsers(); renderFleet(); renderUsage(); $('fleet-error').hidden = true;
+      } catch (error) {
+        if (stamp !== generation || tab !== 'admin') return;
+        if (error.message.includes('LOGIN_REQUIRED')) { loginView(); return; }
+        $('fleet-error').hidden = false;
+      }
     }
   }
 }
+function desiredPollIntervalMs() {
+  if (restoring || !state || !online) return POLL_FAST_MS;
+  if (localConnectUntil && Date.now() < localConnectUntil) return POLL_FAST_MS;
+  if (state.sessions?.some(s => s.activeTurn || s.compacting)) return POLL_FAST_MS;
+  return POLL_IDLE_MS;
+}
+function scheduleNextPoll() {
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  if (document.hidden) return;
+  pollTimer = setTimeout(() => {
+    pollTimer = null;
+    if (!busy && (restoring || (state && !document.hidden))) {
+      void refresh(false);
+    } else {
+      scheduleNextPoll();
+    }
+  }, desiredPollIntervalMs());
+}
 async function refresh(force = false) {
-  if (polling) { await polling; if (force) await refresh(); return; }
-  polling = sync().catch(error => console.error('界面同步失败', error.name)).finally(() => { polling = null; });
+  if (polling) { await polling; if (force) return refresh(true); return; }
+  polling = sync({ forceAdmin: force })
+    .catch(error => console.error('界面同步失败', error.name))
+    .finally(() => {
+      polling = null;
+      scheduleNextPoll();
+    });
   return polling;
 }
 async function perform(fn, { refreshState = true } = {}) {
@@ -3486,8 +3538,14 @@ $('password-dialog').addEventListener('close', () => {
   if (!$('password-dialog').open) $('password-form').reset();
 });
 $('admin-nav').onclick = () => showAdmin();
-$('admin-tab-users').onclick = () => { adminTab = 'users'; renderAdminTabs(); renderUsers(); };
-$('admin-tab-devices').onclick = () => { adminTab = 'devices'; renderAdminTabs(); renderFleet(); };
+$('admin-tab-users').onclick = () => {
+  adminTab = 'users'; renderAdminTabs(); renderUsers();
+  if (!adminUsers.length || Date.now() - lastAdminUsersSyncAt >= ADMIN_POLL_MS) void refresh(true);
+};
+$('admin-tab-devices').onclick = () => {
+  adminTab = 'devices'; renderAdminTabs(); renderFleet();
+  if (!fleet.length || Date.now() - lastAdminDevicesSyncAt >= ADMIN_POLL_MS) void refresh(true);
+};
 $('admin-tab-usage').onclick = () => {
   adminTab = 'usage'; renderAdminTabs(); renderUsage();
   void fetchAdminUsage(false);
@@ -4705,13 +4763,18 @@ document.addEventListener('keydown', e => {
   if (e.key.toLowerCase() === 'k') { e.preventDefault(); if (!activeDialog()) openSearch(); }
   if (e.key.toLowerCase() === 'n' && (native || selectableProjects().length) && !activeDialog()) { e.preventDefault(); openThread(null); }
 });
-loginView(undefined, Boolean(native)); void refresh();
-setInterval(() => { if (!busy && (restoring || (state && !document.hidden))) void refresh(); }, 1500);
+loginView(undefined, Boolean(native)); void refresh(true);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && !busy) {
+  if (document.hidden) {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    return;
+  }
+  if (!busy) {
     streamReconnectAttempts = 0;
     clearStreamReconnect();
     void refresh(true).then(() => { if (tab === 'chat' && selected) ensureStream({ immediate: true }); });
+  } else {
+    scheduleNextPoll();
   }
 });
 window.addEventListener('online', () => {
