@@ -46,6 +46,11 @@ const revisionOf = bytes => 'file-v1:' + createHash('sha256').update(bytes).dige
 
 const MAC_VOLUME_CACHE_TTL_MS = 30000;
 const macVolumeUuidCache = new Map();
+const linuxVolumeUuidCache = new Map();
+const PERSISTENT_LINUX_FSID_TYPES = new Set([
+  'btrfs', 'zfs', 'ext2', 'ext3', 'ext4', 'ext2/ext3',
+  'xfs', 'f2fs', 'jfs', 'reiserfs', 'bcachefs',
+]);
 
 export function parseDfDevice(output) {
   if (typeof output !== 'string') return null;
@@ -64,6 +69,86 @@ export function parseDiskutilVolumeUuid(plistXml) {
     if (match?.[1]) return match[1].toUpperCase();
   }
   return null;
+}
+
+export function parseFindmntInfo(output) {
+  if (typeof output !== 'string') return { uuid: null, fstype: null };
+  const lines = output.trim().split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (!lines.length) return { uuid: null, fstype: null };
+  const line = lines[lines.length - 1];
+  const uuidMatch = /\bUUID="([^"]*)"/.exec(line);
+  const rawUuid = uuidMatch ? uuidMatch[1].trim() : '';
+  const uuid = /^[A-Za-z0-9-]{4,64}$/.test(rawUuid) ? rawUuid.toUpperCase() : null;
+  const fstypeMatch = /\bFSTYPE="([^"]*)"/.exec(line);
+  const rawType = fstypeMatch ? fstypeMatch[1].trim().toLowerCase() : '';
+  const fstype = rawType || null;
+  return { uuid, fstype };
+}
+
+export function parseStatfsInfo(output) {
+  if (typeof output !== 'string') return { fsid: null, fstype: null };
+  const lines = output.trim().split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (!lines.length) return { fsid: null, fstype: null };
+  const line = lines[lines.length - 1];
+  const match = /^([0-9A-Fa-f]{1,16})(?:\s+(.+))?$/.exec(line);
+  if (!match) return { fsid: null, fstype: null };
+  const rawFsid = match[1].toUpperCase();
+  const fsid = /^0+$/.test(rawFsid) ? null : rawFsid;
+  const rawType = match[2] ? match[2].trim().toLowerCase() : '';
+  const fstype = rawType || null;
+  return { fsid, fstype };
+}
+
+export function resolveLinuxVolumeUuid(
+  path,
+  devKey = null,
+  { execSyncFn = execFileSync, cache = linuxVolumeUuidCache, now = Date.now } = {},
+) {
+  const key = devKey === null ? null : String(devKey);
+  const cached = key !== null ? cache.get(key) : null;
+  if (cached && now() - cached.checkedAt < MAC_VOLUME_CACHE_TTL_MS) return cached.uuid;
+  let uuid = null;
+  let fstype = null;
+  try {
+    const out = execSyncFn('findmnt', ['-n', '-P', '-o', 'UUID,FSTYPE', '-T', path], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    });
+    ({ uuid, fstype } = parseFindmntInfo(out));
+  } catch {
+    if (cached) return cached.uuid;
+    uuid = null;
+    fstype = null;
+  }
+  let fsid = null;
+  let statType = null;
+  if (fstype === 'btrfs' || (!uuid && (!fstype || PERSISTENT_LINUX_FSID_TYPES.has(fstype)))) {
+    try {
+      const statOut = execSyncFn('stat', ['-f', '-c', '%i %T', path], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 3000,
+      });
+      ({ fsid, fstype: statType } = parseStatfsInfo(statOut));
+    } catch {
+      if (cached) return cached.uuid;
+    }
+  }
+  const effectiveType = fstype || statType;
+  let resolved = null;
+  if (effectiveType === 'btrfs') {
+    if (uuid && fsid) resolved = `${uuid}-${fsid}`;
+    else if (uuid) resolved = uuid;
+    else if (fsid) resolved = `FSID-${fsid}`;
+  } else if (uuid) {
+    resolved = uuid;
+  } else if (fsid && effectiveType && PERSISTENT_LINUX_FSID_TYPES.has(effectiveType)) {
+    resolved = `FSID-${fsid}`;
+  }
+  if (!resolved) return null;
+  if (key !== null) cache.set(key, { uuid: resolved, checkedAt: now() });
+  return resolved;
 }
 
 export function resolveMacVolumeUuid(
@@ -111,11 +196,14 @@ export function canMigrateLegacyRootIdentity(savedIdentity, currentIdentity) {
 
 export function identifyLinuxRoot(
   path,
-  { platform = process.platform, resolveVolumeUuid = resolveMacVolumeUuid } = {},
+  {
+    platform = process.platform,
+    resolveVolumeUuid = platform === 'darwin' ? resolveMacVolumeUuid : resolveLinuxVolumeUuid,
+  } = {},
 ) {
   const st = statSync(path, { bigint: true });
   if (realpathSync(path) !== path || !st.isDirectory()) fail('WORKSPACE_ROOT_CHANGED');
-  if (platform === 'darwin') {
+  if (platform === 'darwin' || platform === 'linux') {
     const volUuid = resolveVolumeUuid(path, st.dev);
     if (volUuid) return 'vol:' + volUuid + ':' + st.ino.toString();
   }

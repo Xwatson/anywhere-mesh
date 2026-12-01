@@ -207,6 +207,7 @@ class LinuxAgentClient extends DeviceClient {
       let root = this.profile.projects.find(x => x.path === p.path);
       if (root && root.inode !== inode) {
         root.inode = inode;
+        writeAtomic(this.profile.file, JSON.stringify({ secret: this.profile.secret, projects: this.profile.projects }));
       }
       if (!root) {
         root = { path: p.path, inode, localId: randomUUID(), label: p.label };

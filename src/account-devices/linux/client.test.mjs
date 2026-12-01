@@ -13,6 +13,9 @@ import {
   linuxWorkspace,
   parseDfDevice,
   parseDiskutilVolumeUuid,
+  parseFindmntInfo,
+  parseStatfsInfo,
+  resolveLinuxVolumeUuid,
   resolveMacVolumeUuid,
 } from '../linux-workspace.mjs';
 import { hash } from '../../execution/protocol.mjs';
@@ -376,4 +379,265 @@ test('linuxWorkspace.getRunningBgProcesses and DeviceClient.localState track loc
   let alive = true;
   try { process.kill(bgInfo.pid, 0); } catch { alive = false; }
   assert.equal(alive, false, 'disconnect/onClose must terminate local background processes');
+});
+
+test('Linux volume UUID/fsid parsing, Btrfs subvolume disambiguation, caching, and fallback', t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'anywhere-linux-root-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = join(dir, 'repo');
+  mkdirSync(repo, { recursive: true });
+  const st = statSync(repo, { bigint: true });
+
+  // parseFindmntInfo
+  assert.deepEqual(
+    parseFindmntInfo('UUID="48978059-b64e-4b83-8f1c-c4a17eba732d" FSTYPE="ext4"\n'),
+    { uuid: '48978059-B64E-4B83-8F1C-C4A17EBA732D', fstype: 'ext4' },
+  );
+  assert.deepEqual(
+    parseFindmntInfo('UUID="4761bbd9-566c-4555-938b-d11c2a583dc2" FSTYPE="btrfs"\n'),
+    { uuid: '4761BBD9-566C-4555-938B-D11C2A583DC2', fstype: 'btrfs' },
+  );
+  assert.deepEqual(
+    parseFindmntInfo('UUID="BCC618F1C618ADA0" FSTYPE="fuseblk"\n'),
+    { uuid: 'BCC618F1C618ADA0', fstype: 'fuseblk' },
+  );
+  assert.deepEqual(
+    parseFindmntInfo('UUID="1a58-2881" FSTYPE="vfat"\n'),
+    { uuid: '1A58-2881', fstype: 'vfat' },
+  );
+  assert.deepEqual(
+    parseFindmntInfo('UUID="" FSTYPE="tmpfs"\n'),
+    { uuid: null, fstype: 'tmpfs' },
+  );
+  assert.deepEqual(parseFindmntInfo(''), { uuid: null, fstype: null });
+  assert.deepEqual(parseFindmntInfo(null), { uuid: null, fstype: null });
+
+  // parseStatfsInfo
+  assert.deepEqual(parseStatfsInfo('d4ea6ac57c347997 btrfs\n'), { fsid: 'D4EA6AC57C347997', fstype: 'btrfs' });
+  assert.deepEqual(parseStatfsInfo('f8448bc7ae38f4c8 ext2/ext3\n'), { fsid: 'F8448BC7AE38F4C8', fstype: 'ext2/ext3' });
+  assert.deepEqual(parseStatfsInfo('0 fuseblk\n'), { fsid: null, fstype: 'fuseblk' });
+  assert.deepEqual(parseStatfsInfo('87191697523c5559 tmpfs\n'), { fsid: '87191697523C5559', fstype: 'tmpfs' });
+  assert.deepEqual(parseStatfsInfo(''), { fsid: null, fstype: null });
+  assert.deepEqual(parseStatfsInfo('not-hex ext4'), { fsid: null, fstype: null });
+
+  // ext4: single findmnt call, cached within TTL, retains cache on transient findmnt failure
+  const ext4Cache = new Map();
+  let nowMs = 1000;
+  let ext4Calls = 0;
+  let failExt4 = false;
+  const fakeExt4Exec = (cmd, args) => {
+    ext4Calls++;
+    if (failExt4) throw Error('findmnt transient failure');
+    assert.equal(cmd, 'findmnt');
+    assert.deepEqual(args, ['-n', '-P', '-o', 'UUID,FSTYPE', '-T', repo]);
+    return 'UUID="48978059-b64e-4b83-8f1c-c4a17eba732d" FSTYPE="ext4"\n';
+  };
+  const ext4Id = resolveLinuxVolumeUuid(repo, 66306n, { execSyncFn: fakeExt4Exec, cache: ext4Cache, now: () => nowMs });
+  assert.equal(ext4Id, '48978059-B64E-4B83-8F1C-C4A17EBA732D');
+  assert.equal(ext4Calls, 1);
+  nowMs += 5000;
+  assert.equal(resolveLinuxVolumeUuid(repo, 66306n, { execSyncFn: fakeExt4Exec, cache: ext4Cache, now: () => nowMs }), ext4Id);
+  assert.equal(ext4Calls, 1);
+  nowMs += 35000;
+  failExt4 = true;
+  assert.equal(resolveLinuxVolumeUuid(repo, 66306n, { execSyncFn: fakeExt4Exec, cache: ext4Cache, now: () => nowMs }), ext4Id);
+  assert.equal(ext4Calls, 2);
+
+  // btrfs: combines UUID + f_fsid to disambiguate subvolumes, retains cache if stat fails after TTL
+  const btrfsCache = new Map();
+  let btrfsNow = 2000;
+  let failStat = false;
+  const fakeBtrfsExec = subFsid => (cmd, args) => {
+    if (cmd === 'findmnt') return 'UUID="4761bbd9-566c-4555-938b-d11c2a583dc2" FSTYPE="btrfs"\n';
+    if (cmd === 'stat') {
+      assert.deepEqual(args, ['-f', '-c', '%i %T', repo]);
+      if (failStat) throw Error('stat transient failure');
+      return `${subFsid} btrfs\n`;
+    }
+    throw Error('unexpected cmd ' + cmd);
+  };
+  const subVol1 = resolveLinuxVolumeUuid(repo, 54n, { execSyncFn: fakeBtrfsExec('d4ea6ac57c347892'), cache: btrfsCache, now: () => btrfsNow });
+  const subVol2 = resolveLinuxVolumeUuid(repo, 56n, { execSyncFn: fakeBtrfsExec('d4ea6ac57c347997'), cache: btrfsCache, now: () => btrfsNow });
+  assert.equal(subVol1, '4761BBD9-566C-4555-938B-D11C2A583DC2-D4EA6AC57C347892');
+  assert.equal(subVol2, '4761BBD9-566C-4555-938B-D11C2A583DC2-D4EA6AC57C347997');
+  assert.notEqual(subVol1, subVol2);
+  btrfsNow += 35000;
+  failStat = true;
+  assert.equal(resolveLinuxVolumeUuid(repo, 56n, { execSyncFn: fakeBtrfsExec('d4ea6ac57c347997'), cache: btrfsCache, now: () => btrfsNow }), subVol2);
+
+  // btrfs/ext4 fallback to FSID-<FSID> when findmnt has no UUID or is unavailable
+  assert.equal(
+    resolveLinuxVolumeUuid(repo, 57n, {
+      cache: new Map(),
+      execSyncFn: cmd => (cmd === 'findmnt' ? 'UUID="" FSTYPE="btrfs"\n' : 'd4ea6ac57c347997 btrfs\n'),
+    }),
+    'FSID-D4EA6AC57C347997',
+  );
+  assert.equal(
+    resolveLinuxVolumeUuid(repo, 58n, {
+      cache: new Map(),
+      execSyncFn: cmd => {
+        if (cmd === 'findmnt') throw Error('ENOENT');
+        return 'f8448bc7ae38f4c8 ext2/ext3\n';
+      },
+    }),
+    'FSID-F8448BC7AE38F4C8',
+  );
+
+  // fuseblk/NTFS uses UUID even when f_fsid is 0
+  assert.equal(
+    resolveLinuxVolumeUuid(repo, 59n, {
+      cache: new Map(),
+      execSyncFn: cmd => {
+        assert.equal(cmd, 'findmnt');
+        return 'UUID="BCC618F1C618ADA0" FSTYPE="fuseblk"\n';
+      },
+    }),
+    'BCC618F1C618ADA0',
+  );
+
+  // tmpfs is ephemeral and must return null so identifyLinuxRoot falls back to st.dev:st.ino
+  assert.equal(
+    resolveLinuxVolumeUuid(repo, 60n, {
+      cache: new Map(),
+      execSyncFn: () => 'UUID="" FSTYPE="tmpfs"\n',
+    }),
+    null,
+  );
+  assert.equal(
+    resolveLinuxVolumeUuid(repo, 61n, {
+      cache: new Map(),
+      execSyncFn: cmd => {
+        if (cmd === 'findmnt') throw Error('ENOENT');
+        return '87191697523c5559 tmpfs\n';
+      },
+    }),
+    null,
+  );
+  const linuxFallbackId = identifyLinuxRoot(repo, { platform: 'linux', resolveVolumeUuid: () => null });
+  assert.equal(linuxFallbackId, `${st.dev.toString()}:${st.ino.toString()}`);
+
+  // Migration rules accept Linux vol:<UUID>-<FSID>:<ino> and vol:FSID-<FSID>:<ino>
+  const btrfsRootId = `vol:${subVol2}:${st.ino.toString()}`;
+  const fsidRootId = `vol:FSID-D4EA6AC57C347997:${st.ino.toString()}`;
+  assert.equal(canMigrateLegacyRootIdentity(`55:${st.ino.toString()}`, btrfsRootId), true);
+  assert.equal(canMigrateLegacyRootIdentity(`55:${st.ino.toString()}`, fsidRootId), true);
+  assert.equal(canMigrateLegacyRootIdentity(`55:${(st.ino + 1n).toString()}`, btrfsRootId), false);
+  assert.equal(canMigrateLegacyRootIdentity(`vol:OTHER-UUID:${st.ino.toString()}`, btrfsRootId), false);
+});
+
+test('LinuxClient auto-migrates legacy Linux Btrfs st.dev:st.ino records after reboot and executes tools via real Linux identifyRoot', async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'anywhere-linux-migrate-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = join(dir, 'data');
+  const defaultProj = join(root, 'project');
+  const userRepo = join(dir, 'my-btrfs-repo');
+  const replacedRepo = join(dir, 'replaced-repo');
+  const stateDir = join(root, 'state');
+  mkdirSync(defaultProj, { recursive: true });
+  mkdirSync(userRepo, { recursive: true });
+  mkdirSync(replacedRepo, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(join(userRepo, 'README.md'), 'hello linux\n');
+  const { certPath } = makeCert(dir);
+
+  const defaultIno = statSync(defaultProj, { bigint: true }).ino.toString();
+  const userIno = statSync(userRepo, { bigint: true }).ino.toString();
+  const replacedWrongIno = (statSync(replacedRepo, { bigint: true }).ino + 99999n).toString();
+  const secret = 'b'.repeat(64);
+  const localDefaultId = randomUUID();
+  const localUserId = randomUUID();
+  const localReplacedId = randomUUID();
+  const instFile = join(stateDir, 'installation.json');
+  writeFileSync(instFile, JSON.stringify({
+    secret,
+    projects: [
+      { path: defaultProj, inode: `55:${defaultIno}`, localId: localDefaultId },
+      { path: userRepo, inode: `55:${userIno}`, localId: localUserId, label: 'my-btrfs-repo' },
+      { path: replacedRepo, inode: `55:${replacedWrongIno}`, localId: localReplacedId, label: 'replaced-repo' },
+    ],
+  }), { mode: 0o600 });
+
+  // Part A: real LinuxClient with default linuxWorkspace() (exercises real identifyLinuxRoot on this host)
+  const expectedRealDefault = identifyLinuxRoot(defaultProj);
+  const expectedRealUser = identifyLinuxRoot(userRepo);
+  assert.match(expectedRealUser, /^vol:[A-Za-z0-9-]+:\d+$/);
+
+  const client = new LinuxClient(
+    { name: 'Linux Real Test', url: 'https://mesh.example.com', ca: certPath, stateDir, projects: [{ label: 'Linux 本地项目', path: defaultProj }] },
+    linuxWorkspace(),
+    { peer: { child: null, stop: async () => {} }, privatePaths: [root] },
+  );
+  t.after(async () => { await client.disconnect(false); });
+
+  const deviceId = randomUUID();
+  const wsDefaultId = randomUUID();
+  const wsUserId = randomUUID();
+  const wsReplacedId = randomUUID();
+  const signed = {
+    token: 'tok-test',
+    deviceId,
+    user: { id: 8, username: 'xingxing' },
+    projects: [
+      { id: wsDefaultId, deviceId, localId: localDefaultId, label: 'Linux 本地项目', mode: 'revoked', ready: false },
+      { id: wsUserId, deviceId, localId: localUserId, label: 'my-btrfs-repo', mode: 'execute', ready: false },
+      { id: wsReplacedId, deviceId, localId: localReplacedId, label: 'replaced-repo', mode: 'execute', ready: false },
+    ],
+  };
+  client.signed = signed;
+  client.attachProjects(signed, false);
+  client.setMode(client.local(wsUserId), 'execute');
+
+  const view = client.localState({ deviceId, projects: signed.projects.map(p => ({ ...p })) });
+  const vDefault = view.projects.find(p => p.id === wsDefaultId);
+  const vUser = view.projects.find(p => p.id === wsUserId);
+  const vReplaced = view.projects.find(p => p.id === wsReplacedId);
+
+  assert.equal(Boolean(vDefault.localUnavailable), false);
+  assert.equal(Boolean(vUser.localUnavailable), false);
+  assert.equal(vUser.localMode, 'execute');
+  assert.equal(vReplaced.localUnavailable, true);
+  assert.equal(vReplaced.ready, false);
+
+  const saved = JSON.parse(readFileSync(instFile, 'utf8'));
+  assert.equal(saved.secret, secret);
+  assert.equal(saved.projects.find(p => p.localId === localDefaultId).inode, expectedRealDefault);
+  assert.equal(saved.projects.find(p => p.localId === localUserId).inode, expectedRealUser);
+  assert.equal(saved.projects.find(p => p.localId === localReplacedId).inode, `55:${replacedWrongIno}`);
+
+  // End-to-end tool read passes assertRoot with the migrated identity
+  const userLocal = client.local(wsUserId);
+  assert.equal(userLocal.available, true);
+  const launchOp = userLocal.agent.launcher({
+    request: { kind: 'dc.tool', args: { tool: 'read_file', arguments: { path: 'README.md' } } },
+  }, userLocal.agent.grant);
+  assert.equal(launchOp.mutates, false);
+  const readRes = await launchOp.read();
+  assert.match(readRes.response.content[0].text, /hello linux/);
+
+  await assert.rejects(client.registerWorkspace(replacedRepo), /WORKSPACE_ROOT_CHANGED/);
+
+  // Part B: explicit Btrfs UUID+FSID migration check independent of host tmpdir() filesystem
+  const btrfsStateDir = join(dir, 'btrfs-state');
+  mkdirSync(btrfsStateDir, { recursive: true });
+  writeFileSync(join(btrfsStateDir, 'installation.json'), JSON.stringify({
+    secret,
+    projects: [
+      { path: defaultProj, inode: `55:${defaultIno}`, localId: localDefaultId },
+      { path: userRepo, inode: `55:${userIno}`, localId: localUserId, label: 'my-btrfs-repo' },
+    ],
+  }), { mode: 0o600 });
+  const btrfsVolId = '4761BBD9-566C-4555-938B-D11C2A583DC2-D4EA6AC57C347997';
+  const btrfsIdentify = p => identifyLinuxRoot(p, { platform: 'linux', resolveVolumeUuid: () => btrfsVolId });
+  const btrfsClient = new LinuxClient(
+    { name: 'Linux Btrfs Mock', url: 'https://mesh.example.com', ca: certPath, stateDir: btrfsStateDir, projects: [{ label: 'Linux 本地项目', path: defaultProj }] },
+    { ...linuxWorkspace(), identifyRoot: btrfsIdentify, canMigrateRoot: canMigrateLegacyRootIdentity },
+    { peer: { child: null, stop: async () => {} }, privatePaths: [root] },
+  );
+  t.after(async () => { await btrfsClient.disconnect(false); });
+  btrfsClient.signed = signed;
+  btrfsClient.attachProjects(signed, false);
+  const btrfsSaved = JSON.parse(readFileSync(join(btrfsStateDir, 'installation.json'), 'utf8'));
+  assert.equal(btrfsSaved.projects.find(p => p.localId === localDefaultId).inode, `vol:${btrfsVolId}:${defaultIno}`);
+  assert.equal(btrfsSaved.projects.find(p => p.localId === localUserId).inode, `vol:${btrfsVolId}:${userIno}`);
 });
