@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import vm from 'node:vm';
 import { SessionStore } from '../../session-host/store.mjs';
-import { formatTokenCount, highlightCode, renderThread } from '../ui/thread.js';
+import { formatTokenCount, highlightCode, renderLive, renderThread } from '../ui/thread.js';
 
 test('SessionStore.pageBefore loads tail 16 messages aligned on user_message and paginates backward losslessly', t => {
   const dir = mkdtempSync(join(tmpdir(), 'anywhere-paginate-'));
@@ -665,5 +665,186 @@ test('new chat requires explicit engine, model, and effort selection while prese
   assert.equal(mockH.els['model-select'].hidden, true);
   assert.equal(mockH.els['effort-select'].hidden, true);
   assert.equal(mockH.fns.pendingSelectionMissing(), null);
+});
+
+test('renderLive keeps thinking-body pinned to bottom during streaming while respecting manual scroll-up and collapse', () => {
+  class ScrollMockNode {
+    constructor(tag) {
+      this.localName = tag;
+      this.className = '';
+      this.dataset = {};
+      this.attributes = {};
+      this.children = [];
+      this.parentNode = null;
+      this.hidden = false;
+      this.open = false;
+      this._text = '';
+      this._scrollTop = 0;
+      this._listeners = new Map();
+    }
+    _isThinkingBody() {
+      return this.localName === 'div' && String(this.className || '').includes('thinking-body');
+    }
+    _isCollapsedThinking() {
+      return this._isThinkingBody() && (!this.parentNode || this.parentNode.open === false);
+    }
+    get clientHeight() {
+      if (!this._isThinkingBody()) return 0;
+      return this._isCollapsedThinking() ? 0 : 220;
+    }
+    get scrollHeight() {
+      if (!this._isThinkingBody()) return 0;
+      if (this._isCollapsedThinking()) return 0;
+      const lines = this.textContent ? this.textContent.split('\n').length : 0;
+      return Math.max(220, lines * 24);
+    }
+    get scrollTop() {
+      return this._scrollTop;
+    }
+    set scrollTop(v) {
+      const maxTop = Math.max(0, this.scrollHeight - this.clientHeight);
+      this._scrollTop = Math.max(0, Math.min(Number(v) || 0, maxTop));
+    }
+    set textContent(v) {
+      this._text = String(v);
+      for (const c of this.children) {
+        if (c && typeof c === 'object') c.parentNode = null;
+      }
+      this.children = [];
+    }
+    get textContent() {
+      return this._text + this.children.map(c => (typeof c === 'string' ? c : c.textContent)).join('');
+    }
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+    }
+    addEventListener(type, fn) {
+      const list = this._listeners.get(type) ?? [];
+      list.push(fn);
+      this._listeners.set(type, list);
+    }
+    dispatchEvent(type) {
+      for (const fn of this._listeners.get(type) ?? []) fn({ type, target: this });
+    }
+    _attach(child) {
+      if (child && typeof child === 'object') child.parentNode = this;
+    }
+    append(...items) {
+      for (const it of items) {
+        if (typeof it === 'string') {
+          if (it) this.children.push(it);
+        } else if (it?.localName === '#fragment') {
+          for (const fc of it.children) {
+            this._attach(fc);
+            this.children.push(fc);
+          }
+          it.children = [];
+        } else if (it) {
+          this._attach(it);
+          this.children.push(it);
+        }
+      }
+    }
+    insertBefore(node, refChild) {
+      const idx = refChild ? this.children.indexOf(refChild) : -1;
+      this._attach(node);
+      if (idx >= 0) this.children.splice(idx, 0, node);
+      else this.children.push(node);
+    }
+    replaceWith(newNode) {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) {
+        this.parentNode._attach(newNode);
+        this.parentNode.children.splice(idx, 1, newNode);
+        this.parentNode = null;
+      }
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    }
+    replaceChildren(...items) {
+      for (const c of this.children) {
+        if (c && typeof c === 'object') c.parentNode = null;
+      }
+      this.children = [];
+      this._text = '';
+      this.append(...items);
+    }
+  }
+
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: tag => new ScrollMockNode(tag),
+    createElementNS: (_ns, tag) => new ScrollMockNode(tag),
+    createTextNode: str => String(str),
+    createDocumentFragment: () => new ScrollMockNode('#fragment'),
+  };
+  try {
+    const lines = n => Array.from({ length: n }, (_, i) => `Thinking line ${i + 1}`).join('\n');
+    const container = new ScrollMockNode('div');
+
+    // 1. First tall chunk pins scrollbar to bottom (15 * 24 - 220 = 140)
+    renderLive(container, { thinking: lines(15), text: '' }, 'Antigravity');
+    assert.equal(container.hidden, false);
+    const details = container.children[0];
+    const body = details.children[1];
+    assert.equal(details.open, true);
+    assert.equal(body.scrollHeight, 360);
+    assert.equal(body.scrollTop, 140);
+
+    // 2. Subsequent deltas reuse the exact same DOM nodes and keep scrolling to bottom
+    renderLive(container, { thinking: lines(20), text: '' }, 'Antigravity');
+    assert.strictEqual(container.children[0], details);
+    assert.strictEqual(details.children[1], body);
+    assert.equal(body.scrollTop, 260);
+
+    // 3. Manual scroll-up pauses auto-scroll across further deltas
+    body.scrollTop = 20;
+    body.dispatchEvent('scroll');
+    renderLive(container, { thinking: lines(25), text: '' }, 'Antigravity');
+    assert.equal(body.scrollTop, 20);
+
+    // 4. Scrolling back near bottom (within 28px) resumes auto-scroll
+    body.scrollTop = body.scrollHeight - body.clientHeight - 20;
+    body.dispatchEvent('scroll');
+    renderLive(container, { thinking: lines(30), text: '' }, 'Antigravity');
+    assert.equal(body.scrollTop, 500);
+
+    // 5. Collapsing details stays collapsed across updates and re-pins upon reopening
+    details.open = false;
+    details.dispatchEvent('toggle');
+    renderLive(container, { thinking: lines(35), text: '' }, 'Antigravity');
+    assert.equal(details.open, false);
+    assert.equal(body.textContent.split('\n').length, 35);
+    details.open = true;
+    details.dispatchEvent('toggle');
+    assert.equal(body.scrollTop, 620);
+
+    // 6. Streaming assistant text alongside thinking preserves thinking DOM & scrollTop
+    renderLive(container, { thinking: lines(35), text: '回答开始' }, 'Antigravity');
+    assert.strictEqual(container.children[0], details);
+    assert.equal(body.scrollTop, 620);
+    renderLive(container, { thinking: lines(38), text: '回答继续' }, 'Antigravity');
+    assert.strictEqual(container.children[0], details);
+    assert.strictEqual(details.children[1], body);
+    assert.equal(body.scrollTop, 38 * 24 - 220);
+
+    // Clearing live empties container so next turn starts open & pinned
+    renderLive(container, { thinking: '', text: '' }, 'Antigravity');
+    assert.equal(container.hidden, true);
+    assert.equal(container.children.length, 0);
+    renderLive(container, { thinking: lines(15), text: '' }, 'Antigravity');
+    const nextDetails = container.children[0];
+    const nextBody = nextDetails.children[1];
+    assert.notStrictEqual(nextDetails, details);
+    assert.equal(nextDetails.open, true);
+    assert.equal(nextBody.scrollTop, 140);
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });
 

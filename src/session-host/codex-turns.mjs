@@ -76,6 +76,8 @@ function deviceInstructions(hasAttachments, cwd = '') {
   const placeholderHint = cwd ? ` (${cwd})` : '';
   return `The project is on a remote device; this host has no project files. Always use workspace_* tools with relative paths. When referencing project files in your replies, use workspace-relative markdown links such as [notes.md](docs/notes.md) or [notes.md](docs/notes.md#L10-L20)—never prepend this host's placeholder working directory${placeholderHint} or emit file:// URLs pointing to it.${att}`;
 }
+
+const THINKING_LANGUAGE_INSTRUCTIONS = "Language preference: Match the user's language in both your internal reasoning / thinking summaries and your final replies. 当用户使用中文提问时，思考过程与思考摘要也请尽量使用简体中文输出（代码标识符、文件路径、命令、报错原文与专有名词保持原文）。";
 function describeAttachments(text, atts) {
   if (!atts?.length) return text;
   const lines = atts.map(a => `- ${a.name} (id: ${a.id}, ${a.mime}, ${a.size} bytes${IMAGE_MIMES.has(a.mime) ? ', attached inline as image' : ''})`);
@@ -872,7 +874,7 @@ export class CodexTurns {
       const common = {
         cwd: this.cwd, sandbox: 'read-only', approvalPolicy: 'never',
         ...(opts.model ? { model: opts.model } : {}),
-        developerInstructions: [deviceInstructions(hasAtts, this.cwd), browserHint, memoryInstructions].filter(Boolean).join('\n\n'),
+        developerInstructions: [deviceInstructions(hasAtts, this.cwd), THINKING_LANGUAGE_INSTRUCTIONS, browserHint, memoryInstructions].filter(Boolean).join('\n\n'),
         config: { web_search: 'disabled' },
       };
       if (this.turn(t.id).cancelRequested) throw Error('TURN_STOPPED');

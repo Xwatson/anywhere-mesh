@@ -499,11 +499,15 @@ test('end-to-end cross-session & cross-engine memory (Codex <-> Antigravity) wit
   assert.ok(codexCaptured[0].toolNames.includes('memory_delete'));
   assert.match(codexCaptured[0].developerInstructions, /### AGENTS\.md\n# Project Rules\nUse pnpm test for verification\./);
   assert.match(codexCaptured[0].developerInstructions, /### CLAUDE\.md\nAlways update changelog on release\./);
+  assert.ok(codexCaptured[0].developerInstructions.includes('internal reasoning / thinking summaries'));
+  assert.ok(codexCaptured[0].developerInstructions.includes('简体中文'));
   const s1Events = store.page(s1.id, 0).events.map(e => e.event);
   assert.ok(s1Events.some(e => e.type === 'tool_call' && e.name === 'memory_save' && e.status === 'completed'));
 
   // Session 2 (BRAND-NEW session on Antigravity): automatically receives both memories + root docs, deletes 'deploy'
   const s2 = await runTurn('antigravity', 'Session 2', '检查并删除旧的 deploy 记忆');
+  assert.ok(agyCaptured.systemPromptAppend.includes('internal reasoning / thinking summaries'));
+  assert.ok(agyCaptured.systemPromptAppend.includes('简体中文'));
   assert.match(agyCaptured.systemPromptAppend, /\[Project Memories: my-repo\]/);
   assert.match(agyCaptured.systemPromptAppend, /- deploy: Deploy with bash scripts\/deploy-prod\.sh/);
   assert.match(agyCaptured.systemPromptAppend, /\[Account Global Preferences\]/);

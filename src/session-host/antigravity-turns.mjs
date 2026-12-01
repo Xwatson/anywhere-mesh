@@ -117,6 +117,8 @@ function deviceInstructions(hasAttachments, cwd = '') {
   return `The project is on a remote device; this host has no project files. Never call built-in local file/shell tools—only use ${MCP_NAME} (${MCP_PREFIX}*) tools with relative paths. When referencing project files in your replies, use workspace-relative markdown links such as [notes.md](docs/notes.md) or [notes.md](docs/notes.md#L10-L20)—never prepend this host's placeholder working directory${placeholderHint} or emit file:// URLs pointing to it. When waiting on long-running background commands, keep any single schedule timer <= 300 seconds (5 minutes) and re-check progress rather than sleeping silently for longer.${att}`;
 }
 
+const THINKING_LANGUAGE_INSTRUCTIONS = "Language preference: Match the user's language in both your internal reasoning / thinking summaries and your final replies. 当用户使用中文提问时，思考过程与思考摘要也请尽量使用简体中文输出（代码标识符、文件路径、命令、报错原文与专有名词保持原文）。";
+
 export function isScheduleToolUpdate(update) {
   if (!update || typeof update !== 'object') return false;
   const name = String(update.name ?? update.toolName ?? '').trim().toLowerCase();
@@ -1057,7 +1059,7 @@ export class AntigravityTurns {
       const sessionParams = {
         cwd: this.cwd,
         mcpServers,
-        _meta: { antigravity: { systemPrompt: { append: [deviceInstructions(hasAtts, this.cwd), browserHint, memoryInstructions].filter(Boolean).join('\n\n') } } },
+        _meta: { antigravity: { systemPrompt: { append: [deviceInstructions(hasAtts, this.cwd), THINKING_LANGUAGE_INSTRUCTIONS, browserHint, memoryInstructions].filter(Boolean).join('\n\n') } } },
       };
       if (this.turn(t.id).cancelRequested) throw Error('TURN_STOPPED');
       const acpSession = resume

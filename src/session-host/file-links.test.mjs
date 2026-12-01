@@ -236,6 +236,8 @@ test('AntigravityTurns instructs relative file links and strips placeholder cwd 
 
   assert.match(capturedSystemPrompt, /workspace-relative markdown links/);
   assert.ok(capturedSystemPrompt.includes(dir), 'system prompt should explicitly name the host placeholder cwd');
+  assert.ok(capturedSystemPrompt.includes('internal reasoning / thinking summaries'));
+  assert.ok(capturedSystemPrompt.includes('简体中文'));
 
   const persistedText = host.store.page(session.id, 0).events
     .filter(r => r.event.type === 'assistant_text')

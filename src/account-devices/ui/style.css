@@ -497,7 +497,7 @@ input:focus-visible, select:focus-visible { border-color: var(--accent); box-sha
 .thinking-step summary { width: fit-content; display: flex; align-items: center; gap: 6px; cursor: pointer; padding: 3px 6px; margin-left: -6px; border-radius: 6px; list-style: none; }
 .thinking-step summary::-webkit-details-marker { display: none; }
 .thinking-step summary:hover { background: var(--hover); color: var(--ink); }
-.thinking-body { margin-top: 5px; padding: 8px 12px; border-left: 2px solid var(--line); color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12.5px; line-height: 1.6; max-height: 220px; overflow: auto; }
+.thinking-body { margin-top: 5px; padding: 8px 12px; border-left: 2px solid var(--line); color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12.5px; line-height: 1.6; max-height: 220px; overflow: auto; overflow-anchor: none; }
 .turn-meta { font-size: 11px; color: var(--subtle); margin-top: -6px; }
 .live-area { display: grid; gap: 12px; margin-top: 14px; }
 .review-alert { margin-top: 14px; padding: 10px 12px; border-radius: 9px; background: var(--warning-bg); color: var(--warning); display: grid; gap: 8px; font-size: 12.5px; }

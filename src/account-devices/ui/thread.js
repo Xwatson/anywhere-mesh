@@ -1761,27 +1761,154 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
   container.replaceChildren(output);
 }
 
+const THINKING_PIN_THRESHOLD_PX = 28;
+
+function findChild(parent, pred) {
+  const kids = parent?.children;
+  if (!kids) return null;
+  for (let i = 0; i < kids.length; i++) {
+    if (pred(kids[i])) return kids[i];
+  }
+  return null;
+}
+
+function removeNode(parent, child) {
+  if (!child) return;
+  if (typeof child.remove === 'function') {
+    child.remove();
+    return;
+  }
+  if (Array.isArray(parent?.children)) {
+    const idx = parent.children.indexOf(child);
+    if (idx >= 0) parent.children.splice(idx, 1);
+  }
+}
+
+function insertChildBefore(parent, node, refChild) {
+  if (!refChild) {
+    parent.append(node);
+    return;
+  }
+  if (typeof parent.insertBefore === 'function') {
+    parent.insertBefore(node, refChild);
+    return;
+  }
+  if (Array.isArray(parent?.children)) {
+    const idx = parent.children.indexOf(refChild);
+    if (idx >= 0) {
+      parent.children.splice(idx, 0, node);
+      return;
+    }
+  }
+  parent.append(node);
+}
+
+function replaceChildNode(parent, oldChild, newChild) {
+  if (typeof oldChild?.replaceWith === 'function') {
+    oldChild.replaceWith(newChild);
+    return;
+  }
+  if (Array.isArray(parent?.children)) {
+    const idx = parent.children.indexOf(oldChild);
+    if (idx >= 0) {
+      parent.children.splice(idx, 1, newChild);
+      return;
+    }
+  }
+  removeNode(parent, oldChild);
+  parent.append(newChild);
+}
+
+function isThinkingBodyPinned(body) {
+  const sh = Number(body?.scrollHeight);
+  const ch = Number(body?.clientHeight);
+  const st = Number(body?.scrollTop);
+  if (!Number.isFinite(sh) || !Number.isFinite(ch) || !Number.isFinite(st)) return true;
+  return sh - ch - st <= THINKING_PIN_THRESHOLD_PX;
+}
+
+function pinThinkingBodyToBottom(body) {
+  if (body && typeof body.scrollHeight === 'number' && Number.isFinite(body.scrollHeight)) {
+    body.scrollTop = body.scrollHeight;
+  }
+}
+
 export function renderLive(container, live, engineLabel = 'Codex', { workspaceRoot = '' } = {}) {
   const hasContent = Boolean(live.thinking || live.text);
   container.hidden = !hasContent;
   if (!hasContent) { container.replaceChildren(); return; }
   const renderCtx = workspaceRoot ? { workspaceRoot } : null;
-  const frag = document.createDocumentFragment();
+  const existingDetails = findChild(container, n => n?.localName === 'details' && String(n.className || '').includes('thinking-step'));
+  const existingMsg = findChild(container, n => n?.localName === 'article' && String(n.className || '').includes('assistant-message'));
+
   if (live.thinking) {
-    const details = element('details', undefined, 'thinking-step');
-    details.open = true;
-    const summary = element('summary');
-    summary.append(icon('spark'), element('span', '思考中…'), icon('down'));
-    details.append(summary, element('div', live.thinking, 'thinking-body'));
-    frag.append(details);
+    if (!existingDetails) {
+      const details = element('details', undefined, 'thinking-step');
+      details.open = true;
+      if (details.dataset) {
+        details.dataset.pinned = '1';
+        details.dataset.lastScrollHeight = '0';
+      }
+      const summary = element('summary');
+      summary.append(icon('spark'), element('span', '思考中…'), icon('down'));
+      const body = element('div', live.thinking, 'thinking-body');
+      if (typeof body.addEventListener === 'function') {
+        body.addEventListener('scroll', () => {
+          if (details.open !== false && Number(body.clientHeight) > 0 && details.dataset) {
+            details.dataset.pinned = isThinkingBodyPinned(body) ? '1' : '0';
+          }
+        }, { passive: true });
+      }
+      if (typeof details.addEventListener === 'function') {
+        details.addEventListener('toggle', () => {
+          if (details.open && details.dataset?.pinned !== '0') {
+            pinThinkingBodyToBottom(body);
+            if (details.dataset && typeof body.scrollHeight === 'number' && Number.isFinite(body.scrollHeight)) {
+              details.dataset.lastScrollHeight = String(body.scrollHeight);
+            }
+          }
+        });
+      }
+      details.append(summary, body);
+      insertChildBefore(container, details, existingMsg);
+      pinThinkingBodyToBottom(body);
+      if (details.dataset && typeof body.scrollHeight === 'number' && Number.isFinite(body.scrollHeight)) {
+        details.dataset.lastScrollHeight = String(body.scrollHeight);
+      }
+    } else {
+      const body = findChild(existingDetails, n => String(n?.className || '').includes('thinking-body'));
+      if (body && body.textContent !== live.thinking) {
+        const prevHeight = Number(existingDetails.dataset?.lastScrollHeight || 0);
+        const bodyClientHeight = Number(body.clientHeight);
+        const isVisible = existingDetails.open !== false && (!Number.isFinite(bodyClientHeight) || bodyClientHeight > 0);
+        const wasPinned = !isVisible
+          ? existingDetails.dataset?.pinned !== '0'
+          : (prevHeight === 0 && existingDetails.dataset?.pinned !== '0') || isThinkingBodyPinned(body);
+        body.textContent = live.thinking;
+        if (existingDetails.dataset) existingDetails.dataset.pinned = wasPinned ? '1' : '0';
+        if (wasPinned && existingDetails.open !== false) pinThinkingBodyToBottom(body);
+        if (existingDetails.dataset && typeof body.scrollHeight === 'number' && Number.isFinite(body.scrollHeight)) {
+          existingDetails.dataset.lastScrollHeight = String(body.scrollHeight);
+        }
+      }
+    }
+  } else if (existingDetails) {
+    removeNode(container, existingDetails);
   }
+
   if (live.text) {
-    const msg = element('article', undefined, 'assistant-message');
-    const author = element('div', undefined, 'author'), mark = element('span', undefined, 'brand-mark');
-    mark.append(icon('terminal'));
-    author.append(mark, element('span', engineLabel));
-    msg.append(author, formatted(live.text, renderCtx));
-    frag.append(msg);
+    const prevState = existingMsg?._liveState;
+    if (!prevState || prevState.text !== live.text || prevState.engineLabel !== engineLabel || prevState.workspaceRoot !== workspaceRoot) {
+      const msg = element('article', undefined, 'assistant-message');
+      const author = element('div', undefined, 'author'), mark = element('span', undefined, 'brand-mark');
+      mark.append(icon('terminal'));
+      author.append(mark, element('span', engineLabel));
+      msg.append(author, formatted(live.text, renderCtx));
+      msg._liveState = { text: live.text, engineLabel, workspaceRoot };
+      if (existingMsg) replaceChildNode(container, existingMsg, msg);
+      else container.append(msg);
+    }
+  } else if (existingMsg) {
+    removeNode(container, existingMsg);
   }
-  container.replaceChildren(frag);
 }
