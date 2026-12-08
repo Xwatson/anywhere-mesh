@@ -17,9 +17,10 @@ const validBrowserUrl = (v) => {
   try { u = new URL(v); } catch { fail('INVALID_URL'); }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') fail('URL_SCHEME_DENIED');
 };
-const validTarget = (v) => { if (v !== undefined && v !== 'builtin' && v !== 'daily') fail('INVALID_BROWSER_TARGET'); };
+const validTarget = (v) => { if (v !== undefined && v !== 'builtin') fail('INVALID_BROWSER_TARGET'); };
 const validTabId = (v) => { if (v !== undefined) string(v, 128); };
 const validBool = (v) => { if (v !== undefined && typeof v !== 'boolean') fail('INVALID_BOOLEAN'); };
+const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 const toolFields = {
   read_file: ['path', 'offset', 'length'], read_multiple_files: ['paths'],
   write_file: ['path', 'content', 'mode', 'expectedRevision'], edit_block: ['file_path', 'old_string', 'new_string', 'expected_replacements', 'expectedRevision'],
@@ -33,7 +34,7 @@ const toolFields = {
   bg_output: ['processId', 'afterSeq', 'waitMs'],
   bg_input: ['processId', 'input'],
   bg_stop: ['processId'],
-  // Browser control tools (gated additionally by local device browser settings)
+  // Built-in dev browser control tools (gated additionally by local device browser settings)
   browser_status: [],
   browser_tabs: ['target'],
   browser_snapshot: ['target', 'tabId', 'maxNodes'],
@@ -47,6 +48,8 @@ const toolFields = {
   browser_scroll: ['target', 'tabId', 'deltaY', 'deltaX', 'ref', 'selector', 'to'],
   browser_eval: ['target', 'tabId', 'expression'],
   browser_tab_action: ['target', 'action', 'tabId', 'url'],
+  // User-installed local MCP plugins (gated strictly by local device PluginManager)
+  plugin_invoke: ['pluginId', 'toolName', 'arguments'],
 };
 const BG_TOOLS = new Set(['bg_start', 'bg_list', 'bg_output', 'bg_input', 'bg_stop']);
 const BROWSER_TOOLS = new Set([
@@ -89,6 +92,16 @@ export function validate(request, grant) {
     } else if (a.tool === 'bg_stop') {
       string(p.processId, 64);
     }
+    if (Buffer.byteLength(JSON.stringify(request)) > 262144) fail('REQUEST_TOO_LARGE');
+    return;
+  }
+  if (a.tool === 'plugin_invoke') {
+    string(p.pluginId, 24);
+    if (!PLUGIN_ID_RE.test(p.pluginId)) fail('INVALID_PLUGIN_ID');
+    string(p.toolName, 128);
+    if (/[\x00-\x1f]/.test(p.toolName)) fail('INVALID_PLUGIN_TOOL');
+    if (!p.arguments || typeof p.arguments !== 'object' || Array.isArray(p.arguments)) fail('INVALID_FIELDS');
+    if (Buffer.byteLength(JSON.stringify(p.arguments), 'utf8') > 196608) fail('REQUEST_TOO_LARGE');
     if (Buffer.byteLength(JSON.stringify(request)) > 262144) fail('REQUEST_TOO_LARGE');
     return;
   }

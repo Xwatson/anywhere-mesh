@@ -300,7 +300,7 @@ function httpGetRaw(url, { tls = {}, timeoutMs = 20000, signal, allowHttpLocalho
       timeout: timeoutMs,
       signal,
       headers: {
-        'User-Agent': 'AnywhereMesh-Updater/1',
+        'User-Agent': 'Telra-Updater/1',
         'Accept': '*/*',
         'Cache-Control': 'no-cache',
       },

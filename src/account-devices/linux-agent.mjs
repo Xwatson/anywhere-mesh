@@ -7,6 +7,7 @@ import { basename, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DeviceClient, request } from './client.mjs';
 import { BrowserManager } from '../browser/manager.mjs';
+import { PluginManager } from '../plugins/manager.mjs';
 import { linuxWorkspace } from './linux-workspace.mjs';
 import { LinuxPeer } from './linux/network.mjs';
 import { loadSavedServerUrl, normalizeServerUrl, readDefaultServerUrl, saveServerUrl } from './server-config.mjs';
@@ -33,8 +34,6 @@ function parseArgs(argv) {
     projects: [],
     direct: false,
     browserBuiltin: process.env.ANYWHERE_BROWSER_BUILTIN === '1',
-    browserDaily: process.env.ANYWHERE_BROWSER_DAILY === '1',
-    browserCdpUrl: process.env.ANYWHERE_BROWSER_CDP_URL || 'auto',
     checkUpdate: false,
     doUpdate: false,
     forceUpdate: false,
@@ -54,8 +53,6 @@ function parseArgs(argv) {
     else if (a === '--logout') opts.logout = true;
     else if (a === '--direct') opts.direct = true;
     else if (a === '--browser-builtin') opts.browserBuiltin = true;
-    else if (a === '--browser-daily') opts.browserDaily = true;
-    else if (a === '--browser-cdp-url') opts.browserCdpUrl = argv[++i];
     else if (a === '--check-update') opts.checkUpdate = true;
     else if (a === '--update') opts.doUpdate = true;
     else if (a === '--force') opts.forceUpdate = true;
@@ -65,16 +62,16 @@ function parseArgs(argv) {
       opts.projects.push({ path: p, label });
     } else if (a === '--help' || a === '-h') {
       console.log([
-        'AnywhereMesh Linux Device Agent',
+        'Telra Linux Device Agent',
         '',
         'Usage:',
-        '  anywhere-mesh-agent --url https://mesh.example.com --project /path/to/repo [--label my-repo] [--mode read|edit|execute]',
-        '  anywhere-mesh-agent --check-update [--url https://mesh.example.com]',
-        '  anywhere-mesh-agent --update [--url https://mesh.example.com] [--force]',
-        '  anywhere-mesh-agent --logout',
+        '  telra-agent --url https://agent.example.com --project /path/to/repo [--label my-repo] [--mode read|edit|execute]',
+        '  telra-agent --check-update [--url https://agent.example.com]',
+        '  telra-agent --update [--url https://agent.example.com] [--force]',
+        '  telra-agent --logout',
         '',
         'Options:',
-        '  --url <url>             Self-hosted server URL (e.g. https://mesh.example.com; remembered after first sign-in)',
+        '  --url <url>             Self-hosted server URL (e.g. https://agent.example.com; remembered after first sign-in)',
         '  --update-url <url>      Override update manifest base URL',
         '  --ca <file>             Deployment CA certificate path',
         '  --easytier <file>       Path to easytier-core binary',
@@ -355,7 +352,7 @@ async function notifyUpdateIfAvailable(opts) {
       runtimeAbi: meta.runtimeAbi,
     });
     if (decision.available) {
-      console.log(`[linux-agent] Update available: v${meta.version} -> v${decision.version} (run 'anywhere-mesh-agent --update' to upgrade)`);
+      console.log(`[linux-agent] Update available: v${meta.version} -> v${decision.version} (run 'telra-agent --update' to upgrade)`);
     }
   } catch {}
 }
@@ -373,25 +370,29 @@ async function main() {
   const peer = opts.direct ? null : new LinuxPeer(opts.state, opts.easytier, caBytes, opts.url);
   const browserManager = new BrowserManager({
     stateDir: opts.state,
-    initialSettings: (opts.browserBuiltin || opts.browserDaily)
-      ? {
-          builtin: { enabled: opts.browserBuiltin, autoShow: false },
-          daily: { enabled: opts.browserDaily, access: 'full', backend: 'cdp', cdpUrl: opts.browserCdpUrl },
-        }
+    initialSettings: opts.browserBuiltin
+      ? { builtin: { enabled: true, autoShow: false } }
       : null,
   });
-  const ws = linuxWorkspace({ browserManager });
-  const client = new LinuxAgentClient(
+  let client = null;
+  const pluginManager = new PluginManager({
+    stateDir: opts.state,
+    onChange: () => { client?.notifyWorkspaceChanged(); },
+  });
+  const ws = linuxWorkspace({ browserManager, pluginManager });
+  client = new LinuxAgentClient(
     { name: opts.name, url: opts.url, ca: opts.ca, stateDir: opts.state, projects: opts.projects },
-    { ...ws, browserManager },
+    { ...ws, browserManager, pluginManager },
     { serverUrl: opts.url, peer, direct: opts.direct },
   );
+  void pluginManager.initEnabled().catch(() => {});
 
   let closing = false;
   const shutdown = async sig => {
     if (closing) return;
     closing = true;
     console.log(`[linux-agent] Received ${sig}, shutting down cleanly...`);
+    await pluginManager.close().catch(() => {});
     await browserManager.close().catch(() => {});
     await client.stopAll().catch(() => {});
     process.exit(0);

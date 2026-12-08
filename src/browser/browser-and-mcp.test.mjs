@@ -11,10 +11,10 @@ import test from 'node:test';
 import { WebSocketServer } from '../execution/node_modules/ws/wrapper.mjs';
 import { buildAccessibilitySnapshot } from './accessibility.mjs';
 import { BrowserManager } from './manager.mjs';
-import { BrowserSettingsStore, normalizeCdpUrl } from './settings.mjs';
+import { BrowserSettingsStore } from './settings.mjs';
 import { findBrowserBinary } from './cdp-client.mjs';
 import { BackgroundProcessManager } from '../workspace/bg-processes.mjs';
-import { BROWSER_READ_TOOL_NAMES, BROWSER_TOOL_NAMES, PROCESS_TOOL_NAMES, browserInstructions, listTools, normalize } from '../workspace/catalog.mjs';
+import { BROWSER_TOOL_NAMES, PROCESS_TOOL_NAMES, browserInstructions, listTools, normalize } from '../workspace/catalog.mjs';
 import { linuxWorkspace } from '../account-devices/linux-workspace.mjs';
 import { DeviceClient } from '../account-devices/client.mjs';
 import { register } from '../desktop-commander/adapter.mjs';
@@ -25,47 +25,34 @@ import contract from '../account-devices/contract.cjs';
 
 if (!CAPABILITIES.includes('dc.tool.v1')) register();
 
-test('browser settings enforce loopback-only CDP URLs and persist atomically', t => {
+test('browser settings persist builtin config atomically and silently ignore legacy daily settings', t => {
   const dir = mkdtempSync(join(tmpdir(), 'anywhere-browser-cfg-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  assert.equal(normalizeCdpUrl('auto'), 'auto');
-  assert.equal(normalizeCdpUrl('9222'), 'http://127.0.0.1:9222');
-  assert.equal(normalizeCdpUrl('http://127.0.0.1:9333/'), 'http://127.0.0.1:9333');
-  assert.equal(normalizeCdpUrl('http://localhost:9222'), 'http://localhost:9222');
-  assert.throws(() => normalizeCdpUrl('http://192.168.1.10:9222'), /CDP_LOOPBACK_REQUIRED/);
-  assert.throws(() => normalizeCdpUrl('https://example.com:9222'), /CDP_LOOPBACK_REQUIRED/);
-  assert.throws(() => normalizeCdpUrl('file:///etc/passwd'), /INVALID_CDP_URL/);
+  // Simulate an older browser-settings.json containing legacy daily config
+  writeFileSync(join(dir, 'browser-settings.json'), JSON.stringify({
+    builtin: { enabled: true, autoShow: false },
+    daily: { enabled: true, access: 'read', backend: 'playwright-mcp', cdpUrl: 'http://127.0.0.1:9222' },
+  }));
 
   let changes = 0;
   const store = new BrowserSettingsStore(dir, { onChange: () => { changes++; } });
-  assert.equal(store.get().builtin.enabled, false);
-  assert.equal(store.get().builtin.autoShow, false);
-  assert.equal(store.get().daily.enabled, false);
+  assert.deepEqual(store.get(), { builtin: { enabled: true, autoShow: false } });
 
   const updated = store.update({
     builtin: { enabled: true, autoShow: true },
-    daily: { enabled: true, access: 'read', backend: 'playwright-mcp', cdpUrl: '9222' },
+    daily: { enabled: true },
   });
   assert.equal(changes, 1);
-  assert.equal(updated.builtin.enabled, true);
-  assert.equal(updated.builtin.autoShow, true);
-  assert.equal(updated.daily.access, 'read');
-  assert.equal(updated.daily.backend, 'playwright-mcp');
-  assert.equal(updated.daily.cdpUrl, 'http://127.0.0.1:9222');
+  assert.deepEqual(updated, { builtin: { enabled: true, autoShow: true } });
 
   const reloaded = new BrowserSettingsStore(dir);
   assert.deepEqual(reloaded.get(), updated);
 });
 
-test('desktop contract strictly validates all browser control IPC routes', () => {
+test('desktop contract strictly validates builtin browser IPC routes and rejects removed daily routes', () => {
   contract.validate('browserStatus', {});
-  contract.validate('browserUpdateSettings', {
-    builtin: { enabled: true, autoShow: true },
-    daily: { enabled: true, access: 'read', backend: 'chrome-devtools-mcp', cdpUrl: 'http://127.0.0.1:9222' },
-  });
-  contract.validate('browserTestDaily', { cdpUrl: 'auto' });
-  contract.validate('browserLaunchDaily', { port: 9222 });
+  contract.validate('browserUpdateSettings', { builtin: { enabled: true, autoShow: true } });
   contract.validate('browserShowBuiltin', {});
   contract.validate('browserHideBuiltin', {});
   contract.validate('browserResetBuiltin', {});
@@ -75,9 +62,9 @@ test('desktop contract strictly validates all browser control IPC routes', () =>
   contract.validate('browserDockNavigate', { action: 'selectTab', tabId: 'tab-1234' });
 
   assert.throws(() => contract.validate('browserUpdateSettings', { builtin: { enabled: 'yes' } }), /INVALID_FIELDS/);
-  assert.throws(() => contract.validate('browserUpdateSettings', { daily: { access: 'admin' } }), /INVALID_FIELDS/);
-  assert.throws(() => contract.validate('browserUpdateSettings', { daily: { backend: 'evil-mcp' } }), /INVALID_FIELDS/);
-  assert.throws(() => contract.validate('browserLaunchDaily', { port: 80 }), /INVALID_FIELDS/);
+  assert.throws(() => contract.validate('browserUpdateSettings', { daily: { enabled: true } }), /INVALID_FIELDS/);
+  assert.throws(() => contract.validate('browserTestDaily', { cdpUrl: 'auto' }), /INVALID_FIELDS/);
+  assert.throws(() => contract.validate('browserLaunchDaily', { port: 9222 }), /INVALID_FIELDS/);
   assert.throws(() => contract.validate('browserDockSync', { bounds: { x: -1, y: 0, width: 100, height: 100 } }), /INVALID_FIELDS/);
   assert.throws(() => contract.validate('browserDockNavigate', { action: 'goto', url: 'file:///etc/passwd' }), /URL_SCHEME_DENIED/);
   assert.throws(() => contract.validate('browserDockNavigate', { action: 'selectTab' }), /INVALID_FIELDS/);
@@ -103,7 +90,7 @@ test('buildAccessibilitySnapshot compacts AX tree and emits stable refs mapped t
   assert.equal(snap.refMap.get('e3')?.backendDOMNodeId, 103);
 });
 
-test('catalog dynamically adapts browser target enum, read-only daily mode, and rejects dangerous URLs', () => {
+test('catalog adapts builtin browser target enum and rejects dangerous URLs and removed daily target', () => {
   const readGrant = { revoked: false, mode: 'read', capabilities: ['dc.tool', 'dc.search'] };
   const execGrant = { revoked: false, mode: 'execute', capabilities: ['dc.tool', 'dc.search', 'workspace.write', 'workspace.exec'] };
 
@@ -116,23 +103,24 @@ test('catalog dynamically adapts browser target enum, read-only daily mode, and 
   const withBg = listTools(execGrant, true, ['workspace_read_file', ...PROCESS_TOOL_NAMES]);
   assert.ok(withBg.some(t => t.name === 'workspace_bg_start'));
 
-  // Daily read-only mode advertises ONLY read browser tools and narrows target enum to ['daily']
-  const dailyReadSandbox = {
+  // Builtin browser enabled advertises browser tools scoped strictly to ['builtin']
+  const builtinSandbox = {
     platform: 'linux',
-    supportedTools: ['workspace_read_file', ...BROWSER_READ_TOOL_NAMES],
-    browser: { builtin: { enabled: false }, daily: { enabled: true, access: 'read', backend: 'cdp' } },
+    supportedTools: ['workspace_read_file', ...BROWSER_TOOL_NAMES],
+    browser: { builtin: { enabled: true } },
   };
-  const dailyReadTools = listTools(readGrant, true, dailyReadSandbox.supportedTools, dailyReadSandbox);
-  assert.ok(dailyReadTools.some(t => t.name === 'browser_snapshot'));
-  assert.ok(!dailyReadTools.some(t => t.name === 'browser_click'));
-  const snapSchema = dailyReadTools.find(t => t.name === 'browser_snapshot').inputSchema;
-  assert.deepEqual(snapSchema.properties.target.enum, ['daily']);
-  assert.match(browserInstructions(dailyReadSandbox), /read-only/);
+  const builtinTools = listTools(readGrant, true, builtinSandbox.supportedTools, builtinSandbox);
+  assert.ok(builtinTools.some(t => t.name === 'browser_snapshot'));
+  assert.ok(builtinTools.some(t => t.name === 'browser_click'));
+  const snapSchema = builtinTools.find(t => t.name === 'browser_snapshot').inputSchema;
+  assert.deepEqual(snapSchema.properties.target.enum, ['builtin']);
+  assert.match(browserInstructions(builtinSandbox), /Built-in dev browser/);
 
-  // Dangerous URL schemes rejected at schema/adapter validation layer
+  // Dangerous URL schemes & removed daily target rejected at schema/adapter validation layer
   assert.throws(() => normalize('browser_navigate', { url: 'file:///etc/passwd' }), /URL_SCHEME_DENIED/);
   assert.throws(() => normalize('browser_navigate', { url: 'javascript:alert(1)' }), /URL_SCHEME_DENIED/);
   assert.throws(() => normalize('browser_navigate', { url: 'anywhere-desktop://app/index.html' }), /URL_SCHEME_DENIED/);
+  assert.throws(() => normalize('browser_navigate', { url: 'http://localhost:5173', target: 'daily' }), /INVALID_BROWSER_TARGET/);
   normalize('browser_navigate', { url: 'http://localhost:5173', target: 'builtin' });
 });
 
@@ -229,11 +217,11 @@ test('BackgroundProcessManager supports start, streaming output cursor, stdin, s
   assert.equal(alive, false, 'Background process must be killed when execute permission is downgraded');
 });
 
-test('BrowserManager orchestrates built-in Electron bridge and daily CDP takeover with strict permission isolation', async t => {
+test('BrowserManager orchestrates built-in Electron bridge with strict permission isolation', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'anywhere-browser-mgr-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  // 1. Mock Electron built-in browser HTTP bridge
+  // Mock Electron built-in browser HTTP bridge
   const token = randomBytes(16).toString('hex');
   const builtinEvents = [];
   let builtinVisible = false;
@@ -284,50 +272,6 @@ test('BrowserManager orchestrates built-in Electron bridge and daily CDP takeove
   t.after(() => builtinServer.close());
   const builtinUrlEndpoint = `http://127.0.0.1:${builtinServer.address().port}/action`;
 
-  // 2. Mock Daily Chrome CDP server (HTTP discovery + WebSocket CDP)
-  let dailyWsClosed = false;
-  const wss = new WebSocketServer({ noServer: true });
-  wss.on('connection', ws => {
-    ws.on('close', () => { dailyWsClosed = true; });
-    ws.on('message', raw => {
-      const msg = JSON.parse(raw.toString());
-      let result = {};
-      if (msg.method === 'Runtime.evaluate') {
-        const expr = msg.params?.expression || '';
-        if (expr.includes('location.href')) result = { result: { value: { url: 'https://mail.example.com', title: 'Daily Inbox' } } };
-        else result = { result: { value: 42 } };
-      } else if (msg.method === 'Accessibility.getFullAXTree') {
-        result = {
-          nodes: [
-            { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Daily Inbox' }, childIds: ['2'] },
-            { nodeId: '2', role: { value: 'heading' }, name: { value: 'Inbox (3)' }, backendDOMNodeId: 9, childIds: [] },
-          ],
-        };
-      } else if (msg.method === 'Page.captureScreenshot') {
-        result = { data: fakeJpeg };
-      }
-      ws.send(JSON.stringify({ id: msg.id, result }));
-    });
-  });
-
-  const dailyServer = http.createServer((req, res) => {
-    const port = dailyServer.address().port;
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    if (req.url === '/json/version') {
-      res.end(JSON.stringify({ Browser: 'Chrome/136.0-Mock', 'Protocol-Version': '1.3', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/1` }));
-      return;
-    }
-    if (req.url === '/json/list') {
-      res.end(JSON.stringify([{ id: 'daily-tab-1', type: 'page', title: 'Daily Inbox', url: 'https://mail.example.com', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/1` }]));
-      return;
-    }
-    res.end('{}');
-  });
-  dailyServer.on('upgrade', (req, sock, head) => wss.handleUpgrade(req, sock, head, ws => wss.emit('connection', ws)));
-  await new Promise(resolve => dailyServer.listen(0, '127.0.0.1', resolve));
-  t.after(() => { wss.close(); dailyServer.close(); });
-  const dailyHttpUrl = `http://127.0.0.1:${dailyServer.address().port}`;
-
   const mgr = new BrowserManager({
     stateDir: dir,
     builtinBridgeUrl: builtinUrlEndpoint,
@@ -335,14 +279,14 @@ test('BrowserManager orchestrates built-in Electron bridge and daily CDP takeove
   });
   t.after(() => mgr.close());
 
-  // Initially both disabled
+  // Initially disabled
   assert.deepEqual(mgr.supportedTools(), []);
   await assert.rejects(() => mgr.execute('browser_snapshot', {}), /BROWSER_DISABLED/);
 
-  // Enable built-in dev browser only
+  // Enable built-in dev browser
   mgr.updateSettings({ builtin: { enabled: true, autoShow: true } });
   assert.equal(mgr.supportedTools().length, BROWSER_TOOL_NAMES.length);
-  await assert.rejects(() => mgr.execute('browser_snapshot', { target: 'daily' }), /BROWSER_DAILY_DISABLED/);
+  await assert.rejects(() => mgr.execute('browser_snapshot', { target: 'daily' }), /INVALID_BROWSER_TARGET/);
 
   const nav = await mgr.execute('browser_navigate', { url: 'http://localhost:5173/app' });
   assert.equal(nav.ok, true);
@@ -360,26 +304,10 @@ test('BrowserManager orchestrates built-in Electron bridge and daily CDP takeove
   assert.equal(shot.response.content[0].mimeType, 'image/jpeg');
   assert.equal(shot.response.content[0].data, fakeJpeg);
 
-  // Enable daily browser in READ-ONLY mode
-  const probe = await mgr.testDailyConnection(dailyHttpUrl);
-  assert.equal(probe.ok, true);
-  assert.equal(probe.browser, 'Chrome/136.0-Mock');
-  assert.equal(probe.tabCount, 1);
-
-  mgr.updateSettings({ daily: { enabled: true, access: 'read', cdpUrl: dailyHttpUrl } });
-  const dailySnap = await mgr.execute('browser_snapshot', { target: 'daily' });
-  assert.match(dailySnap.response.content[0].text, /Inbox \(3\)/);
-  await assert.rejects(() => mgr.execute('browser_eval', { target: 'daily', expression: '1+1' }), /BROWSER_DAILY_READONLY/);
-
-  // Upgrade daily browser to FULL mode -> eval succeeds
-  mgr.updateSettings({ daily: { access: 'full' } });
-  const dailyEval = await mgr.execute('browser_eval', { target: 'daily', expression: '21*2' });
-  assert.equal(dailyEval.response.content[0].text, '42');
-
-  // Turning daily browser OFF immediately closes CDP WebSocket
-  mgr.updateSettings({ daily: { enabled: false } });
-  await new Promise(r => setTimeout(r, 80));
-  assert.equal(dailyWsClosed, true);
+  // Turning builtin browser OFF revokes access immediately
+  mgr.updateSettings({ builtin: { enabled: false } });
+  assert.deepEqual(mgr.supportedTools(), []);
+  await assert.rejects(() => mgr.execute('browser_snapshot', {}), /BROWSER_DISABLED/);
 });
 
 test('end-to-end Codex turn dynamically discovers browser tools when toggled ON and receives inline screenshot', async t => {

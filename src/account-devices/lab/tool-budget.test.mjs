@@ -540,7 +540,7 @@ test('CodexTurns handles >60 calls with O(1) reconcile, differentiated mutation 
   assert.equal(preFailDone.status, 'failed');
   const write1Done = s2All.filter(e => e.type === 'tool_call' && e.id === 'write-1').at(-1);
   assert.equal(write1Done.status, 'completed');
-  assert.doesNotMatch(write1Done.output, /AnywhereMesh Budget/);
+  assert.doesNotMatch(write1Done.output, /Telra Budget/);
   const s2End = s2All.find(e => e.type === 'turn_end');
   assert.deepEqual(s2End.toolCalls, { total: 3, mutations: 2 });
 });

@@ -1,3 +1,5 @@
+import { buildLineDiff, parsePatchSections, renderMathNode, renderMermaidToSvg, svgToDataUrl } from './rich-render.js';
+
 export function element(tag, text, className) {
   const result = document.createElement(tag);
   if (text !== undefined) result.textContent = text;
@@ -170,6 +172,32 @@ function findMarkdownLink(text, startIdx) {
   return { rawLabel, rawTarget, endIdx: j + 1 };
 }
 
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|ico|bmp|avif)$/i;
+
+function extractWorkspaceRelativeImagePath(rawTarget, ctx = null) {
+  let target = String(rawTarget || '').trim();
+  if (!target) return null;
+  target = target.split('#')[0].split('?')[0];
+  if (/^file:\/\//i.test(target)) {
+    const info = parseFileUrl(target, null);
+    if (!info?.path) return null;
+    target = info.path;
+  }
+  try { target = decodeURIComponent(target); } catch {}
+  const { path: stripped } = stripServerPlaceholderRoot(target);
+  let p = String(stripped || '').replace(/\\/g, '/');
+  const wsRoot = typeof ctx?.workspaceRoot === 'string' ? ctx.workspaceRoot.trim().replace(/\\/g, '/').replace(/\/+$/, '') : '';
+  if (wsRoot && (p === wsRoot || p.startsWith(wsRoot + '/'))) {
+    p = p.slice(wsRoot.length + 1);
+  }
+  p = p.replace(/^(?:\.\/)+/, '').replace(/\/{2,}/g, '/');
+  if (!p || p.startsWith('/') || /^[A-Za-z]:\//.test(p)) return null;
+  const segs = p.split('/');
+  if (segs.some(seg => !seg || seg === '.' || seg === '..')) return null;
+  if (!IMAGE_EXT_RE.test(p)) return null;
+  return p;
+}
+
 function renderLinkNode(rawLabel, rawTarget, ctx = null) {
   const cleanLabel = unwrapCodeLabel(rawLabel);
   if (/^file:\/\//i.test(rawTarget)) {
@@ -178,15 +206,20 @@ function renderLinkNode(rawLabel, rawTarget, ctx = null) {
     const label = info?.stripped ? cleanPlaceholderLabel(cleanLabel) : cleanLabel;
     return makeFileChip(label, filePath, info?.lineRange || '', info?.rawUrl ?? rawTarget);
   }
-  if (/^https?:\/\//i.test(rawTarget)) {
+  if (/^(?:https?|mailto):/i.test(rawTarget)) {
     try {
       const u = new URL(rawTarget);
-      if (u.protocol === 'http:' || u.protocol === 'https:') {
+      if (u.protocol === 'http:' || u.protocol === 'https:' || u.protocol === 'mailto:') {
         const a = element('a', undefined, 'md-link');
         a.href = u.href;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
+        if (u.protocol !== 'mailto:') {
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+        }
         inline(a, cleanLabel, false, ctx);
+        const extIcon = icon('ext');
+        extIcon.setAttribute('class', 'icon md-link-ext');
+        a.append(extIcon);
         return a;
       }
     } catch {}
@@ -199,19 +232,89 @@ function renderLinkNode(rawLabel, rawTarget, ctx = null) {
   return document.createTextNode(cleanLabel);
 }
 
+function makeInteractiveImageFigure({ src, alt, name, size = 0, mime = '', wsImgPath = '', attId = '', sessionId = '', externalHref = '', fileChip = null }) {
+  const fig = element('figure', undefined, 'md-img-card');
+  const btn = element('button', undefined, 'md-img-btn');
+  btn.type = 'button';
+  btn.dataset.previewName = name || alt || '图片';
+  if (size) btn.dataset.previewSize = String(size);
+  if (mime) btn.dataset.previewMime = mime;
+  if (src) btn.dataset.previewUrl = src;
+  if (attId) btn.dataset.attId = attId;
+  if (wsImgPath) btn.dataset.wsImgPath = wsImgPath;
+  if (sessionId) btn.dataset.sessionId = sessionId;
+  btn.title = `点击查看大图：${name || alt || '图片'}`;
+  btn.setAttribute('aria-label', `预览图片 ${name || alt || '图片'}`);
+
+  const img = element('img', undefined, 'md-inline-img');
+  img.alt = alt || name || '图片';
+  img.loading = 'lazy';
+  if (externalHref) img.setAttribute('referrerpolicy', 'no-referrer');
+  if (src) {
+    img.src = src;
+  } else {
+    img.dataset.deferredMedia = attId ? 'attachment' : 'workspace';
+    if (attId) img.dataset.attId = attId;
+    if (wsImgPath) img.dataset.wsImgPath = wsImgPath;
+    if (sessionId) img.dataset.sessionId = sessionId;
+  }
+  btn.append(img);
+  fig.append(btn);
+
+  if (externalHref || fileChip || (alt && alt !== '图片')) {
+    const cap = element('figcaption', undefined, 'md-img-cap');
+    if (externalHref) {
+      const a = element('a', undefined, 'md-link');
+      a.href = externalHref;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.append(alt || name || externalHref);
+      const extIcon = icon('ext');
+      extIcon.setAttribute('class', 'icon md-link-ext');
+      a.append(extIcon);
+      cap.append(a);
+    } else if (fileChip) {
+      if (alt && alt !== '图片' && alt !== name) cap.append(element('span', alt, 'md-img-cap-text'));
+      cap.append(fileChip);
+    } else {
+      cap.append(element('span', alt, 'md-img-cap-text'));
+    }
+    fig.append(cap);
+  }
+  return fig;
+}
+
 function renderImageNode(rawAlt, rawTarget, ctx = null) {
   const alt = rawAlt.trim() || '图片';
-  if (/^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i.test(rawTarget)) {
-    const img = element('img', undefined, 'md-inline-img');
-    img.src = rawTarget;
-    img.alt = alt;
-    img.loading = 'lazy';
-    return img;
+  if (/^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|avif|x-icon|svg\+xml);base64,[A-Za-z0-9+/=]+$/i.test(rawTarget)) {
+    const mime = rawTarget.slice(5, rawTarget.indexOf(';')).toLowerCase();
+    return makeInteractiveImageFigure({ src: rawTarget, alt, name: alt, mime });
+  }
+  const attRef = rawTarget.match(/^(?:attachment:|\/api\/sessions\/[a-f0-9-]{36}\/attachments\/)([a-f0-9-]{36})$/i);
+  if (attRef && ctx?.sessionId) {
+    const attId = attRef[1];
+    const webSrc = ctx.isWeb ? `/api/sessions/${ctx.sessionId}/attachments/${attId}` : '';
+    return makeInteractiveImageFigure({ src: webSrc, alt, name: alt, attId, sessionId: ctx.sessionId });
   }
   if (/^https?:\/\//i.test(rawTarget)) {
+    try {
+      const u = new URL(rawTarget);
+      if (u.protocol === 'https:') {
+        const baseName = decodeURIComponent(u.pathname.split('/').filter(Boolean).at(-1) || alt);
+        return makeInteractiveImageFigure({ src: u.href, alt, name: baseName, externalHref: u.href });
+      }
+    } catch {}
     return renderLinkNode(alt, rawTarget, ctx);
   }
   if (/^file:\/\//i.test(rawTarget) || !/^[a-z][a-z0-9+.-]*:/i.test(rawTarget)) {
+    const wsRel = extractWorkspaceRelativeImagePath(rawTarget, ctx);
+    if (wsRel && ctx?.sessionId) {
+      const baseName = wsRel.split('/').filter(Boolean).at(-1) || wsRel;
+      const resolved = resolveWorkspacePath(wsRel, ctx.workspaceRoot);
+      const fileChip = makeFileChip(baseName, resolved);
+      const webSrc = ctx.isWeb ? `/api/sessions/${ctx.sessionId}/workspace-image?path=${encodeURIComponent(wsRel)}` : '';
+      return makeInteractiveImageFigure({ src: webSrc, alt, name: baseName, wsImgPath: wsRel, sessionId: ctx.sessionId, fileChip });
+    }
     return renderLinkNode(alt, rawTarget, ctx);
   }
   return document.createTextNode(alt);
@@ -277,6 +380,50 @@ function trimAutolinkUrl(raw) {
     break;
   }
   return url;
+}
+
+function findInlineMathClose(text, startIdx) {
+  if (startIdx >= text.length || /\s/.test(text[startIdx]) || text[startIdx] === '$') return -1;
+  let i = startIdx;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\n') return -1;
+    if (ch === '\\' && i + 1 < text.length) { i += 2; continue; }
+    if (ch === '`') return -1;
+    if (ch === '$') {
+      if (i > startIdx && !/\s/.test(text[i - 1]) && text[i + 1] !== '$' && !/[0-9]/.test(text[i + 1] || '')) {
+        return i;
+      }
+      return -1;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function findRefLink(text, startIdx, linkDefs) {
+  if (!linkDefs || !linkDefs.size) return null;
+  let i = startIdx + 1;
+  let inCode = false;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\n') return null;
+    if (ch === '`') inCode = !inCode;
+    else if (!inCode && ch === ']') break;
+    i++;
+  }
+  if (i >= text.length || text[i] !== ']') return null;
+  const rawLabel = text.slice(startIdx + 1, i);
+  if (!rawLabel.trim()) return null;
+  if (text[i + 1] === '[') {
+    const closeRef = text.indexOf(']', i + 2);
+    if (closeRef > i + 1 && !text.slice(i + 2, closeRef).includes('\n')) {
+      const refKey = (text.slice(i + 2, closeRef).trim() || rawLabel.trim()).toLowerCase();
+      const target = linkDefs.get(refKey);
+      if (target) return { rawLabel, rawTarget: target, endIdx: closeRef + 1 };
+    }
+  }
+  return null;
 }
 
 function inline(parent, text, allowLinks = true, ctx = null) {
@@ -382,12 +529,63 @@ function inline(parent, text, allowLinks = true, ctx = null) {
         }
       }
     }
+    if (ch === '\\' && text[cursor + 1] === '(') {
+      const close = text.indexOf('\\)', cursor + 2);
+      if (close > cursor + 2 && !text.slice(cursor + 2, close).includes('\n')) {
+        flushPlain(cursor);
+        parent.append(renderMathNode(text.slice(cursor + 2, close), false));
+        cursor = plainStart = close + 2;
+        continue;
+      }
+    }
+    if (ch === '$' && text[cursor + 1] !== '$' && (!text[cursor - 1] || text[cursor - 1] !== '\\')) {
+      const close = findInlineMathClose(text, cursor + 1);
+      if (close > cursor + 1) {
+        const expr = text.slice(cursor + 1, close);
+        if (!/^\d+(?:[.,]\d+)?$/.test(expr)) {
+          flushPlain(cursor);
+          parent.append(renderMathNode(expr, false));
+          cursor = plainStart = close + 1;
+          continue;
+        }
+      }
+    }
+    if (ch === '=' && text[cursor + 1] === '=') {
+      const next = text[cursor + 2];
+      if (next && !/\s/.test(next)) {
+        const close = findDelimClose(text, cursor + 2, '==', false);
+        if (close > cursor + 2) {
+          flushPlain(cursor);
+          const mark = element('mark', undefined, 'md-mark');
+          inline(mark, text.slice(cursor + 2, close), allowLinks, ctx);
+          parent.append(mark);
+          cursor = plainStart = close + 2;
+          continue;
+        }
+      }
+    }
+    if (ch === '<' && /^<kbd>/i.test(text.slice(cursor, cursor + 5))) {
+      const closeMatch = text.slice(cursor + 5).match(/^([^<\n]{1,40})<\/kbd>/i);
+      if (closeMatch) {
+        flushPlain(cursor);
+        parent.append(element('kbd', closeMatch[1].trim(), 'md-kbd'));
+        cursor = plainStart = cursor + 5 + closeMatch[0].length;
+        continue;
+      }
+    }
     if (allowLinks && ch === '<') {
       const m = text.slice(cursor).match(/^<(https?:\/\/[^\s<>]+)>/i);
       if (m) {
         flushPlain(cursor);
         parent.append(renderLinkNode(m[1], m[1], ctx));
         cursor = plainStart = cursor + m[0].length;
+        continue;
+      }
+      const mm = text.slice(cursor).match(/^<(mailto:[^\s<>]+)>/i);
+      if (mm) {
+        flushPlain(cursor);
+        parent.append(renderLinkNode(mm[1].slice(7), mm[1], ctx));
+        cursor = plainStart = cursor + mm[0].length;
         continue;
       }
       const fm = text.slice(cursor).match(/^<(file:\/\/(?:localhost)?\/[^\s<>]+)>/i);
@@ -403,11 +601,29 @@ function inline(parent, text, allowLinks = true, ctx = null) {
       }
     }
     if (allowLinks && ch === '[') {
+      if (text[cursor + 1] === '^' && ctx?.footnotes?.size) {
+        const fnMatch = text.slice(cursor).match(/^\[\^([A-Za-z0-9_-]{1,24})\]/);
+        if (fnMatch && ctx.footnotes.has(fnMatch[1])) {
+          flushPlain(cursor);
+          const sup = element('sup', fnMatch[1], 'md-fn-ref');
+          sup.title = ctx.footnotes.get(fnMatch[1]);
+          parent.append(sup);
+          cursor = plainStart = cursor + fnMatch[0].length;
+          continue;
+        }
+      }
       const link = findMarkdownLink(text, cursor);
       if (link) {
         flushPlain(cursor);
         parent.append(renderLinkNode(link.rawLabel, link.rawTarget, ctx));
         cursor = plainStart = link.endIdx;
+        continue;
+      }
+      const refLink = findRefLink(text, cursor, ctx?.linkDefs);
+      if (refLink) {
+        flushPlain(cursor);
+        parent.append(renderLinkNode(refLink.rawLabel, refLink.rawTarget, ctx));
+        cursor = plainStart = refLink.endIdx;
         continue;
       }
     }
@@ -926,21 +1142,92 @@ export function highlightCode(codeEl, text, rawLang = '') {
   highlightGeneralCode(codeEl, text, lang);
 }
 
-function makeCodeBlock(codeLines, lang = '') {
+function makeCodeBlock(codeLines, lang = '', infoMeta = '') {
+  const rawCode = codeLines.join('\n');
+  const normLang = String(lang || '').toLowerCase().trim();
+  let previewDataUrl = null;
+  let previewKind = '';
+  if (normLang === 'svg') {
+    previewDataUrl = svgToDataUrl(rawCode);
+    if (previewDataUrl) previewKind = 'svg';
+  } else if (normLang === 'mermaid') {
+    const mermaidSvg = renderMermaidToSvg(rawCode);
+    previewDataUrl = mermaidSvg ? svgToDataUrl(mermaidSvg) : null;
+    if (previewDataUrl) previewKind = 'mermaid';
+  }
+
   const wrap = element('div', undefined, 'md-code-block');
+  if (previewDataUrl) wrap.dataset.previewMode = 'visual';
   const head = element('div', undefined, 'md-code-head');
-  head.append(element('span', lang || 'code', 'md-code-lang'));
+  const metaGroup = element('div', undefined, 'md-code-meta');
+  metaGroup.append(element('span', lang || 'code', 'md-code-lang'));
+  if (infoMeta) {
+    const titleMatch = infoMeta.match(/(?:title|file)=["']?([^"'\s]+)["']?/i);
+    if (titleMatch) metaGroup.append(element('span', titleMatch[1], 'md-code-file'));
+  }
+  if (codeLines.length > 1) {
+    metaGroup.append(element('span', `${codeLines.length} 行`, 'md-code-lines'));
+  }
+  head.append(metaGroup);
+
+  const actions = element('div', undefined, 'md-code-actions');
+  if (previewDataUrl) {
+    const toggleBtn = element('button', undefined, 'md-code-action md-diagram-toggle');
+    toggleBtn.type = 'button';
+    toggleBtn.dataset.mode = 'visual';
+    toggleBtn.setAttribute('aria-label', '切换预览与源码');
+    toggleBtn.append(icon('code'), element('span', '源码'));
+    actions.append(toggleBtn);
+  } else {
+    const wrapBtn = element('button', undefined, 'md-code-action md-code-wrap-btn');
+    wrapBtn.type = 'button';
+    wrapBtn.setAttribute('aria-label', '切换自动换行');
+    wrapBtn.title = '切换自动换行';
+    wrapBtn.append(icon('wrap'), element('span', '换行'));
+    actions.append(wrapBtn);
+    if (codeLines.length > 36) {
+      wrap.dataset.collapsible = '1';
+      wrap.dataset.collapsed = '1';
+      const foldBtn = element('button', undefined, 'md-code-action md-code-fold-btn');
+      foldBtn.type = 'button';
+      foldBtn.setAttribute('aria-label', '展开或收起长代码');
+      foldBtn.append(icon('down'), element('span', `展开 (${codeLines.length} 行)`));
+      actions.append(foldBtn);
+    }
+  }
   const copyBtn = element('button', undefined, 'md-code-copy');
   copyBtn.type = 'button';
   copyBtn.setAttribute('aria-label', '复制代码');
   copyBtn.append(icon('copy'), element('span', '复制'));
-  head.append(copyBtn);
+  actions.append(copyBtn);
+  head.append(actions);
+
   const pre = element('pre');
   const codeEl = element('code');
-  highlightCode(codeEl, codeLines.join('\n'), lang);
+  highlightCode(codeEl, rawCode, lang);
   if (lang) codeEl.className = 'language-' + lang.replace(/[^a-zA-Z0-9_+-]/g, '');
   pre.append(codeEl);
-  wrap.append(head, pre);
+  wrap.append(head);
+
+  if (previewDataUrl) {
+    const stage = element('div', undefined, 'md-diagram-stage' + (previewKind === 'svg' ? ' checkered' : ''));
+    const previewBtn = element('button', undefined, 'md-img-btn md-diagram-img-btn');
+    previewBtn.type = 'button';
+    previewBtn.dataset.previewUrl = previewDataUrl;
+    previewBtn.dataset.previewName = previewKind === 'mermaid' ? 'mermaid-diagram.svg' : 'graphic.svg';
+    previewBtn.dataset.previewMime = 'image/svg+xml';
+    previewBtn.title = '点击放大查看矢量图';
+    const img = element('img', undefined, 'md-diagram-img');
+    img.src = previewDataUrl;
+    img.alt = previewKind === 'mermaid' ? 'Mermaid 图表' : 'SVG 图形';
+    img.loading = 'lazy';
+    previewBtn.append(img);
+    stage.append(previewBtn);
+    pre.hidden = true;
+    wrap.append(stage, pre);
+  } else {
+    wrap.append(pre);
+  }
   return wrap;
 }
 
@@ -948,6 +1235,8 @@ function isBlockBoundary(line, nextLine) {
   if (!line.trim()) return true;
   const fenceOpen = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
   if (fenceOpen && !(fenceOpen[1][0] === '`' && fenceOpen[2].includes('`'))) return true;
+  if (/^\s*(?:\$\$|\\\[)/.test(line)) return true;
+  if (/^\s*<details(?:\s+open)?\s*>/i.test(line)) return true;
   if (/^\s*(?:-\s*){3,}$|^\s*(?:\*\s*){3,}$|^\s*(?:_\s*){3,}$/.test(line)) return true;
   if (/^\s*#{1,6}\s+.+$/.test(line)) return true;
   if (/^\s*>/.test(line)) return true;
@@ -962,8 +1251,53 @@ function indentWidth(ws) {
   return width;
 }
 
-function renderBlocks(container, text, ctx = null) {
-  const lines = text.split(/\r?\n/);
+function extractDefinitions(rawText) {
+  const rawLines = rawText.split(/\r?\n/);
+  const linkDefs = new Map();
+  const footnotes = new Map();
+  const kept = [];
+  let fenceChar = '', fenceLen = 0;
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    if (fenceChar) {
+      const trimmed = line.trim();
+      if (trimmed.length >= fenceLen && trimmed === fenceChar.repeat(trimmed.length)) { fenceChar = ''; fenceLen = 0; }
+      kept.push(line);
+      continue;
+    }
+    const fm = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fm && !(fm[1][0] === '`' && fm[2].includes('`'))) {
+      fenceChar = fm[1][0]; fenceLen = fm[1].length;
+      kept.push(line);
+      continue;
+    }
+    const fnDef = line.match(/^\s*\[\^([A-Za-z0-9_-]{1,24})\]:\s+(.+)$/);
+    if (fnDef) {
+      footnotes.set(fnDef[1], fnDef[2].trim());
+      continue;
+    }
+    const refDef = line.match(/^\s*\[([^\]]{1,120})\]:\s*<?(\S+?)>?(?:\s+["'(].*["')])?\s*$/);
+    if (refDef && /^(?:https?:\/\/|mailto:|file:\/\/|\/|\.\.?\/|[A-Za-z0-9_.-]+\/)/i.test(refDef[2])) {
+      linkDefs.set(refDef[1].trim().toLowerCase(), refDef[2].trim());
+      continue;
+    }
+    kept.push(line);
+  }
+  return { lines: kept, linkDefs, footnotes };
+}
+
+function renderBlocks(container, text, ctx = null, isRoot = true) {
+  let lines;
+  let effectiveCtx = ctx;
+  if (isRoot) {
+    const extracted = extractDefinitions(text);
+    lines = extracted.lines;
+    if (extracted.linkDefs.size || extracted.footnotes.size) {
+      effectiveCtx = { ...(ctx || {}), linkDefs: extracted.linkDefs, footnotes: extracted.footnotes };
+    }
+  } else {
+    lines = text.split(/\r?\n/);
+  }
   let i = 0;
   let paragraph = [];
   let listStack = [];
@@ -971,7 +1305,7 @@ function renderBlocks(container, text, ctx = null) {
   function flushParagraph() {
     if (!paragraph.length) return;
     const p = element('p');
-    inline(p, paragraph.join('\n'), true, ctx);
+    inline(p, paragraph.join('\n'), true, effectiveCtx);
     container.append(p);
     paragraph = [];
   }
@@ -990,7 +1324,9 @@ function renderBlocks(container, text, ctx = null) {
       closeLists();
       const fenceChar = fenceMatch[1][0];
       const fenceLen = fenceMatch[1].length;
-      const lang = fenceMatch[2].trim().split(/\s+/)[0] || '';
+      const infoParts = fenceMatch[2].trim().split(/\s+/);
+      const lang = infoParts[0] || '';
+      const infoMeta = infoParts.slice(1).join(' ');
       const codeLines = [];
       i++;
       while (i < lines.length) {
@@ -1002,8 +1338,65 @@ function renderBlocks(container, text, ctx = null) {
         codeLines.push(lines[i]);
         i++;
       }
-      container.append(makeCodeBlock(codeLines, lang));
+      container.append(makeCodeBlock(codeLines, lang, infoMeta));
       continue;
+    }
+
+    // 1b. Display Math Block ($$ ... $$ or \[ ... \])
+    const mathSingle = line.match(/^\s*\$\$(.+?)\$\$\s*$/) || line.match(/^\s*\\\[(.+?)\\\]\s*$/);
+    if (mathSingle) {
+      flushParagraph();
+      closeLists();
+      container.append(renderMathNode(mathSingle[1], true));
+      i++;
+      continue;
+    }
+    if (/^\s*(?:\$\$|\\\[)\s*$/.test(line)) {
+      const closeRe = line.trim().startsWith('$$') ? /^\s*\$\$\s*$/ : /^\s*\\\]\s*$/;
+      let j = i + 1;
+      while (j < lines.length && !closeRe.test(lines[j])) j++;
+      if (j < lines.length) {
+        flushParagraph();
+        closeLists();
+        container.append(renderMathNode(lines.slice(i + 1, j).join('\n'), true));
+        i = j + 1;
+        continue;
+      }
+    }
+
+    // 1c. Native HTML <details><summary>...</summary>...</details> collapsible block
+    const detailsOpen = line.match(/^\s*<details(\s+open)?\s*>\s*$/i);
+    if (detailsOpen) {
+      let depth = 1;
+      let j = i + 1;
+      while (j < lines.length && depth > 0) {
+        if (/^\s*<details(?:\s+open)?\s*>/i.test(lines[j])) depth++;
+        else if (/^\s*<\/details>\s*$/i.test(lines[j])) depth--;
+        if (depth > 0) j++;
+      }
+      if (depth === 0) {
+        flushParagraph();
+        closeLists();
+        const innerLines = lines.slice(i + 1, j);
+        let summaryText = '详情';
+        if (innerLines.length) {
+          const sm = innerLines[0].match(/^\s*<summary>(.*?)<\/summary>\s*$/i);
+          if (sm) {
+            summaryText = sm[1].trim() || '详情';
+            innerLines.shift();
+          }
+        }
+        const det = element('details', undefined, 'md-details');
+        if (detailsOpen[1]) det.open = true;
+        const sum = element('summary');
+        inline(sum, summaryText, true, effectiveCtx);
+        const body = element('div', undefined, 'md-details-body');
+        renderBlocks(body, innerLines.join('\n'), effectiveCtx, false);
+        det.append(sum, body);
+        container.append(det);
+        i = j + 1;
+        continue;
+      }
     }
 
     // 2. Blank line
@@ -1024,12 +1417,13 @@ function renderBlocks(container, text, ctx = null) {
         const colCount = Math.max(headerCells.length, tableAligns.length);
         const wrap = element('div', undefined, 'md-table-wrap');
         const table = element('table', undefined, 'md-table');
+        const tsvRows = [headerCells.slice(0, colCount).join('\t')];
         const thead = element('thead');
         const htr = element('tr');
         for (let c = 0; c < colCount; c++) {
           const th = element('th');
           if (tableAligns[c]) th.style.textAlign = tableAligns[c];
-          inline(th, headerCells[c] ?? '', true, ctx);
+          inline(th, headerCells[c] ?? '', true, effectiveCtx);
           htr.append(th);
         }
         thead.append(htr);
@@ -1044,18 +1438,25 @@ function renderBlocks(container, text, ctx = null) {
             if (/^\s*(?:#{1,6}\s|>|`{3,}|~{3,}|(?:-\s*){3,}$|(?:\*\s*){3,}$|(?:_\s*){3,}$)/.test(rowLine)) break;
           }
           const rowCells = splitTableRow(rowLine);
+          tsvRows.push(rowCells.slice(0, colCount).join('\t'));
           const tr = element('tr');
           for (let c = 0; c < colCount; c++) {
             const td = element('td');
             if (tableAligns[c]) td.style.textAlign = tableAligns[c];
-            inline(td, rowCells[c] ?? '', true, ctx);
+            inline(td, rowCells[c] ?? '', true, effectiveCtx);
             tr.append(td);
           }
           tbody.append(tr);
           i++;
         }
         if (tbody.childNodes?.length || tbody.children?.length) table.append(tbody);
-        wrap.append(table);
+        const copyTblBtn = element('button', undefined, 'md-table-copy');
+        copyTblBtn.type = 'button';
+        copyTblBtn.dataset.copyText = tsvRows.join('\n');
+        copyTblBtn.setAttribute('aria-label', '复制表格');
+        copyTblBtn.title = '复制表格数据';
+        copyTblBtn.append(icon('copy'), element('span', '复制表格'));
+        wrap.append(copyTblBtn, table);
         container.append(wrap);
         continue;
       }
@@ -1077,7 +1478,7 @@ function renderBlocks(container, text, ctx = null) {
       closeLists();
       const level = headingMatch[1].length;
       const h = element('h' + level, undefined, 'md-h md-h' + level);
-      inline(h, headingMatch[2], true, ctx);
+      inline(h, headingMatch[2], true, effectiveCtx);
       container.append(h);
       i++;
       continue;
@@ -1104,7 +1505,7 @@ function renderBlocks(container, text, ctx = null) {
       if (kind && ALERT_LABELS[kind]) q.append(element('span', ALERT_LABELS[kind], 'md-alert-title'));
       if (quoteLines.length) {
         const content = element('div', undefined, 'md-quote-body');
-        renderBlocks(content, quoteLines.join('\n'), ctx);
+        renderBlocks(content, quoteLines.join('\n'), effectiveCtx, false);
         q.append(content);
       }
       container.append(q);
@@ -1155,11 +1556,11 @@ function renderBlocks(container, text, ctx = null) {
         box.setAttribute('disabled', '');
         if (checked) { box.checked = true; box.setAttribute('checked', ''); }
         const span = element('span', undefined, 'md-task-text');
-        inline(span, taskMatch[2], true, ctx);
+        inline(span, taskMatch[2], true, effectiveCtx);
         li.append(box, span);
       } else {
         li = element('li');
-        inline(li, itemText, true, ctx);
+        inline(li, itemText, true, effectiveCtx);
       }
       top.el.append(li);
       top.lastLi = li;
@@ -1172,7 +1573,7 @@ function renderBlocks(container, text, ctx = null) {
       const lastLi = listStack[listStack.length - 1].lastLi;
       if (lastLi) {
         lastLi.append(element('br'));
-        inline(lastLi, line.trim(), true, ctx);
+        inline(lastLi, line.trim(), true, effectiveCtx);
         i++;
         continue;
       }
@@ -1184,6 +1585,18 @@ function renderBlocks(container, text, ctx = null) {
     i++;
   }
   flushParagraph();
+  if (isRoot && effectiveCtx?.footnotes?.size) {
+    const fnSec = element('section', undefined, 'md-footnotes');
+    const ol = element('ol');
+    for (const [key, val] of effectiveCtx.footnotes.entries()) {
+      const li = element('li');
+      li.append(element('span', `[${key}] `, 'md-fn-key'));
+      inline(li, val, true, effectiveCtx);
+      ol.append(li);
+    }
+    fnSec.append(ol);
+    container.append(fnSec);
+  }
 }
 
 function formatted(text, ctx = null) {
@@ -1204,7 +1617,7 @@ const toolLabels = {
   browser_navigate: '打开网页', browser_click: '点击网页元素', browser_type: '输入网页内容',
   browser_press: '网页按键', browser_scroll: '滚动网页', browser_eval: '执行网页脚本',
   browser_tab_action: '管理标签页',
-  session_read_attachment: '读取附件', session_send_attachment: '写入附件',
+  session_read_attachment: '读取附件', session_send_attachment: '写入附件', session_show_image: '展示图片',
   memory_save: '保存记忆', memory_list: '查看记忆', memory_delete: '删除记忆',
 };
 
@@ -1213,33 +1626,255 @@ function fmtSize(bytes) {
   if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB';
   return bytes + ' B';
 }
-function fmtDuration(ms) {
-  if (!ms) return '';
-  return ms >= 1000 ? (ms / 1000).toFixed(1) + 's' : ms + 'ms';
+function normalizeTimestampMs(raw) {
+  if (raw === null || raw === undefined || raw === false || raw === '') return null;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    return raw >= 1e9 && raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (!Number.isFinite(num) || num <= 0) return null;
+      return num >= 1e9 && num < 1e12 ? num * 1000 : num;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
 }
 
-function toolStep(event, expanded, liveOutput) {
-  const step = element('details', undefined, 'tool-step');
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function formatTimezoneOffset(date) {
+  const offsetMin = -date.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const abs = Math.abs(offsetMin);
+  const h = Math.floor(abs / 60);
+  const m = abs % 60;
+  return m ? `UTC${sign}${h}:${pad2(m)}` : `UTC${sign}${h}`;
+}
+
+export function formatTurnEndTime(rawTs, nowMs = Date.now()) {
+  const ts = normalizeTimestampMs(rawTs);
+  if (ts === null) return '';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  const nowTs = normalizeTimestampMs(nowMs) ?? Date.now();
+  const now = new Date(nowTs);
+  const timePart = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) {
+    return timePart;
+  }
+  const datePart = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${datePart} ${timePart}`;
+  }
+  return `${d.getFullYear()}-${datePart} ${timePart}`;
+}
+
+export function formatTurnEndFullTime(rawTs) {
+  const ts = normalizeTimestampMs(rawTs);
+  if (ts === null) return '';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())} (${formatTimezoneOffset(d)})`;
+}
+
+export function fmtDuration(ms, { precise = false } = {}) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 59950) return `${(ms / 1000).toFixed(1).replace(/\.0$/, '')}s`;
+  const totalSec = Math.round(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) {
+    if (precise) return `${h}h${m ? `${m}m` : ''}${s ? `${s}s` : ''}`;
+    if (m > 0) return `${h}h${m}m`;
+    return s > 0 ? `${h}h${s}s` : `${h}h`;
+  }
+  return s > 0 ? `${m}m${s}s` : `${m}m`;
+}
+
+function renderMediaGallery(images, { sessionId = '', isWeb = false, compact = false } = {}) {
+  const list = Array.isArray(images) ? images.filter(img => img && (img.id || img.previewUrl)) : [];
+  if (!list.length) return null;
+  const grid = element('div', undefined, 'media-gallery' + (compact ? ' compact' : '') + (list.length === 1 ? ' single' : ''));
+  for (const img of list) {
+    const url = img.previewUrl || (isWeb && sessionId && img.id ? `/api/sessions/${sessionId}/attachments/${img.id}` : '');
+    const btn = element('button', undefined, 'media-gallery-btn');
+    btn.type = 'button';
+    btn.dataset.previewName = img.name || '图片';
+    btn.dataset.previewSize = String(img.size ?? 0);
+    if (img.mime) btn.dataset.previewMime = img.mime;
+    if (url) btn.dataset.previewUrl = url;
+    if (img.id) btn.dataset.attId = img.id;
+    if (sessionId) btn.dataset.sessionId = sessionId;
+    if (img.path) btn.dataset.mediaPath = img.path;
+    btn.title = `点击查看大图：${img.name || img.path || '图片'}${img.size ? ` (${fmtSize(img.size)})` : ''}`;
+    btn.setAttribute('aria-label', `预览图片 ${img.name || '图片'}`);
+    const imgEl = element('img', undefined, 'media-gallery-img');
+    imgEl.alt = img.name || img.path || '图片';
+    imgEl.loading = 'lazy';
+    if (url) {
+      imgEl.src = url;
+    } else if (img.id && sessionId) {
+      imgEl.dataset.deferredMedia = 'attachment';
+      imgEl.dataset.attId = img.id;
+      imgEl.dataset.sessionId = sessionId;
+    }
+    btn.append(imgEl);
+    const metaLabel = img.path || img.name || '';
+    if (metaLabel) {
+      const cap = element('span', metaLabel, 'media-gallery-cap');
+      btn.append(cap);
+    }
+    grid.append(btn);
+  }
+  return grid;
+}
+
+function renderStructuredDiffRows(rows) {
+  const box = element('div', undefined, 'tool-diff');
+  for (const r of rows) {
+    if (r.kind === 'sep') {
+      box.append(element('div', r.text, 'tool-diff-row sep'));
+      continue;
+    }
+    if (r.kind === 'hunk') {
+      box.append(element('div', r.text, 'tool-diff-row hunk'));
+      continue;
+    }
+    const row = element('div', undefined, 'tool-diff-row ' + r.kind);
+    const sign = r.kind === 'add' ? '+' : r.kind === 'del' ? '-' : ' ';
+    if (r.oldLine !== undefined || r.newLine !== undefined) {
+      row.append(
+        element('span', r.oldLine != null ? String(r.oldLine) : '', 'tool-diff-ln'),
+        element('span', r.newLine != null ? String(r.newLine) : '', 'tool-diff-ln'),
+      );
+    }
+    row.append(element('span', sign, 'tool-diff-sign'), element('span', r.text, 'tool-diff-code'));
+    box.append(row);
+  }
+  return box;
+}
+
+function toolStep(event, expanded, liveOutput, { sessionId = '', isWeb = false } = {}) {
+  const statusCls = event.status === 'failed' ? ' is-failed' : event.status === 'running' ? ' is-running' : ' is-done';
+  const step = element('details', undefined, 'tool-step' + statusCls);
   step.dataset.call = event.id;
   step.open = expanded.has(event.id);
   const summary = element('summary');
-  const label = toolLabels[event.name] ?? event.name;
-  const targetBadge = event.name?.startsWith('browser_') && event.input?.target
-    ? (event.input.target === 'daily' ? '日常浏览器' : '内置浏览器')
-    : '';
-  const subject = event.input?.path ?? event.input?.fromPath ?? event.input?.url ?? event.input?.ref ?? event.input?.selector ?? event.input?.processId ?? event.input?.attachment ?? event.input?.key ?? event.input?.pattern ?? event.input?.command?.slice(0, 48) ?? '';
+  const isPlugin = typeof event.name === 'string' && event.name.startsWith('plug_') && event.name.includes('__');
+  let label = toolLabels[event.name] ?? event.name;
+  let pluginBadge = '';
+  if (isPlugin) {
+    const rest = event.name.slice(5);
+    const sepIdx = rest.indexOf('__');
+    if (sepIdx > 0) {
+      pluginBadge = '插件 · ' + rest.slice(0, sepIdx);
+      label = rest.slice(sepIdx + 2);
+    }
+  }
+  const targetBadge = event.name?.startsWith('browser_') ? '内置浏览器' : pluginBadge;
+  const subject = event.input?.path ?? (Array.isArray(event.input?.paths) ? event.input.paths.join(', ').slice(0, 56) : null) ?? event.input?.fromPath ?? event.input?.url ?? event.input?.ref ?? event.input?.selector ?? event.input?.processId ?? event.input?.attachment ?? event.input?.key ?? event.input?.pattern ?? event.input?.command?.slice(0, 56) ?? '';
   const status = event.status === 'failed' ? '失败' : event.status === 'running' ? '进行中' : '';
-  const iconName = event.name?.startsWith('memory_')
-    ? 'spark'
-    : event.name?.startsWith('browser_')
-      ? 'globe'
-      : event.name?.includes('read')
-        ? 'file'
-        : 'terminal';
-  summary.append(icon(iconName),
-    element('span', [label, targetBadge, subject, status].filter(Boolean).join(' · ')), icon('down'));
+
+  let editDiff = null;
+  let patchParsed = null;
+  let diffBadge = null;
+  if (event.name === 'workspace_edit_file' && typeof event.input?.oldText === 'string' && typeof event.input?.newText === 'string') {
+    editDiff = buildLineDiff(event.input.oldText, event.input.newText);
+    if (editDiff.additions || editDiff.deletions) diffBadge = { add: editDiff.additions, del: editDiff.deletions };
+  } else if (event.name === 'workspace_apply_patch' && typeof event.input?.patch === 'string') {
+    patchParsed = parsePatchSections(event.input.patch);
+    if (patchParsed.additions || patchParsed.deletions) diffBadge = { add: patchParsed.additions, del: patchParsed.deletions };
+  }
+
+  const iconName = isPlugin
+    ? 'plug'
+    : event.name === 'session_show_image' || event.name === 'browser_screenshot'
+      ? 'image'
+      : event.name?.startsWith('memory_')
+        ? 'spark'
+        : event.name?.startsWith('browser_')
+          ? 'globe'
+          : event.name?.includes('read')
+            ? 'file'
+            : 'terminal';
+  summary.append(
+    element('span', '', 'tool-dot'),
+    icon(iconName),
+    element('span', [label, targetBadge, subject, status].filter(Boolean).join(' · '), 'tool-summary-text'),
+  );
+  if (diffBadge) {
+    const stats = element('span', undefined, 'tool-diff-stats');
+    if (diffBadge.add) stats.append(element('span', `+${diffBadge.add}`, 'stat-add'));
+    if (diffBadge.del) stats.append(element('span', `-${diffBadge.del}`, 'stat-del'));
+    summary.append(stats);
+  }
+  summary.append(icon('down'));
+  step.append(summary);
+
   const outputText = event.output ?? (event.status === 'running' && liveOutput ? liveOutput : null);
-  step.append(summary, element('pre', outputText ?? (event.status === 'running' ? '等待设备返回结果…' : '本次操作已结束。')));
+  const body = element('div', undefined, 'tool-step-body');
+
+  if ((event.name === 'workspace_run' || event.name === 'workspace_bg_start') && event.input?.command) {
+    const cmdBar = element('div', undefined, 'tool-cmd-bar');
+    cmdBar.append(element('span', '$', 'tool-cmd-prompt'), element('code', event.input.command, 'tool-cmd-text'));
+    const copyCmdBtn = element('button', undefined, 'tool-mini-copy');
+    copyCmdBtn.type = 'button';
+    copyCmdBtn.dataset.copyText = event.input.command;
+    copyCmdBtn.title = '复制命令';
+    copyCmdBtn.append(icon('copy'));
+    cmdBar.append(copyCmdBtn);
+    body.append(cmdBar);
+  }
+
+  if (editDiff && editDiff.rows.length) {
+    body.append(renderStructuredDiffRows(editDiff.rows));
+  } else if (patchParsed && patchParsed.files.length) {
+    for (const pf of patchParsed.files) {
+      const fileHead = element('div', undefined, 'tool-diff-file');
+      const actLabel = pf.action === 'add' ? '新增' : pf.action === 'delete' ? '删除' : '修改';
+      fileHead.append(element('span', actLabel, 'tool-diff-tag ' + pf.action), element('code', pf.path));
+      if (pf.additions || pf.deletions) {
+        const st = element('span', undefined, 'tool-diff-stats');
+        if (pf.additions) st.append(element('span', `+${pf.additions}`, 'stat-add'));
+        if (pf.deletions) st.append(element('span', `-${pf.deletions}`, 'stat-del'));
+        fileHead.append(st);
+      }
+      body.append(fileHead);
+      if (pf.rows.length) body.append(renderStructuredDiffRows(pf.rows));
+    }
+    if (patchParsed.truncated) body.append(element('div', '… 补丁内容较长，已截断预览', 'tool-diff-note'));
+  }
+
+  const preWrap = element('div', undefined, 'tool-out-wrap');
+  preWrap.append(element('pre', outputText ?? (event.status === 'running' ? '等待设备返回结果…' : '本次操作已结束。')));
+  if (outputText) {
+    const copyOutBtn = element('button', undefined, 'tool-mini-copy tool-out-copy');
+    copyOutBtn.type = 'button';
+    copyOutBtn.dataset.copyText = outputText;
+    copyOutBtn.title = '复制工具输出';
+    copyOutBtn.append(icon('copy'));
+    preWrap.append(copyOutBtn);
+  }
+  body.append(preWrap);
+  step.append(body);
+
+  if (Array.isArray(event.images) && event.images.length && event.name !== 'session_show_image') {
+    const wrap = element('div', undefined, 'tool-step-group');
+    const strip = renderMediaGallery(event.images, { sessionId, isWeb, compact: true });
+    wrap.append(step);
+    if (strip) wrap.append(strip);
+    return wrap;
+  }
   return step;
 }
 
@@ -1248,8 +1883,12 @@ function thinkingStep(id, text, expanded, openDefault = false) {
   details.dataset.think = id;
   details.open = expanded.has(id) || openDefault;
   const summary = element('summary');
-  summary.append(icon('spark'), element('span', '思考过程'), icon('down'));
-  details.append(summary, element('div', text, 'thinking-body'));
+  const charCount = String(text || '').trim().length;
+  const label = charCount > 0 ? `思考过程 · ${charCount} 字` : '思考过程';
+  summary.append(icon('spark'), element('span', label), icon('down'));
+  const body = element('div', undefined, 'thinking-body formatted');
+  renderBlocks(body, text, null, true);
+  details.append(summary, body);
   return details;
 }
 
@@ -1447,13 +2086,21 @@ function sanitizeCopiedMarkdown(text) {
 
 function makeAssistantActions(text) {
   const bar = element('div', undefined, 'assistant-actions');
+  const cleanMd = sanitizeCopiedMarkdown(text);
   const btn = element('button', undefined, 'msg-action-btn msg-copy-btn');
   btn.type = 'button';
-  btn.dataset.copyText = sanitizeCopiedMarkdown(text);
+  btn.dataset.copyText = cleanMd;
   btn.dataset.tooltip = '复制回答';
   btn.setAttribute('aria-label', '复制回答');
   btn.append(icon('copy'));
   bar.append(btn);
+
+  const plainBtn = element('button', undefined, 'msg-action-btn msg-copy-plain-btn');
+  plainBtn.type = 'button';
+  plainBtn.dataset.tooltip = '复制纯文本';
+  plainBtn.setAttribute('aria-label', '复制纯文本');
+  plainBtn.append(icon('file'));
+  bar.append(plainBtn);
   return bar;
 }
 
@@ -1629,8 +2276,8 @@ function makeQuestionCard(prompt, { answerEvent = null, superseded = false, hasA
   return card;
 }
 
-export function renderThread(container, rows, { sessionId, isWeb = false, liveToolOutput = new Map(), hasActiveTurn = false, questionDrafts = new Map(), questionMeta = null, workspaceRoot = '' } = {}) {
-  const renderCtx = workspaceRoot ? { workspaceRoot } : null;
+export function renderThread(container, rows, { sessionId, isWeb = false, liveToolOutput = new Map(), hasActiveTurn = false, questionDrafts = new Map(), questionMeta = null, workspaceRoot = '', now = Date.now() } = {}) {
+  const renderCtx = (workspaceRoot || sessionId || isWeb) ? { workspaceRoot, sessionId, isWeb } : null;
   const latest = new Map();
   const questionAnswers = new Map();
   const expandedTools = new Set([...container.querySelectorAll('details.tool-step[open]')].map(d => d.dataset.call));
@@ -1642,35 +2289,88 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
   questionMeta?.clear?.();
   const output = document.createDocumentFragment();
   for (let i = 0; i < rows.length; i++) {
-    const { event, seq } = rows[i];
+    const { event, seq, ts } = rows[i];
     if (event.type === 'user_message') {
-      const bubble = element('article', undefined, 'user-message');
+      const optStatus = event._optimistic?.status || '';
+      const cls = 'user-message' + (optStatus === 'sending' ? ' optimistic' : optStatus === 'failed' ? ' optimistic-failed' : '');
+      const bubble = element('article', undefined, cls);
       bubble.setAttribute('aria-label', '你的消息');
+      if (event.requestId) bubble.dataset.requestId = event.requestId;
       bubble.append(element('div', event.text));
-      if (Array.isArray(event.attachments) && event.attachments.length) {
+      if (event.text && !optStatus) {
+        const uCopy = element('button', undefined, 'user-copy-btn');
+        uCopy.type = 'button';
+        uCopy.dataset.copyText = event.text;
+        uCopy.setAttribute('aria-label', '复制消息');
+        uCopy.title = '复制消息';
+        uCopy.append(icon('copy'));
+        bubble.append(uCopy);
+      }
+      const hasAtts = Array.isArray(event.attachments) && event.attachments.length > 0;
+      const hasLocalFiles = Array.isArray(event.localFiles) && event.localFiles.length > 0;
+      if (hasAtts || hasLocalFiles) {
         const list = element('div', undefined, 'msg-atts');
-        for (const att of event.attachments) {
-          const url = isWeb && sessionId ? `/api/sessions/${sessionId}/attachments/${att.id}` : null;
-          if (url && /^image\//.test(att.mime)) {
+        for (const att of event.attachments ?? []) {
+          const url = isWeb && sessionId && att.id ? `/api/sessions/${sessionId}/attachments/${att.id}` : (att.previewUrl || null);
+          const isImg = /^image\//.test(att.mime || '');
+          if (isImg && (url || (sessionId && att.id))) {
             const btn = element('button', undefined, 'msg-att-img-btn');
             btn.type = 'button';
-            btn.dataset.previewUrl = url;
+            if (url) btn.dataset.previewUrl = url;
             btn.dataset.previewName = att.name;
             btn.dataset.previewSize = String(att.size ?? 0);
+            if (att.mime) btn.dataset.previewMime = att.mime;
+            if (att.id) btn.dataset.attId = att.id;
+            if (sessionId) btn.dataset.sessionId = sessionId;
             btn.title = `点击查看大图：${att.name} (${fmtSize(att.size)})`;
             btn.setAttribute('aria-label', `预览图片 ${att.name}`);
             const img = element('img', undefined, 'msg-att-img');
-            img.src = url; img.alt = att.name; img.loading = 'lazy';
+            img.alt = att.name; img.loading = 'lazy';
+            if (url) {
+              img.src = url;
+            } else {
+              img.dataset.deferredMedia = 'attachment';
+              img.dataset.attId = att.id;
+              img.dataset.sessionId = sessionId;
+            }
             btn.append(img, element('span', att.name, 'msg-att-img-cap'));
             list.append(btn);
           } else {
             const chip = element(url ? 'a' : 'span', undefined, 'msg-att');
             if (url) { chip.href = url; chip.target = '_blank'; chip.rel = 'noopener'; }
-            chip.append(icon('paperclip'), element('span', `${att.name} (${fmtSize(att.size)})`));
+            chip.append(icon('paperclip'), element('span', `${att.name}${att.size ? ` (${fmtSize(att.size)})` : ''}`));
             list.append(chip);
           }
         }
+        for (const lf of event.localFiles ?? []) {
+          const chip = element('button', undefined, 'msg-att local-ref md-file');
+          chip.type = 'button';
+          chip.dataset.copyText = lf.path;
+          chip.title = `本地路径（点击复制）：${lf.path}`;
+          const detail = lf.isDirectory ? '目录' : (typeof lf.size === 'number' && lf.size > 0 ? fmtSize(lf.size) : '本地路径');
+          chip.append(icon(lf.isDirectory ? 'folder' : 'paperclip'), element('span', `${lf.name} (${detail})`));
+          list.append(chip);
+        }
         bubble.append(list);
+      }
+      if (optStatus === 'sending') {
+        const bar = element('div', undefined, 'optimistic-bar');
+        bar.append(element('span', '', 'spinner tiny'), element('span', event._optimistic.label || '发送中…'));
+        bubble.append(bar);
+      } else if (optStatus === 'failed') {
+        const bar = element('div', undefined, 'optimistic-bar failed');
+        bar.append(element('span', event._optimistic.error || '发送失败', 'optimistic-err'));
+        const retryBtn = element('button', '重试', 'optimistic-btn');
+        retryBtn.type = 'button';
+        retryBtn.dataset.optRetry = event.requestId || '';
+        const revertBtn = element('button', '退回编辑', 'optimistic-btn');
+        revertBtn.type = 'button';
+        revertBtn.dataset.optRevert = event.requestId || '';
+        const dismissBtn = element('button', '取消', 'optimistic-btn');
+        dismissBtn.type = 'button';
+        dismissBtn.dataset.optDismiss = event.requestId || '';
+        bar.append(retryBtn, revertBtn, dismissBtn);
+        bubble.append(bar);
       }
       output.append(bubble);
     } else if (event.type === 'thinking' && event.text) {
@@ -1686,7 +2386,7 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
       const legacyParsed = (!hasLaterInteraction && !hasActiveTurn) ? extractLegacyQuestionPrompt(text) : null;
       const message = element('article', undefined, 'assistant-message');
       const author = element('div', undefined, 'author'), mark = element('span', undefined, 'brand-mark');
-      mark.append(icon('terminal'));
+      mark.append(icon('brand'));
       author.append(mark, element('span', engineDisplayName(event.engine)));
       if (legacyParsed) {
         if (legacyParsed.introText) {
@@ -1702,6 +2402,19 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
         if (text && text.trim()) message.append(makeAssistantActions(text));
         output.append(message);
       }
+    } else if (event.type === 'assistant_media' && Array.isArray(event.images) && event.images.length) {
+      const message = element('article', undefined, 'assistant-message assistant-media-message');
+      const author = element('div', undefined, 'author'), mark = element('span', undefined, 'brand-mark');
+      mark.append(icon('brand'));
+      author.append(mark, element('span', engineDisplayName(event.engine)));
+      message.append(author);
+      if (event.caption) {
+        const cap = element('p', event.caption, 'media-caption');
+        message.append(cap);
+      }
+      const gallery = renderMediaGallery(event.images, { sessionId, isWeb, compact: false });
+      if (gallery) message.append(gallery);
+      output.append(message);
     } else if (event.type === 'question_prompt' && Array.isArray(event.questions) && event.questions.length) {
       const laterRows = rows.slice(i + 1);
       const superseded = laterRows.some(r => r?.event?.type === 'user_message');
@@ -1711,7 +2424,7 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
     } else if (event.type === 'question_answer') {
       // Rendered inline inside the matching question_prompt card.
     } else if (event.type === 'tool_call' && latest.get(event.id) === seq) {
-      output.append(toolStep(event, expandedTools, liveToolOutput.get(event.id)));
+      output.append(toolStep(event, expandedTools, liveToolOutput.get(event.id), { sessionId, isWeb }));
     } else if (event.type === 'context_compacted') {
       const div = element('div', undefined, 'context-compacted');
       div.setAttribute('role', 'status');
@@ -1746,15 +2459,28 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
     } else if (event.type === 'turn_end') {
       if (!event.ok) {
         output.append(element('p', event.error || '本次回复中断。', 'turn-error'));
-      } else {
-        const parts = [];
-        if (event.model) parts.push(event.model);
-        if (event.durationMs) parts.push(fmtDuration(event.durationMs));
-        if (event.toolCalls?.total) parts.push(`${event.toolCalls.total} 次工具`);
-        if (event.usage?.inputTokens || event.usage?.outputTokens) {
-          parts.push(`in ${event.usage.inputTokens ?? 0} / out ${event.usage.outputTokens ?? 0}`);
+      }
+      const parts = [];
+      if (event.model) parts.push(event.model);
+      if (event.toolCalls?.total) parts.push(`${event.toolCalls.total} 次工具`);
+      if (event.usage?.inputTokens || event.usage?.outputTokens) {
+        parts.push(`in ${event.usage.inputTokens ?? 0} / out ${event.usage.outputTokens ?? 0}`);
+      }
+      const endTs = normalizeTimestampMs(event.endedAt ?? event.completedAt ?? ts);
+      const endText = endTs ? formatTurnEndTime(endTs, now) : '';
+      const durText = event.durationMs ? fmtDuration(event.durationMs) : '';
+      if (endText) parts.push(`结束 ${endText}`);
+      if (durText) parts.push(`用时 ${durText}`);
+      if (parts.length) {
+        const metaEl = element('p', parts.join(' · '), 'turn-meta');
+        const titleParts = [];
+        if (endTs) titleParts.push(`结束 ${formatTurnEndFullTime(endTs)}`);
+        if (event.durationMs) {
+          const fullDur = fmtDuration(event.durationMs, { precise: true });
+          if (fullDur) titleParts.push(`用时 ${fullDur}`);
         }
-        if (parts.length) output.append(element('p', parts.join(' · '), 'turn-meta'));
+        if (titleParts.length) metaEl.title = titleParts.join(' · ');
+        output.append(metaEl);
       }
     }
   }
@@ -1833,11 +2559,11 @@ function pinThinkingBodyToBottom(body) {
   }
 }
 
-export function renderLive(container, live, engineLabel = 'Codex', { workspaceRoot = '' } = {}) {
+export function renderLive(container, live, engineLabel = 'Codex', { workspaceRoot = '', sessionId = '', isWeb = false } = {}) {
   const hasContent = Boolean(live.thinking || live.text);
   container.hidden = !hasContent;
   if (!hasContent) { container.replaceChildren(); return; }
-  const renderCtx = workspaceRoot ? { workspaceRoot } : null;
+  const renderCtx = (workspaceRoot || sessionId || isWeb) ? { workspaceRoot, sessionId, isWeb } : null;
   const existingDetails = findChild(container, n => n?.localName === 'details' && String(n.className || '').includes('thinking-step'));
   const existingMsg = findChild(container, n => n?.localName === 'article' && String(n.className || '').includes('assistant-message'));
 
@@ -1898,13 +2624,13 @@ export function renderLive(container, live, engineLabel = 'Codex', { workspaceRo
 
   if (live.text) {
     const prevState = existingMsg?._liveState;
-    if (!prevState || prevState.text !== live.text || prevState.engineLabel !== engineLabel || prevState.workspaceRoot !== workspaceRoot) {
+    if (!prevState || prevState.text !== live.text || prevState.engineLabel !== engineLabel || prevState.workspaceRoot !== workspaceRoot || prevState.sessionId !== sessionId || prevState.isWeb !== isWeb) {
       const msg = element('article', undefined, 'assistant-message');
       const author = element('div', undefined, 'author'), mark = element('span', undefined, 'brand-mark');
-      mark.append(icon('terminal'));
+      mark.append(icon('brand'));
       author.append(mark, element('span', engineLabel));
       msg.append(author, formatted(live.text, renderCtx));
-      msg._liveState = { text: live.text, engineLabel, workspaceRoot };
+      msg._liveState = { text: live.text, engineLabel, workspaceRoot, sessionId, isWeb };
       if (existingMsg) replaceChildNode(container, existingMsg, msg);
       else container.append(msg);
     }

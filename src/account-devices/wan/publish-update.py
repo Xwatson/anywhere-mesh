@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build signed lightweight app-bundles and manifest.json for AnywhereMesh auto-update.
+"""Build signed lightweight app-bundles and manifest.json for Telra auto-update.
 
 Produces:
   - anywhere-mesh-app-<version>-win32-x64.tar.gz   (~300 KB delta bundle)
@@ -34,11 +34,12 @@ WIN_FILES = {
     "desktop-commander": ["adapter.mjs"],
     "execution": ["agent.mjs", "grants.mjs", "journal.mjs", "protocol.mjs", "retention.mjs", "rpc.mjs"],
     "workspace": ["patch.mjs", "catalog.mjs", "bg-processes.mjs"],
-    "browser": ["settings.mjs", "accessibility.mjs", "cdp-client.mjs", "external-mcp.mjs", "manager.mjs"],
+    "browser": ["settings.mjs", "accessibility.mjs", "cdp-client.mjs", "manager.mjs"],
+    "plugins": ["presets.mjs", "store.mjs", "image-compress.mjs", "mcp-client.mjs", "manager.mjs"],
     "account-devices": [
         "client.mjs", "remembered-login.mjs", "server-config.mjs", "contract.cjs", "preload.cjs",
-        "ui/index.html", "ui/app.js", "ui/thread.js", "ui/session-cache.js", "ui/style.css",
-        "ui/manifest.webmanifest", "ui/sw.js", "ui/icon-192.png", "ui/icon-512.png",
+        "ui/index.html", "ui/app.js", "ui/thread.js", "ui/rich-render.js", "ui/session-cache.js", "ui/style.css",
+        "ui/manifest.webmanifest", "ui/sw.js", "ui/icon.svg", "ui/icon-192.png", "ui/icon-512.png",
         "windows/controller.mjs", "windows/client.mjs", "windows/network.mjs", "windows/read.mjs", "windows/tasks.mjs",
     ],
 }
@@ -48,14 +49,15 @@ LINUX_FILES = {
     "desktop-commander": ["adapter.mjs"],
     "execution": ["agent.mjs", "grants.mjs", "journal.mjs", "protocol.mjs", "retention.mjs", "rpc.mjs"],
     "workspace": ["patch.mjs", "catalog.mjs", "bg-processes.mjs"],
-    "browser": ["settings.mjs", "accessibility.mjs", "cdp-client.mjs", "external-mcp.mjs", "manager.mjs"],
+    "browser": ["settings.mjs", "accessibility.mjs", "cdp-client.mjs", "manager.mjs"],
+    "plugins": ["presets.mjs", "store.mjs", "image-compress.mjs", "mcp-client.mjs", "manager.mjs"],
     "account-devices": [
         "client.mjs", "remembered-login.mjs", "server-config.mjs", "contract.cjs", "preload.cjs",
         "linux-agent.mjs", "linux-workspace.mjs",
         "linux/network.mjs", "linux/client.mjs", "linux/controller.mjs",
         "linux/agent.sh", "linux/anywhere-mesh-agent.service.example",
-        "ui/index.html", "ui/app.js", "ui/thread.js", "ui/session-cache.js", "ui/style.css",
-        "ui/manifest.webmanifest", "ui/sw.js", "ui/icon-192.png", "ui/icon-512.png",
+        "ui/index.html", "ui/app.js", "ui/thread.js", "ui/rich-render.js", "ui/session-cache.js", "ui/style.css",
+        "ui/manifest.webmanifest", "ui/sw.js", "ui/icon.svg", "ui/icon-192.png", "ui/icon-512.png",
     ],
 }
 MAC_FILES = LINUX_FILES
@@ -137,7 +139,7 @@ def build_app_bundle(
     with tarfile.open(out_path, "w:gz", format=tarfile.PAX_FORMAT) as out_tar:
         pkg_bytes = (json.dumps({
             "name": "anywhere-mesh",
-            "productName": "AnywhereMesh",
+            "productName": "Telra",
             "version": version,
             "runtimeAbi": runtime_abi,
             "main": "src/desktop/main.cjs",
@@ -196,7 +198,7 @@ def deploy_over_ssh(stage_dir: Path, ssh_target: str, remote_dir: str):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build & sign AnywhereMesh auto-update release artifacts.")
+    parser = argparse.ArgumentParser(description="Build & sign Telra auto-update release artifacts.")
     parser.add_argument("--ws", required=True, type=Path, help="Path to pinned ws-8.22.0.tgz")
     parser.add_argument("--dc", required=True, type=Path, help="Path to pinned desktop-commander-0.3.3.tgz")
     parser.add_argument("--signing-key", required=True, type=Path, help="Path to offline Ed25519 private key PEM")

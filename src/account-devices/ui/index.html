@@ -2,22 +2,24 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#fdfdfa" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#121417" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0e1013" media="(prefers-color-scheme: dark)">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
-  <meta name="apple-mobile-web-app-title" content="AnywhereMesh">
+  <meta name="apple-mobile-web-app-title" content="Telra">
   <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
   <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
   <link rel="apple-touch-icon" sizes="192x192" href="./icon-192.png">
-  <title>AnywhereMesh</title>
+  <title>Telra</title>
   <link rel="stylesheet" href="./style.css"><script type="module" src="./app.js"></script>
 </head>
 <body>
 <svg class="icon-library" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg"><defs>
+  <symbol id="i-brand" viewBox="0 0 24 24"><path d="M3.6 3.12H10.29A.33.33 0 0 1 10.56 3.63L7.83 7.74A.48.48 0 0 1 7.43 7.96H3.6A1.2 1.2 0 0 1 2.4 6.76V4.32A1.2 1.2 0 0 1 3.6 3.12Z" fill="currentColor" stroke="none"/><path d="M13.71 3.12H20.4A1.2 1.2 0 0 1 21.6 4.32V6.76A1.2 1.2 0 0 1 20.4 7.96H16.57A.48.48 0 0 1 16.17 7.74L13.44 3.63A.33.33 0 0 1 13.71 3.12Z" fill="currentColor" stroke="none"/><path d="M11.73 5.36A.33.33 0 0 1 12.27 5.36L14.3 8.39A.96.96 0 0 1 14.46 8.92V19.68A1.2 1.2 0 0 1 13.26 20.88H10.74A1.2 1.2 0 0 1 9.54 19.68V8.92A.96.96 0 0 1 9.7 8.39Z" fill="currentColor" stroke="none"/></symbol>
   <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m5 6 6 6-6 6m8 0h6"/></symbol>
   <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></symbol>
   <symbol id="i-new" viewBox="0 0 24 24"><path d="M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6m-4-8 4 4m-10 5 8.5-8.5a2.1 2.1 0 0 1 3 3L13 16l-4 1z"/></symbol>
@@ -57,11 +59,18 @@
   <symbol id="i-compress" viewBox="0 0 24 24"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7"/></symbol>
   <symbol id="i-update" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16V8m-3.5 3.5L12 8l3.5 3.5"/></symbol>
   <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 6 9 12l6 6"/></symbol>
+  <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-5 5 5 5 0 0 1-5-5V8zm5 8v5"/></symbol>
+  <symbol id="i-ext" viewBox="0 0 24 24"><path d="M14 5h5v5m0-5-9 9M10 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5"/><circle cx="8.5" cy="10" r="1.5" fill="currentColor" stroke="none"/><path d="m21 15-4.5-4.5-5.5 5.5-2.5-2.5L4 18"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-wrap" viewBox="0 0 24 24"><path d="M4 6h16M4 12h12a3 3 0 0 1 0 6h-3m2-2-2 2 2 2M4 18h5"/></symbol>
+  <symbol id="i-zoom-in" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5M10.5 7.5v6M7.5 10.5h6"/></symbol>
+  <symbol id="i-zoom-out" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5M7.5 10.5h6"/></symbol>
 </defs></svg>
 <main id="signin">
-  <div class="wordmark login-brand"><span class="brand-mark" aria-hidden="true"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-terminal"></use></svg></span><span>AnywhereMesh</span></div>
+  <div class="wordmark login-brand"><span class="brand-mark" aria-hidden="true"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-brand"></use></svg></span><span>Telra</span></div>
   <section id="restoring" aria-labelledby="restore-title" hidden>
-    <div class="hero-mark login-mark" aria-hidden="true"><span class="brand-mark" aria-hidden="true"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-terminal"></use></svg></span></div>
+    <div class="hero-mark login-mark" aria-hidden="true"><span class="brand-mark" aria-hidden="true"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-brand"></use></svg></span></div>
     <h1 id="restore-title">正在恢复登录</h1>
     <p id="restore-status" class="muted" role="status">正在检查本机登录状态…</p>
     <div id="connect-progress" class="connect-progress" hidden>
@@ -77,11 +86,11 @@
     <button type="button" id="forget-login" class="secondary" hidden>退出登录</button>
   </section>
   <form id="login">
-    <div class="hero-mark login-mark" aria-hidden="true"><span class="brand-mark" aria-hidden="true"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-terminal"></use></svg></span></div>
-    <h1>登录 AnywhereMesh</h1><p id="entry" class="muted"></p>
+    <div class="hero-mark login-mark" aria-hidden="true"><span class="brand-mark" aria-hidden="true"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-brand"></use></svg></span></div>
+    <h1>登录 Telra</h1><p id="entry" class="muted"></p>
     <div id="server-url-field" class="server-url-field" hidden>
       <label for="server-url">服务器地址</label>
-      <input id="server-url" type="text" inputmode="url" autocomplete="url" spellcheck="false" maxlength="255" placeholder="例如 https://mesh.example.com">
+      <input id="server-url" type="text" inputmode="url" autocomplete="url" spellcheck="false" maxlength="255" placeholder="例如 https://agent.example.com">
     </div>
     <label for="username">账号</label><input id="username" autocomplete="username" required maxlength="32" placeholder="输入账号">
     <label for="password">密码</label><input id="password" type="password" autocomplete="current-password" required maxlength="200" placeholder="输入密码">
@@ -95,7 +104,7 @@
 <main id="app" hidden>
   <button id="rail-scrim" aria-label="关闭侧栏" tabindex="-1" hidden></button>
   <aside id="rail" aria-label="工作区侧栏">
-    <div class="rail-head"><div class="wordmark"><span class="brand-mark" aria-hidden="true"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-terminal"></use></svg></span><span>AnywhereMesh</span></div>
+    <div class="rail-head"><div class="wordmark"><span class="brand-mark" aria-hidden="true"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-brand"></use></svg></span><span>Telra</span></div>
       <button id="hide-rail" class="icon-button" title="收起侧栏" aria-label="收起侧栏"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-panel"></use></svg></button>
     </div>
     <nav class="rail-actions" aria-label="对话">
@@ -132,9 +141,9 @@
     <div class="workspace-stage">
       <div class="workspace-main">
     <div id="pwa-install-bar" class="pwa-banner" role="region" aria-label="安装应用" hidden>
-      <span class="brand-mark pwa-banner-mark" aria-hidden="true"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-terminal"></use></svg></span>
+      <span class="brand-mark pwa-banner-mark" aria-hidden="true"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-brand"></use></svg></span>
       <div class="pwa-banner-copy">
-        <strong>安装 AnywhereMesh 到桌面</strong>
+        <strong>安装 Telra 到桌面</strong>
         <span id="pwa-banner-desc">添加到主屏幕，像原生 App 一样全屏使用</span>
       </div>
       <button id="pwa-install-btn" type="button" class="primary pwa-install-action">安装</button>
@@ -179,19 +188,21 @@
           <div id="working" class="working" role="status" hidden><i></i><span>正在处理…</span></div>
         </div>
       </div>
+      <button id="scroll-bottom-btn" type="button" class="scroll-bottom-btn" aria-label="回到底部" title="回到底部" hidden><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-down"></use></svg><span id="scroll-bottom-label">回到底部</span></button>
       <section id="composer-area">
         <div id="welcome" class="welcome">
-          <div class="hero-mark" aria-hidden="true"><span class="brand-mark" aria-hidden="true"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-terminal"></use></svg></span></div>
+          <div class="hero-mark" aria-hidden="true"><span class="brand-mark" aria-hidden="true"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-brand"></use></svg></span></div>
           <h1 id="welcome-title">从哪里开始？</h1>
         </div>
         <form id="compose" aria-label="消息输入">
+          <div id="queued-messages" class="queue-strip" hidden></div>
           <div id="pending-attachments" class="att-strip" hidden></div>
           <label class="sr-only" for="draft" id="recipient">发给 AI</label>
           <textarea id="draft" rows="2" maxlength="65536" placeholder="描述任务，或问问项目里的代码…" spellcheck="false"></textarea>
           <div class="composer-tools">
             <div class="composer-context">
               <button id="context" type="button" class="context-button" aria-haspopup="dialog" title="查看项目与权限"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-folder"></use></svg><span id="project-label">选择项目</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-down"></use></svg></button>
-              <button id="attach-file" type="button" class="icon-button attach-btn" title="添加附件（或直接粘贴截图）" aria-label="添加附件"><svg class="icon" aria-hidden="true"><use href="#i-paperclip"></use></svg></button>
+              <button id="attach-file" type="button" class="icon-button attach-btn" title="添加文件或图片（桌面端本地文件直接引用路径，不上传）" aria-label="添加文件或图片"><svg class="icon" aria-hidden="true"><use href="#i-paperclip"></use></svg></button>
               <input id="file-input" type="file" multiple hidden>
             </div>
             <div class="composer-models" id="composer-models">
@@ -212,7 +223,7 @@
             </div>
           </div>
         </form>
-        <p id="input-hint" class="input-hint" hidden>Enter 发送<span>·</span>Shift + Enter 换行<span>·</span>支持粘贴图片</p>
+        <p id="input-hint" class="input-hint" hidden>Enter 发送/排队<span>·</span>Shift + Enter 换行<span>·</span>支持粘贴或拖入文件/图片</p>
         <div id="web-empty" hidden><p>在桌面客户端发起对话后，可以在这里继续。</p><button id="web-devices" class="secondary">查看设备</button></div>
       </section>
     </section>
@@ -304,7 +315,8 @@
   <p id="signed-user" class="account-info"></p>
   <p id="account-feedback" role="status"></p>
   <button class="menu-row" id="settings-project"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-lock"></use></svg><span>本机项目权限</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
-  <button class="menu-row" id="browser-control-menu" aria-haspopup="dialog" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-globe"></use></svg><span>浏览器控制</span><span id="account-browser-badge" class="menu-badge">未开启</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
+  <button class="menu-row" id="browser-control-menu" aria-haspopup="dialog" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-globe"></use></svg><span>内置浏览器</span><span id="account-browser-badge" class="menu-badge">未开启</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
+  <button class="menu-row" id="plugins-menu" aria-haspopup="dialog" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-plug"></use></svg><span>插件管理 (MCP)</span><span id="account-plugins-badge" class="menu-badge">未开启</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="global-memory-menu" aria-haspopup="dialog"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-spark"></use></svg><span>全局偏好记忆</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="change-password" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg><span>更改密码</span><svg class="icon" aria-hidden="true"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="admin-nav" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-sliders"></use></svg><span>系统管理</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
@@ -479,22 +491,32 @@
       <h2 id="image-preview-title">图片预览</h2>
       <small id="image-preview-info" class="muted"></small>
     </div>
-    <button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>
+    <div class="image-preview-toolbar">
+      <span id="image-preview-counter" class="image-preview-counter" hidden></span>
+      <button id="img-zoom-out" class="icon-button" type="button" aria-label="缩小" title="缩小 (-)"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-zoom-out"></use></svg></button>
+      <button id="img-zoom-reset" class="secondary img-zoom-pct" type="button" title="重置缩放 (0)">100%</button>
+      <button id="img-zoom-in" class="icon-button" type="button" aria-label="放大" title="放大 (+)"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-zoom-in"></use></svg></button>
+      <button id="img-copy-btn" class="icon-button" type="button" aria-label="复制图片" title="复制图片到剪贴板"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-copy"></use></svg></button>
+      <button id="img-save-btn" class="icon-button" type="button" aria-label="保存图片" title="保存图片"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-download"></use></svg></button>
+      <button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>
+    </div>
   </div>
-  <div class="image-preview-stage">
+  <div id="image-preview-stage" class="image-preview-stage checkered">
+    <button id="img-prev-btn" class="icon-button img-nav-btn prev" type="button" aria-label="上一张" title="上一张 (←)" hidden><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-back"></use></svg></button>
     <img id="image-preview-img" alt="">
+    <button id="img-next-btn" class="icon-button img-nav-btn next" type="button" aria-label="下一张" title="下一张 (→)" hidden><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
   </div>
 </dialog>
 <dialog id="install-pwa-dialog" aria-labelledby="install-pwa-heading">
   <div class="dialog-head"><h2 id="install-pwa-heading">安装到手机桌面</h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
   <div class="dialog-body">
-    <p id="install-pwa-intro">将 AnywhereMesh 添加到主屏幕后，可直接从桌面全屏打开，体验更接近原生应用。</p>
+    <p id="install-pwa-intro">将 Telra 添加到主屏幕后，可直接从桌面全屏打开，体验更接近原生应用。</p>
     <ol id="install-pwa-steps" class="install-steps"></ol>
   </div>
   <div class="dialog-actions"><button id="close-install-pwa" class="primary" type="button">知道了</button></div>
 </dialog>
 <dialog id="browser-dialog" class="browser-dialog" aria-labelledby="browser-heading">
-  <div class="dialog-head"><h2 id="browser-heading">浏览器控制</h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
+  <div class="dialog-head"><h2 id="browser-heading">内置浏览器</h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
   <div class="dialog-body">
     <section class="browser-card" aria-labelledby="browser-builtin-title">
       <div class="browser-card-head">
@@ -503,7 +525,7 @@
             <strong id="browser-builtin-title">内置开发浏览器</strong>
             <span id="browser-builtin-badge" class="browser-pill">未开启</span>
           </div>
-          <p class="browser-card-desc">内嵌于客户端右侧的隔离 Chromium 预览面板，默认折叠不打扰对话，可点击右上角状态随时展开查看或手动输入地址。</p>
+          <p class="browser-card-desc">内嵌于客户端右侧的隔离 Chromium 预览面板，默认折叠不打扰对话，适合本地开发预览与前端调试，可点击右上角随时展开查看。</p>
         </div>
         <label class="toggle-switch" title="开关内置开发浏览器">
           <input id="browser-builtin-toggle" type="checkbox" aria-label="允许 AI 操作内置开发浏览器">
@@ -520,59 +542,133 @@
       </div>
     </section>
 
-    <section class="browser-card" aria-labelledby="browser-daily-title">
-      <div class="browser-card-head">
-        <div class="browser-card-title">
-          <div class="browser-card-title-row">
-            <strong id="browser-daily-title">接管日常浏览器</strong>
-            <span id="browser-daily-badge" class="browser-pill">未开启</span>
-          </div>
-          <p class="browser-card-desc">独立开关，通过本机调试端口（CDP）或开源浏览器 MCP 接管 Chrome / Edge 标签页与已登录状态。</p>
-        </div>
-        <label class="toggle-switch" title="开关日常浏览器接管">
-          <input id="browser-daily-toggle" type="checkbox" aria-label="允许 AI 接管本机日常浏览器">
-          <span class="toggle-track"></span>
-        </label>
-      </div>
-      <p class="browser-note">安全提示：仅在本机生效且服务端无法远程开启。开启后 AI 可访问所连接浏览器的页面与登录态，随时关闭开关即立即断开。</p>
-      <div id="browser-daily-opts" class="browser-sub">
-        <div class="browser-grid">
-          <div class="browser-field">
-            <label for="browser-daily-access">操作权限</label>
-            <select id="browser-daily-access">
-              <option value="full">完全操作（查看 + 点击/输入/导航）</option>
-              <option value="read">仅只读查看（快照/截图/日志）</option>
-            </select>
-          </div>
-          <div class="browser-field">
-            <label for="browser-daily-backend">底层驱动</label>
-            <select id="browser-daily-backend">
-              <option value="cdp">原生 CDP（内置免安装，推荐）</option>
-              <option value="chrome-devtools-mcp">Chrome DevTools MCP（开源）</option>
-              <option value="playwright-mcp">Playwright MCP（开源）</option>
-            </select>
-          </div>
-        </div>
-        <div class="browser-field">
-          <label for="browser-daily-cdp">本机调试端口 / CDP 地址（仅限本机回环）</label>
-          <div class="browser-inline">
-            <input id="browser-daily-cdp" type="text" placeholder="auto 或 http://127.0.0.1:9222" maxlength="256" autocomplete="off">
-            <button id="browser-daily-save-cdp" class="secondary" type="button">保存</button>
-          </div>
-        </div>
-        <div class="browser-actions">
-          <button id="browser-daily-test" class="secondary" type="button">检测连接</button>
-          <button id="browser-daily-launch" class="secondary" type="button">以调试模式启动浏览器</button>
-        </div>
-        <div id="browser-daily-probe" class="browser-probe-box" hidden></div>
-      </div>
-    </section>
+    <div class="browser-plugin-callout">
+      <p>需要接管你日常已登录的 Chrome / Edge、使用 Computer Use 或接入其他开源工具？现已统一迁移到「插件管理 (MCP)」，支持一键安装开源插件。</p>
+      <button id="browser-open-plugins" class="secondary" type="button">打开插件管理</button>
+    </div>
 
     <p id="browser-feedback" class="browser-feedback" role="status" hidden></p>
   </div>
   <div class="dialog-actions">
-    <button id="browser-disable-all" class="secondary danger-btn" type="button">全部关闭</button>
     <button id="browser-close" class="primary" type="button">完成</button>
+  </div>
+</dialog>
+<dialog id="plugins-dialog" class="plugins-dialog" aria-labelledby="plugins-heading">
+  <div class="dialog-head"><h2 id="plugins-heading">插件管理 (MCP)</h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
+  <div class="dialog-body">
+    <div class="plugins-top-meta">
+      <div id="plugins-runtimes" class="plugin-runtimes"></div>
+    </div>
+    <p class="browser-note">安全提示：插件仅在本机安装与运行，服务端无法远程开启。浏览器接管插件可访问已登录网页，Computer Use 插件可控制桌面键鼠，请按需开启，随时关闭即立即终止进程。</p>
+    <div class="plugins-tabs" role="tablist">
+      <button id="plugins-tab-installed" class="plugins-tab active" type="button" role="tab" aria-selected="true">已安装</button>
+      <button id="plugins-tab-presets" class="plugins-tab" type="button" role="tab" aria-selected="false">推荐与开源市场</button>
+      <button id="plugins-tab-add" class="plugins-tab" type="button" role="tab" aria-selected="false">自定义 / 导入 JSON</button>
+    </div>
+
+    <section id="plugins-panel-installed" class="plugins-panel">
+      <div id="plugins-installed-list" class="plugins-panel"></div>
+    </section>
+
+    <section id="plugins-panel-presets" class="plugins-panel" hidden>
+      <h3 class="plugin-section-title">精选推荐（浏览器登录态复用 · Computer Use · 常用工具）</h3>
+      <div id="plugins-presets-list" class="plugins-panel"></div>
+      <h3 class="plugin-section-title">搜索官方开源 MCP Registry</h3>
+      <form id="plugins-registry-form" class="plugin-registry-bar">
+        <input id="plugins-registry-input" type="search" maxlength="120" placeholder="输入关键词，如 browser、playwright、computer、github、postgres…" autocomplete="off">
+        <button id="plugins-registry-btn" class="secondary" type="submit">搜索</button>
+      </form>
+      <div id="plugins-registry-results" class="plugins-panel"></div>
+    </section>
+
+    <section id="plugins-panel-add" class="plugins-panel" hidden>
+      <div class="plugin-form-card">
+        <h3 class="plugin-section-title">快速导入标准 MCP JSON（兼容 Cursor / Claude Desktop / Windsurf）</h3>
+        <p class="plugin-hint">直接粘贴开源项目 README 中的 <code>mcpServers</code> JSON 配置即可批量导入，导入后默认处于关闭状态，确认无误后再开启。</p>
+        <div class="plugin-form-field">
+          <textarea id="plugins-import-json" placeholder='{"mcpServers":{"chrome-devtools":{"command":"npx","args":["-y","chrome-devtools-mcp@latest","--autoConnect"]}}}'></textarea>
+        </div>
+        <div class="plugin-actions">
+          <button id="plugins-import-btn" class="primary" type="button">解析并导入</button>
+        </div>
+      </div>
+
+      <form id="plugins-edit-form" class="plugin-form-card">
+        <div class="plugin-card-head">
+          <h3 id="plugins-form-title" class="plugin-section-title">手动添加 / 编辑插件</h3>
+          <button id="plugins-form-reset" class="secondary" type="button" hidden>取消编辑</button>
+        </div>
+        <div class="plugin-form-grid">
+          <div class="plugin-form-field">
+            <label for="plugin-f-id">插件 ID（小写字母/数字/-/_）</label>
+            <input id="plugin-f-id" type="text" maxlength="24" placeholder="如 chrome-devtools" autocomplete="off" required>
+          </div>
+          <div class="plugin-form-field">
+            <label for="plugin-f-name">显示名称</label>
+            <input id="plugin-f-name" type="text" maxlength="64" placeholder="如 Chrome 官方接管" autocomplete="off" required>
+          </div>
+          <div class="plugin-form-field">
+            <label for="plugin-f-transport">传输方式</label>
+            <select id="plugin-f-transport">
+              <option value="stdio">本地进程 (stdio · npx / uvx / 本地命令)</option>
+              <option value="http">远程 / 本地 HTTP (Streamable HTTP)</option>
+            </select>
+          </div>
+          <div class="plugin-form-field">
+            <label for="plugin-f-access">工具权限过滤</label>
+            <select id="plugin-f-access">
+              <option value="full">允许插件全部已勾选工具</option>
+              <option value="read">仅允许只读工具（readOnly）</option>
+            </select>
+          </div>
+          <div class="plugin-form-field">
+            <label for="plugin-f-category">分类</label>
+            <select id="plugin-f-category">
+              <option value="general">通用工具</option>
+              <option value="browser">浏览器接管</option>
+              <option value="computer-use">Computer Use（桌面控制）</option>
+            </select>
+          </div>
+          <div class="plugin-form-field">
+            <label for="plugin-f-timeout">调用超时（秒）</label>
+            <input id="plugin-f-timeout" type="number" min="5" max="120" value="60">
+          </div>
+          <div class="plugin-form-field full plugin-stdio-only">
+            <label for="plugin-f-command">启动命令（Command）</label>
+            <input id="plugin-f-command" type="text" maxlength="512" placeholder="如 npx、uvx、node 或可执行文件绝对路径" autocomplete="off">
+          </div>
+          <div class="plugin-form-field full plugin-stdio-only">
+            <label for="plugin-f-args">命令参数（每行一个参数，或按空格分隔）</label>
+            <textarea id="plugin-f-args" placeholder="-y&#10;chrome-devtools-mcp@latest&#10;--autoConnect"></textarea>
+          </div>
+          <div class="plugin-form-field full plugin-stdio-only">
+            <label for="plugin-f-env">环境变量（可选，每行 KEY=VALUE）</label>
+            <textarea id="plugin-f-env" placeholder="API_KEY=xxx"></textarea>
+          </div>
+          <div class="plugin-form-field full plugin-http-only" hidden>
+            <label for="plugin-f-url">MCP Endpoint URL（http:// 或 https://）</label>
+            <input id="plugin-f-url" type="url" maxlength="2048" placeholder="https://example.com/mcp" autocomplete="off">
+          </div>
+          <div class="plugin-form-field full plugin-http-only" hidden>
+            <label for="plugin-f-headers">自定义请求头（可选，每行 Header: Value）</label>
+            <textarea id="plugin-f-headers" placeholder="Authorization: Bearer your-token"></textarea>
+          </div>
+          <div class="plugin-form-field full">
+            <label for="plugin-f-desc">说明（可选）</label>
+            <input id="plugin-f-desc" type="text" maxlength="280" placeholder="简要描述插件用途" autocomplete="off">
+          </div>
+        </div>
+        <div class="plugin-actions">
+          <button id="plugins-form-save" class="primary" type="submit">保存插件配置</button>
+        </div>
+      </form>
+    </section>
+
+    <p id="plugins-feedback" class="browser-feedback" role="status" hidden></p>
+  </div>
+  <div class="dialog-actions">
+    <button id="plugins-disable-all" class="secondary danger-btn" type="button">全部停用</button>
+    <button id="plugins-close" class="primary" type="button">完成</button>
   </div>
 </dialog>
 <dialog id="update-dialog" class="update-dialog" aria-labelledby="update-heading">
@@ -617,6 +713,7 @@
 </dialog>
 <div id="link-hover-card" class="link-hover-card" role="tooltip" hidden>
   <code id="link-hover-path" class="link-hover-path"></code>
+  <button id="link-hover-open" type="button" class="link-hover-copy link-hover-open" hidden><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-ext"></use></svg><span>打开</span></button>
   <button id="link-hover-copy" type="button" class="link-hover-copy"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-copy"></use></svg><span id="link-hover-copy-label">复制路径</span></button>
 </div>
 <div id="ctx-popover" class="ctx-popover" role="dialog" aria-label="当前会话上下文" hidden>

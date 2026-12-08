@@ -9,7 +9,7 @@ import { extname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { CATALOG, browserInstructions, listTools, normalize } from '../workspace/catalog.mjs';
+import { CATALOG, browserInstructions, isPluginToolName, listTools, normalize, pluginInstructions } from '../workspace/catalog.mjs';
 import { assertIdentity } from '../execution/grants.mjs';
 import { hash } from '../execution/protocol.mjs';
 import {
@@ -80,6 +80,19 @@ const SESSION_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'session_show_image',
+    description: 'Display one or more image files (PNG, JPG, GIF, WebP, SVG, ICO, BMP, AVIF) from the bound workspace inline in the chat for the user to inspect.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', minLength: 1, maxLength: 512, description: 'Workspace-relative path to a single image file.' },
+        paths: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 512 }, minItems: 1, maxItems: 4, description: 'Up to 4 workspace-relative image paths to display as a gallery.' },
+        caption: { type: 'string', maxLength: 400, description: 'Optional short caption shown with the image(s).' },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 function modelParts(slug) {
@@ -114,7 +127,7 @@ function groupAvailableModels(session) {
 function deviceInstructions(hasAttachments, cwd = '') {
   const att = hasAttachments ? ' Use session_read_attachment/session_send_attachment for non-image attachments.' : '';
   const placeholderHint = cwd ? ` (${cwd})` : '';
-  return `The project is on a remote device; this host has no project files. Never call built-in local file/shell tools—only use ${MCP_NAME} (${MCP_PREFIX}*) tools with relative paths. When referencing project files in your replies, use workspace-relative markdown links such as [notes.md](docs/notes.md) or [notes.md](docs/notes.md#L10-L20)—never prepend this host's placeholder working directory${placeholderHint} or emit file:// URLs pointing to it. When waiting on long-running background commands, keep any single schedule timer <= 300 seconds (5 minutes) and re-check progress rather than sleeping silently for longer.${att}`;
+  return `The project is on a remote device; this host has no project files. Never call built-in local file/shell tools—only use ${MCP_NAME} (${MCP_PREFIX}*) tools with relative paths. Tool calls cross a remote link and incur per-call overhead: prefer batching reads with workspace_read_files (up to 5 files at once) and structured tools (workspace_search, workspace_list_directory) inside the workspace, combine related read-only shell checks into fewer compound commands, and avoid repeatedly wrapping commands in interactive login shells (like "zsh -lic" or "bash -lic") unless a required tool is missing from PATH. When a message includes [Local file references], those files/folders already exist at the given absolute paths on the user's remote device—read or process them directly there (use workspace_read_file if inside the workspace, or workspace_run with the given path if outside) instead of asking the user to upload them. When referencing project files in your replies, use workspace-relative markdown links such as [notes.md](docs/notes.md) or [notes.md](docs/notes.md#L10-L20)—never prepend this host's placeholder working directory${placeholderHint} or emit file:// URLs pointing to it. To show generated or workspace images (PNG, JPG, GIF, WebP, SVG) directly to the user, call session_show_image or embed Markdown images ![alt](relative/path.png). When waiting on long-running background commands, keep any single schedule timer <= 300 seconds (5 minutes) and re-check progress rather than sleeping silently for longer.${att}`;
 }
 
 const THINKING_LANGUAGE_INSTRUCTIONS = "Language preference: Match the user's language in both your internal reasoning / thinking summaries and your final replies. 当用户使用中文提问时，思考过程与思考摘要也请尽量使用简体中文输出（代码标识符、文件路径、命令、报错原文与专有名词保持原文）。";
@@ -159,10 +172,24 @@ function formatAntigravityInterruptLabel(error) {
   return error ? `Antigravity 回合中断：${error}` : 'Antigravity 回合中断，请查看工具记录后重新发送。';
 }
 
-function describeAttachments(text, atts) {
-  if (!atts?.length) return text;
-  const lines = atts.map(a => `- ${a.name} (id: ${a.id}, ${a.mime}, ${a.size} bytes${IMAGE_MIMES.has(a.mime) ? ', attached inline as image' : ''})`);
-  return `${text}\n\n[Attached files]\n${lines.join('\n')}`;
+function describeAttachments(text, atts, localFiles = []) {
+  let out = text;
+  if (atts?.length) {
+    const lines = atts.map(a => `- ${a.name} (id: ${a.id}, ${a.mime}, ${a.size} bytes${IMAGE_MIMES.has(a.mime) ? ', attached inline as image' : ''})`);
+    out += `\n\n[Attached files]\n${lines.join('\n')}`;
+  }
+  if (localFiles?.length) {
+    const lines = localFiles.map(f => {
+      const meta = [];
+      if (f.isDirectory) meta.push('directory');
+      if (f.mime && !f.isDirectory) meta.push(f.mime);
+      if (typeof f.size === 'number' && f.size >= 0 && !f.isDirectory) meta.push(`${f.size} bytes`);
+      const extra = meta.length ? ` (${meta.join(', ')})` : '';
+      return `- ${f.name}: ${f.path}${extra}`;
+    });
+    out += `\n\n[Local file references on user device (not uploaded; inspect directly by path)]\n${lines.join('\n')}`;
+  }
+  return out;
 }
 
 function extractPdfText(filePath) {
@@ -459,7 +486,7 @@ export class AntigravityTurns {
         socket = createConnection(this.socketPath);
         await Promise.race([once(socket, 'connect'), delay(4000).then(() => { throw Error('TIMEOUT'); })]);
         acp = new AcpConnection(socket, () => {});
-        const init = await acp.call('initialize', { protocolVersion: 1, clientInfo: { name: 'anywhere-mesh', title: 'AnywhereMesh', version: '0.4.2' }, clientCapabilities: {} }, 8000);
+        const init = await acp.call('initialize', { protocolVersion: 1, clientInfo: { name: 'telra', title: 'Telra', version: '0.9.0' }, clientCapabilities: {} }, 8000);
         if (init.protocolVersion !== 1) throw Error('ACP_VERSION');
         const session = await acp.call('session/new', { cwd: this.cwd, mcpServers: [] }, 10000);
         const models = groupAvailableModels(session);
@@ -515,15 +542,16 @@ export class AntigravityTurns {
     }
   }
 
-  async workspaceTools(t) {
-    const remote = await this.broker(t, 'workspace');
+  async workspaceTools(t, preloadedRemote = null) {
+    const remote = preloadedRemote?.grant ? preloadedRemote : await this.broker(t, 'workspace');
     assertIdentity(remote.grant, t.binding);
     if (!remote.confirmed || remote.grant.grantVersion !== t.binding.grantVersion || remote.grant.revoked) throw Error('LOCAL_PERMISSION_CHANGED');
-    const tools = listTools(remote.grant, true, remote.sandbox?.supportedTools, remote.sandbox).filter(tool => workspaceNames.has(tool.name));
+    const tools = listTools(remote.grant, true, remote.sandbox?.supportedTools, remote.sandbox).filter(tool => workspaceNames.has(tool.name) || isPluginToolName(tool.name));
     if (this.db.attachments(t.sessionId).length) {
       tools.push(SESSION_TOOLS[0]);
       if (tools.some(x => x.name === 'workspace_write_file')) tools.push(SESSION_TOOLS[1]);
     }
+    if (tools.some(x => x.name === 'workspace_read_file')) tools.push(SESSION_TOOLS[2]);
     tools.push(...MEMORY_TOOLS);
     tools.sandbox = remote.sandbox;
     return tools;
@@ -600,6 +628,29 @@ export class AntigravityTurns {
       this.event(t, { type: 'tool_call', id: callId, name: tool, input: boundEventInput(args), status: res.isError ? 'failed' : 'completed', output: out.slice(0, 4500) });
       return res;
     }
+    if (tool === 'session_show_image') {
+      const localVerdict = run.guard.checkLocal();
+      if (!localVerdict.allowed) {
+        this.emitNoticeOnce(t, run.guard, localVerdict.notice);
+        return { isError: true, content: [{ type: 'text', text: localVerdict.modelMessage }] };
+      }
+      run.guard.recordLocal();
+      this.event(t, { type: 'tool_call', id: callId, name: tool, input: boundEventInput(args), status: 'running' });
+      const res = await this.host.presentWorkspaceImages(t.sessionId, args);
+      this.event(t, {
+        type: 'tool_call', id: callId, name: tool, input: boundEventInput(args),
+        status: res.ok ? 'completed' : 'failed', output: res.text.slice(0, 4500),
+        ...(res.images?.length ? { images: res.images } : {}),
+      });
+      if (res.ok && res.images?.length) {
+        this.event(t, {
+          type: 'assistant_media',
+          ...(res.caption ? { caption: res.caption } : {}),
+          images: res.images,
+        });
+      }
+      return { isError: !res.ok, content: [{ type: 'text', text: res.text }] };
+    }
     if (MEMORY_TOOL_NAMES.has(tool)) {
       const localVerdict = run.guard.checkLocal();
       if (!localVerdict.allowed) {
@@ -624,7 +675,7 @@ export class AntigravityTurns {
       effectiveTool = 'workspace_write_file';
       effectiveArgs = { path: args.path, content: bytes.toString('utf8'), mode: 'rewrite', expectedRevision: args.expectedRevision };
     }
-    try { normalize(effectiveTool, effectiveArgs); }
+    try { normalize(effectiveTool, effectiveArgs, run.sandbox); }
     catch {
       return { isError: true, content: [{ type: 'text', text: effectiveTool === 'workspace_read_file' ? 'Invalid arguments. Use a relative path, integer line offset, and 1 to 500 lines.' : 'Invalid arguments. Follow the advertised schema.' }] };
     }
@@ -681,10 +732,10 @@ export class AntigravityTurns {
       if (run.ending || this.turn(t.id).cancelRequested) {
         return abortPreDispatch('Turn stopped.', '已停止。');
       }
-      await this.waitForWorkspaceReady(current, run, 20000);
+      const readyInfo = await this.waitForWorkspaceReady(current, run, 20000);
       run.touch?.();
       let allowedTools;
-      try { allowedTools = await this.workspaceTools(current); }
+      try { allowedTools = await this.workspaceTools(current, readyInfo); }
       catch (err) {
         return abortPreDispatch(err?.message === 'LOCAL_PERMISSION_CHANGED' ? 'Workspace permission changed.' : 'Workspace unavailable.');
       }
@@ -803,6 +854,10 @@ export class AntigravityTurns {
     const reply = { isError: !ok, content };
     const receipt = { operationId, resultDigest: task.resultDigest, receiptId: 'antigravity:' + operationId };
     const eventInput = boundEventInput(call.args);
+    const hadCaptured = Boolean(this.db.get('agyResults', operationId) || this.db.get('receipts', operationId));
+    const toolImages = (!hadCaptured && items.some(x => x.type === 'image'))
+      ? await this.host.saveToolImages(t.sessionId, items, call.tool)
+      : [];
     this.db.tx(() => {
       const alreadyCaptured = Boolean(this.db.get('agyResults', operationId) || this.db.get('receipts', operationId));
       if (!alreadyCaptured) {
@@ -810,7 +865,11 @@ export class AntigravityTurns {
         for (const version of data.result?.fileVersions ?? []) {
           this.db.put('revisions', hash({ sessionId: t.sessionId, workspaceId: t.workspaceId, path: version.path }), version);
         }
-        this.db.append(t.sessionId, { type: 'tool_call', id: call.id, name: call.tool, input: eventInput, status: ok ? 'completed' : 'failed', output: text.slice(0, 8000), engine: 'antigravity' });
+        this.db.append(t.sessionId, {
+          type: 'tool_call', id: call.id, name: call.tool, input: eventInput,
+          status: ok ? 'completed' : 'failed', output: text.slice(0, 8000), engine: 'antigravity',
+          ...(toolImages.length ? { images: toolImages } : {}),
+        });
       }
       this.db.updateTurnCall(t.id, call.id, { operationId, state: ok ? 'completed' : 'failed', ok, counted: true });
     });
@@ -840,7 +899,7 @@ export class AntigravityTurns {
       if (!page.events.length) break;
       for (const { seq, event } of page.events) {
         if (seq > before) break;
-        if (event.type === 'user_message') lines.push(`User: ${event.text}`);
+        if (event.type === 'user_message') lines.push(`User: ${describeAttachments(event.text, [], event.localFiles)}`);
         else if (event.type === 'assistant_text') lines.push(`Assistant: ${event.text}`);
         else if (event.type === 'tool_call' && ['completed', 'failed'].includes(event.status)) {
           lines.push(`[Tool ${event.name} (${event.status})]: ${(event.output ?? '').slice(0, 400)}`);
@@ -880,8 +939,15 @@ export class AntigravityTurns {
         return reply(200, { result: { tools: tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) } });
       }
       if (msg.method === 'tools/call') {
-        const work = run.queue.then(() => this.invokeMcpTool(t, run, msg.params));
-        run.queue = work.catch(() => {});
+        const toolName = String(msg.params?.name ?? '');
+        const isLocalRead = toolName === 'session_read_attachment' || toolName === 'memory_list';
+        let work;
+        if (isLocalRead) {
+          work = this.invokeMcpTool(t, run, msg.params);
+        } else {
+          work = run.queue.then(() => this.invokeMcpTool(t, run, msg.params));
+          run.queue = work.catch(() => {});
+        }
         try {
           const result = await work;
           return reply(200, { result });
@@ -953,6 +1019,8 @@ export class AntigravityTurns {
     try {
       const [tools] = await Promise.all([this.workspaceTools(t), connected]);
       run.tools = new Set(tools.map(tool => tool.name));
+      run.sandbox = tools.sandbox;
+      run.guard.setReadOnlyTools(tools.filter(tool => tool.annotations?.readOnlyHint).map(tool => tool.name));
       run.mcpServer = await this.startMcpBridgeServer(t, run, tools);
 
       const acp = new AcpConnection(socket, msg => {
@@ -1026,7 +1094,7 @@ export class AntigravityTurns {
 
       const init = await acp.call('initialize', {
         protocolVersion: 1,
-        clientInfo: { name: 'anywhere-mesh', title: 'AnywhereMesh', version: '0.4.2' },
+        clientInfo: { name: 'telra', title: 'Telra', version: '0.9.0' },
         clientCapabilities: {},
       });
       if (init.protocolVersion !== 1) throw Error('ANTIGRAVITY_PROTOCOL_UNSUPPORTED');
@@ -1056,10 +1124,11 @@ export class AntigravityTurns {
         ],
       }];
       const browserHint = browserInstructions(tools.sandbox);
+      const pluginHint = pluginInstructions(tools.sandbox);
       const sessionParams = {
         cwd: this.cwd,
         mcpServers,
-        _meta: { antigravity: { systemPrompt: { append: [deviceInstructions(hasAtts, this.cwd), THINKING_LANGUAGE_INSTRUCTIONS, browserHint, memoryInstructions].filter(Boolean).join('\n\n') } } },
+        _meta: { antigravity: { systemPrompt: { append: [deviceInstructions(hasAtts, this.cwd), THINKING_LANGUAGE_INSTRUCTIONS, browserHint, pluginHint, memoryInstructions].filter(Boolean).join('\n\n') } } },
       };
       if (this.turn(t.id).cancelRequested) throw Error('TURN_STOPPED');
       const acpSession = resume
@@ -1081,9 +1150,10 @@ export class AntigravityTurns {
       if (this.turn(t.id).cancelRequested) throw Error('TURN_STOPPED');
 
       const atts = t.attachments ?? [];
+      const localFiles = t.localFiles ?? [];
       const images = atts.filter(a => IMAGE_MIMES.has(a.mime) && a.size <= 10 * 1024 * 1024);
       const prefix = (!resume && t.historyBefore > 0) ? this.buildTranscriptPrefix(t) : '';
-      const promptText = prefix + describeAttachments(t.text, atts);
+      const promptText = prefix + describeAttachments(t.text, atts, localFiles);
       const imageBlocks = [];
       for (const img of images) {
         const { bytes } = await this.host.readAttachmentBytes(t.sessionId, img.id);
@@ -1289,6 +1359,7 @@ export class AntigravityTurns {
     this.host.emit('events', t.sessionId);
     this.host.emit('state');
     if (finalized) this.host.scheduleAutoResume?.(this.turn(t.id));
+    if (finalized) this.host.drainPendingMessages?.(t.sessionId, this.turn(t.id));
   }
 
   async compact(session) {
@@ -1326,7 +1397,7 @@ export class AntigravityTurns {
       });
       const init = await acp.call('initialize', {
         protocolVersion: 1,
-        clientInfo: { name: 'anywhere-mesh', title: 'AnywhereMesh', version: '0.4.12' },
+        clientInfo: { name: 'telra', title: 'Telra', version: '0.9.0' },
         clientCapabilities: {},
       });
       if (init.protocolVersion !== 1) throw Error('ANTIGRAVITY_PROTOCOL_UNSUPPORTED');

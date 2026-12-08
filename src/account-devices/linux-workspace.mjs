@@ -22,6 +22,7 @@ const SKIP_DIRS = new Set(['.git', 'node_modules']);
 const IMAGE_MIMES = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
   '.gif': 'image/gif', '.webp': 'image/webp',
+  '.ico': 'image/x-icon', '.bmp': 'image/bmp', '.avif': 'image/avif',
 };
 const BASE_TOOLS = [...WORKSPACE_CATALOG.map(t => t.name), ...PROCESS_TOOL_NAMES];
 const BG_READ_TOOLS = new Set(['bg_list', 'bg_output']);
@@ -513,7 +514,7 @@ function runShellCommand(cwd, command, input, signal, emit) {
   });
 }
 
-export function linuxWorkspace({ browserManager = null } = {}) {
+export function linuxWorkspace({ browserManager = null, pluginManager = null } = {}) {
   const bgByWorkspace = new Map();
   const getBg = (key) => {
     let mgr = bgByWorkspace.get(key);
@@ -526,6 +527,8 @@ export function linuxWorkspace({ browserManager = null } = {}) {
   const buildSandbox = () => {
     const browserTools = browserManager?.supportedTools?.() ?? [];
     const browserInfo = browserManager?.publicState?.() ?? null;
+    const pluginTools = pluginManager?.exposedTools?.() ?? [];
+    const pluginInfo = pluginManager?.publicState?.() ?? null;
     return {
       platform: 'linux',
       shell: '/bin/bash',
@@ -534,6 +537,8 @@ export function linuxWorkspace({ browserManager = null } = {}) {
       timeoutMs: 120000,
       supportedTools: [...BASE_TOOLS, ...browserTools],
       ...(browserInfo ? { browser: browserInfo } : {}),
+      ...(pluginTools.length ? { pluginTools } : {}),
+      ...(pluginInfo ? { plugins: pluginInfo } : {}),
     };
   };
 
@@ -553,6 +558,16 @@ export function linuxWorkspace({ browserManager = null } = {}) {
       const isBrowserWrite = tool && BROWSER_WRITE_TOOLS.has(tool);
       const mutates = req.kind === 'dc.run' || isBgWrite || isBrowserWrite ||
         (tool && ['write_file', 'edit_block', 'create_directory', 'delete_file', 'move_file', 'apply_patch'].includes(tool));
+
+      if (tool === 'plugin_invoke') {
+        if (!pluginManager) fail('PLUGINS_NOT_AVAILABLE');
+        const pArgs = req.args.arguments ?? {};
+        const pluginReadOnly = pluginManager.isToolReadOnly(pArgs.pluginId, pArgs.toolName);
+        const execPlugin = async (signal) => pluginManager.execute(pArgs.pluginId, pArgs.toolName, pArgs.arguments ?? {}, { signal });
+        return pluginReadOnly
+          ? { mutates: false, maxResultBytes: 360000, read: execPlugin }
+          : { mutates: true, maxResultBytes: 360000, perform: execPlugin };
+      }
 
       if (isBrowserRead || isBrowserWrite) {
         if (!browserManager) fail('BROWSER_NOT_AVAILABLE');

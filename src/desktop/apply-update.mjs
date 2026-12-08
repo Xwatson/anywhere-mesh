@@ -63,6 +63,14 @@ function updateWindowsDisplayVersion(version) {
       '/d', version,
       '/f',
     ], { windowsHide: true, stdio: 'ignore', timeout: 5000 });
+    execFileSync('reg.exe', [
+      'add',
+      'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AnywhereMesh',
+      '/v', 'DisplayName',
+      '/t', 'REG_SZ',
+      '/d', 'Telra',
+      '/f',
+    ], { windowsHide: true, stdio: 'ignore', timeout: 5000 });
   } catch {}
 }
 
@@ -72,6 +80,8 @@ function syncMacBundleMetadataAndSign(installDir, version) {
   if (existsSync(plist) && version) {
     execFileSync('/usr/bin/plutil', ['-replace', 'CFBundleShortVersionString', '-string', version, plist], { stdio: 'ignore', timeout: 10000 });
     execFileSync('/usr/bin/plutil', ['-replace', 'CFBundleVersion', '-string', version, plist], { stdio: 'ignore', timeout: 10000 });
+    execFileSync('/usr/bin/plutil', ['-replace', 'CFBundleDisplayName', '-string', 'Telra', plist], { stdio: 'ignore', timeout: 10000 });
+    execFileSync('/usr/bin/plutil', ['-replace', 'CFBundleName', '-string', 'Telra', plist], { stdio: 'ignore', timeout: 10000 });
   }
   execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', installDir], { stdio: 'ignore', timeout: 60000 });
 }
@@ -94,7 +104,10 @@ function relaunchDesktop(job, log) {
     log('info', 'relaunched', { app: job.installDir });
     return;
   }
-  const exe = job.relaunchExe || (process.platform === 'linux' && job.installDir ? join(job.installDir, 'bin/anywhere-mesh') : null);
+  const linuxFallback = process.platform === 'linux' && job.installDir
+    ? (existsSync(join(job.installDir, 'bin/telra')) ? join(job.installDir, 'bin/telra') : join(job.installDir, 'bin/anywhere-mesh'))
+    : null;
+  const exe = job.relaunchExe || linuxFallback;
   if (exe && existsSync(exe)) {
     spawnDetached(exe, job.relaunchArgs ?? [], {
       cwd: dirname(exe),

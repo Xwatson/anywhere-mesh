@@ -26,13 +26,14 @@ APP_FILES = {
     "desktop-commander": ["adapter.mjs"],
     "execution": ["agent.mjs", "grants.mjs", "journal.mjs", "protocol.mjs", "retention.mjs", "rpc.mjs"],
     "workspace": ["patch.mjs", "catalog.mjs", "bg-processes.mjs"],
-    "browser": ["settings.mjs", "accessibility.mjs", "cdp-client.mjs", "external-mcp.mjs", "manager.mjs"],
+    "browser": ["settings.mjs", "accessibility.mjs", "cdp-client.mjs", "manager.mjs"],
+    "plugins": ["presets.mjs", "store.mjs", "image-compress.mjs", "mcp-client.mjs", "manager.mjs"],
     "account-devices": [
         "client.mjs", "remembered-login.mjs", "server-config.mjs", "contract.cjs", "preload.cjs",
         "linux-agent.mjs", "linux-workspace.mjs",
         "linux/network.mjs", "linux/client.mjs", "linux/controller.mjs",
         "linux/agent.sh", "linux/anywhere-mesh-agent.service.example",
-        "ui/index.html", "ui/app.js", "ui/thread.js", "ui/session-cache.js", "ui/style.css", "ui/manifest.webmanifest", "ui/sw.js", "ui/icon-192.png", "ui/icon-512.png",
+        "ui/index.html", "ui/app.js", "ui/thread.js", "ui/rich-render.js", "ui/session-cache.js", "ui/style.css", "ui/manifest.webmanifest", "ui/sw.js", "ui/icon.svg", "ui/icon-192.png", "ui/icon-512.png",
     ],
 }
 
@@ -50,13 +51,13 @@ if [[ -f "$APP_DIR/chrome-sandbox" ]]; then
     EXTRA_FLAGS+=(--no-sandbox)
   fi
 fi
-exec "$APP_DIR/AnywhereMesh" "${EXTRA_FLAGS[@]}" "$@"
+exec "$APP_DIR/Telra" "${EXTRA_FLAGS[@]}" "$@"
 """
 
 INSTALL_SH = """#!/usr/bin/env bash
 set -euo pipefail
 
-# Installs AnywhereMesh (Desktop GUI + Headless CLI Agent) into ~/.local/opt/AnywhereMesh
+# Installs Telra (Desktop GUI + Headless CLI Agent) into ~/.local/opt/AnywhereMesh (legacy path kept for smooth upgrades)
 # No root privileges required.
 
 SRC_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -65,7 +66,7 @@ BIN_DIR="${HOME}/.local/bin"
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 ICONS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/512x512/apps"
 
-echo "Installing AnywhereMesh into $INSTALL_DIR ..."
+echo "Installing Telra into $INSTALL_DIR ..."
 mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR" "$APPS_DIR" "$ICONS_DIR"
 
 TMP_DIR="${INSTALL_DIR}.staging.$$"
@@ -82,31 +83,35 @@ else
   mv "$TMP_DIR" "$INSTALL_DIR"
 fi
 
-ln -sfn "$INSTALL_DIR/bin/anywhere-mesh" "$BIN_DIR/anywhere-mesh"
-ln -sfn "$INSTALL_DIR/bin/anywhere-mesh-agent" "$BIN_DIR/anywhere-mesh-agent"
-cp "$INSTALL_DIR/resources/AnywhereMesh.png" "$ICONS_DIR/anywhere-mesh.png"
+ln -sfn "$INSTALL_DIR/bin/telra" "$BIN_DIR/telra"
+ln -sfn "$INSTALL_DIR/bin/telra-agent" "$BIN_DIR/telra-agent"
+ln -sfn "$INSTALL_DIR/bin/telra" "$BIN_DIR/anywhere-mesh"
+ln -sfn "$INSTALL_DIR/bin/telra-agent" "$BIN_DIR/anywhere-mesh-agent"
+cp "$INSTALL_DIR/resources/Telra.png" "$ICONS_DIR/telra.png"
+cp "$INSTALL_DIR/resources/Telra.png" "$ICONS_DIR/anywhere-mesh.png"
+rm -f "$APPS_DIR/anywhere-mesh.desktop"
 
-cat > "$APPS_DIR/anywhere-mesh.desktop" <<EOF
+cat > "$APPS_DIR/telra.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=AnywhereMesh
-Comment=One AI host, every machine you own
-Exec=$BIN_DIR/anywhere-mesh %U
-Icon=anywhere-mesh
+Name=Telra
+Comment=跨设备 AI 工作台 — One AI workspace across every machine you own
+Exec=$BIN_DIR/telra %U
+Icon=telra
 Terminal=false
 Categories=Development;IDE;Network;
-StartupWMClass=AnywhereMesh
+StartupWMClass=Telra
 EOF
-chmod 644 "$APPS_DIR/anywhere-mesh.desktop"
+chmod 644 "$APPS_DIR/telra.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
 fi
 
 echo ""
-echo "AnywhereMesh installed successfully!"
-echo "  Desktop GUI:   $BIN_DIR/anywhere-mesh  (also added to your application menu)"
-echo "  Headless CLI:  $BIN_DIR/anywhere-mesh-agent --project /path/to/repo --mode execute"
+echo "Telra installed successfully!"
+echo "  Desktop GUI:   $BIN_DIR/telra  (also added to your application menu)"
+echo "  Headless CLI:  $BIN_DIR/telra-agent --project /path/to/repo --mode execute"
 echo "  Uninstall:     $INSTALL_DIR/uninstall.sh"
 if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
   echo ""
@@ -117,14 +122,14 @@ fi
 UNINSTALL_SH = """#!/usr/bin/env bash
 set -euo pipefail
 INSTALL_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-rm -f "$HOME/.local/bin/anywhere-mesh" "$HOME/.local/bin/anywhere-mesh-agent"
-rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/anywhere-mesh.desktop"
-rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/512x512/apps/anywhere-mesh.png"
+rm -f "$HOME/.local/bin/telra" "$HOME/.local/bin/telra-agent" "$HOME/.local/bin/anywhere-mesh" "$HOME/.local/bin/anywhere-mesh-agent"
+rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/telra.desktop" "${XDG_DATA_HOME:-$HOME/.local/share}/applications/anywhere-mesh.desktop"
+rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/512x512/apps/telra.png" "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/512x512/apps/anywhere-mesh.png"
 if [[ "${1:-}" == "--purge" ]]; then
   rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/AnywhereMesh" "$HOME/.anywhere-mesh"
 fi
 rm -rf "$INSTALL_DIR"
-echo "AnywhereMesh uninstalled."
+echo "Telra uninstalled."
 """
 
 
@@ -177,15 +182,15 @@ def main():
     if ca_bytes.count(b"-----BEGIN CERTIFICATE-----") != 1 or b"PRIVATE KEY" in ca_bytes:
         raise SystemExit("Expected a public deployment CA certificate")
 
-    with tempfile.TemporaryDirectory(prefix="anywhere-mesh-linux-") as tmp:
-        stage = Path(tmp) / f"AnywhereMesh-{VERSION}-linux-x64"
+    with tempfile.TemporaryDirectory(prefix="telra-linux-") as tmp:
+        stage = Path(tmp) / f"Telra-{VERSION}-linux-x64"
         app_dir = stage / "app"
         app_dir.mkdir(parents=True)
 
         # 1. Extract Electron Linux x64
         extract_zip_preserving_mode(args.archives / "electron-v45.3.3-linux-x64.zip", app_dir)
-        (app_dir / "electron").rename(app_dir / "AnywhereMesh")
-        (app_dir / "AnywhereMesh").chmod(0o755)
+        (app_dir / "electron").rename(app_dir / "Telra")
+        (app_dir / "Telra").chmod(0o755)
 
         resources = app_dir / "resources"
         tools = resources / "tools"
@@ -214,7 +219,7 @@ def main():
         # 4. Copy deployment CA cert & app icon
         (tools / "ca.crt").write_bytes(ca_bytes)
         (tools / "ca.crt").chmod(0o644)
-        shutil.copyfile(modules / "account-devices/windows/icon-512.png", resources / "AnywhereMesh.png")
+        shutil.copyfile(modules / "account-devices/ui/icon-512.png", resources / "Telra.png")
 
         # 5. Populate resources/app with JS sources + ws
         app_src = resources / "app"
@@ -238,7 +243,7 @@ def main():
 
         (app_src / "package.json").write_text(json.dumps({
             "name": "anywhere-mesh",
-            "productName": "AnywhereMesh",
+            "productName": "Telra",
             "version": VERSION,
             "runtimeAbi": RUNTIME_ABI,
             "main": "src/desktop/main.cjs",
@@ -247,8 +252,12 @@ def main():
         # 6. Install launchers & install/uninstall scripts
         bin_dir = app_dir / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
+        (bin_dir / "telra").write_text(DESKTOP_LAUNCHER)
+        (bin_dir / "telra").chmod(0o755)
         (bin_dir / "anywhere-mesh").write_text(DESKTOP_LAUNCHER)
         (bin_dir / "anywhere-mesh").chmod(0o755)
+        shutil.copyfile(modules / "account-devices/linux/agent.sh", bin_dir / "telra-agent")
+        (bin_dir / "telra-agent").chmod(0o755)
         shutil.copyfile(modules / "account-devices/linux/agent.sh", bin_dir / "anywhere-mesh-agent")
         (bin_dir / "anywhere-mesh-agent").chmod(0o755)
 

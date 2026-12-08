@@ -28,7 +28,15 @@ const clientVersion = (() => {
     return typeof parsed?.version === 'string' && parsed.version.trim() ? parsed.version.trim() : null;
   } catch { return null; }
 })();
-const CONCURRENT_READ_METHODS = new Set(['history', 'historyBefore', 'quota', 'memoriesList', 'admin', 'adminUsers', 'adminUsage', 'browserStatus']);
+const CONCURRENT_READ_METHODS = new Set([
+  'history', 'historyBefore', 'quota', 'memoriesList', 'admin', 'adminUsers', 'adminUsage', 'browserStatus',
+  'pluginsStatus', 'pluginsLogs', 'pluginsSearchRegistry',
+]);
+const LOCAL_PLUGIN_METHODS = new Set([
+  'pluginsStatus', 'pluginsSave', 'pluginsImportJson', 'pluginsInstallPreset',
+  'pluginsSetEnabled', 'pluginsTest', 'pluginsSetToolEnabled', 'pluginsDelete',
+  'pluginsDisableAll', 'pluginsLogs', 'pluginsSearchRegistry',
+]);
 const RETRYABLE_SOCKET_ERR = /ECONNRESET|EPIPE|ERR_SOCKET_CLOSED|ERR_STREAM_PREMATURE_CLOSE|socket hang up/i;
 const DEFAULT_TIMING = {
   wsPingIntervalMs: 15000,
@@ -53,7 +61,7 @@ function singleRequest(url, tls, method, path, raw, token, { idleMs, totalMs, fr
     const req = https.request(new URL(path, url), {
       ...tls, ...(freshSocket ? { agent: false } : {}), method, timeout: idleMs, signal: deadline,
       headers: {
-        'User-Agent': 'AnywhereMesh/1',
+        'User-Agent': 'Telra/1',
         ...(token ? { Authorization: 'Bearer ' + token } : {}),
         ...(ifNoneMatch ? { 'If-None-Match': ifNoneMatch } : {}),
         ...(raw ? { 'Content-Type': 'application/json' } : {}),
@@ -89,11 +97,11 @@ export async function request(url, tls, method, path, data, token, {idleMs=15000
   }
 }
 
-export function uploadBinary(url, tls, path, bytes, filename, mime, token, { totalMs = 30000 } = {}) {
+export function uploadBinary(url, tls, path, bytes, filename, mime, token, { totalMs = 45000 } = {}) {
   const deadline = AbortSignal.timeout(totalMs);
   return new Promise((resolve, reject) => {
     const req = https.request(new URL(path, url), { ...tls, method: 'POST', timeout: totalMs, signal: deadline, headers: {
-      'User-Agent': 'AnywhereMesh/1',
+      'User-Agent': 'Telra/1',
       ...(token ? { Authorization: 'Bearer ' + token } : {}),
       'Content-Type': mime || 'application/octet-stream',
       'Content-Length': bytes.length,
@@ -101,11 +109,55 @@ export function uploadBinary(url, tls, path, bytes, filename, mime, token, { tot
     } }, res => {
       const chunks = []; let size = 0;
       res.on('error', reject); res.on('data', part => { size += part.length; if (size > 1024 * 1024) req.destroy(Error('RESPONSE_LIMIT')); else chunks.push(part); });
-      res.on('end', () => { try { const b = JSON.parse(Buffer.concat(chunks)); if (res.statusCode !== 200) throw Error(b.error ?? 'REMOTE_ERROR'); resolve(b); } catch (e) { reject(e); } });
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let b = null;
+        try { b = raw ? JSON.parse(raw) : {}; } catch {}
+        if (res.statusCode === 413) { reject(Error(b?.error ?? 'BODY_LIMIT')); return; }
+        if (res.statusCode !== 200) { reject(Error(b?.error ?? (res.statusCode >= 500 ? 'REMOTE_ERROR' : 'REQUEST_FAILED'))); return; }
+        if (!b || typeof b !== 'object') { reject(Error('REMOTE_ERROR')); return; }
+        resolve(b);
+      });
     });
     req.on('error', error => reject(deadline.aborted ? Error('NETWORK_TIMEOUT') : error));
     req.on('timeout', () => req.destroy(Error('NETWORK_TIMEOUT')));
     req.end(bytes);
+  });
+}
+
+export function downloadBinary(url, tls, path, token, { maxBytes = 12 * 1024 * 1024, totalMs = 30000 } = {}) {
+  const deadline = AbortSignal.timeout(totalMs);
+  return new Promise((resolve, reject) => {
+    const req = https.request(new URL(path, url), { ...tls, method: 'GET', timeout: totalMs, signal: deadline, headers: {
+      'User-Agent': 'Telra/1',
+      ...(token ? { Authorization: 'Bearer ' + token } : {}),
+    } }, res => {
+      const chunks = []; let size = 0;
+      res.on('error', reject);
+      res.on('data', part => {
+        size += part.length;
+        if (size > maxBytes) req.destroy(Error('RESPONSE_LIMIT'));
+        else chunks.push(part);
+      });
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        if (res.statusCode !== 200) {
+          let errMsg = res.statusCode === 404 ? 'NOT_FOUND' : 'REMOTE_ERROR';
+          try { const j = JSON.parse(buf.toString('utf8')); if (j?.error) errMsg = j.error; } catch {}
+          reject(Error(errMsg));
+          return;
+        }
+        const mime = String(res.headers['content-type'] || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+        let name = '';
+        const cd = String(res.headers['content-disposition'] || '');
+        const m = cd.match(/filename\*=UTF-8''([^;]+)/i) || cd.match(/filename="?([^";]+)"?/i);
+        if (m) { try { name = decodeURIComponent(m[1]); } catch { name = m[1]; } }
+        resolve({ bytes: buf, mime, name, size: buf.length });
+      });
+    });
+    req.on('error', error => reject(deadline.aborted ? Error('NETWORK_TIMEOUT') : error));
+    req.on('timeout', () => req.destroy(Error('NETWORK_TIMEOUT')));
+    req.end();
   });
 }
 
@@ -158,11 +210,12 @@ function installation(cfg, identifyRoot, canMigrateRoot) {
   return { file, secret: identity.secret, projects };
 }
 export class DeviceClient {
-  constructor(cfg, { identifyRoot = rootInfo, canMigrateRoot = null, launcher = makeLauncher, modes, sandbox, getSandbox, onGrantChange, onClose, getRunningBgProcesses = null, browserManager = null, loginProtection, onStream, timing } = {}) {
+  constructor(cfg, { identifyRoot = rootInfo, canMigrateRoot = null, launcher = makeLauncher, modes, sandbox, getSandbox, onGrantChange, onClose, getRunningBgProcesses = null, browserManager = null, pluginManager = null, loginProtection, onStream, timing } = {}) {
     this.cfg = cfg; this.identifyRoot = identifyRoot; this.canMigrateRoot = canMigrateRoot; this.launcher = launcher; this.modes = modes;
     this.sandbox = sandbox; this.getSandbox = getSandbox; this.onGrantChange = onGrantChange; this.onClose = onClose;
     this.getRunningBgProcesses = getRunningBgProcesses;
     this.browserManager = browserManager;
+    this.pluginManager = pluginManager;
     this.onStream = onStream;
     this.timing = { ...DEFAULT_TIMING, ...(timing ?? {}) };
     this.profile = installation(cfg, identifyRoot, canMigrateRoot); this.tls = { ca: cfg.ca === null ? undefined : readFileSync(cfg.ca), rejectUnauthorized: true, minVersion: 'TLSv1.3' };
@@ -278,7 +331,7 @@ export class DeviceClient {
     };
     const req = https.request(new URL(`/api/sessions/${sessionId}/stream?afterSeq=${afterSeq}`, this.cfg.url), {
       ...this.tls, method: 'GET', headers: {
-        'User-Agent': 'AnywhereMesh/1',
+        'User-Agent': 'Telra/1',
         'Accept': 'text/event-stream',
         Authorization: 'Bearer ' + this.signed.token,
       },
@@ -653,14 +706,6 @@ export class DeviceClient {
       this.browserManager.updateSettings(p);
       return this.browserManager.uiStatus();
     }
-    if (method === 'browserTestDaily') {
-      if (!this.browserManager) throw Error('BROWSER_NOT_AVAILABLE');
-      return this.browserManager.testDailyConnection(p.cdpUrl);
-    }
-    if (method === 'browserLaunchDaily') {
-      if (!this.browserManager) throw Error('BROWSER_NOT_AVAILABLE');
-      return this.browserManager.launchDailyBrowser(p.port ?? 9222);
-    }
     if (method === 'browserShowBuiltin') {
       if (!this.browserManager) throw Error('BROWSER_NOT_AVAILABLE');
       return this.browserManager.showBuiltinWindow();
@@ -672,6 +717,47 @@ export class DeviceClient {
     if (method === 'browserResetBuiltin') {
       if (!this.browserManager) throw Error('BROWSER_NOT_AVAILABLE');
       return this.browserManager.resetBuiltinBrowser();
+    }
+    if (method === 'pluginsStatus') return this.pluginManager ? this.pluginManager.uiStatus() : { supported: false };
+    if (method === 'pluginsSave') {
+      if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
+      return this.pluginManager.savePlugin(p.plugin);
+    }
+    if (method === 'pluginsImportJson') {
+      if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
+      return this.pluginManager.importJson(p.json);
+    }
+    if (method === 'pluginsInstallPreset') {
+      if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
+      return this.pluginManager.installPreset(p.presetId);
+    }
+    if (method === 'pluginsSetEnabled') {
+      if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
+      return this.pluginManager.setEnabled(p.pluginId, p.enabled);
+    }
+    if (method === 'pluginsTest') {
+      if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
+      return this.pluginManager.testPlugin(p.pluginId);
+    }
+    if (method === 'pluginsSetToolEnabled') {
+      if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
+      return this.pluginManager.setToolEnabled(p.pluginId, p.toolName, p.enabled);
+    }
+    if (method === 'pluginsDelete') {
+      if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
+      return this.pluginManager.deletePlugin(p.pluginId);
+    }
+    if (method === 'pluginsDisableAll') {
+      if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
+      return this.pluginManager.disableAll();
+    }
+    if (method === 'pluginsLogs') {
+      if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
+      return this.pluginManager.getLogs(p.pluginId);
+    }
+    if (method === 'pluginsSearchRegistry') {
+      if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
+      return this.pluginManager.searchRegistry(p.query || '');
     }
     if (method === 'login') return this.login(p);
     if (method === 'logout') { await this.signout(); return { ok: true }; }
@@ -742,8 +828,14 @@ export class DeviceClient {
     }
     if (method === 'history') return this.api('GET', base + '/events?afterSeq=' + p.afterSeq);
     if (method === 'historyBefore') return this.api('GET', base + '/events?beforeSeq=' + p.beforeSeq);
-    if (method === 'send') return this.api('POST', base + '/messages', { requestId: p.requestId, text: p.text, ...(p.attachments?.length ? { attachments: p.attachments } : {}) });
+    if (method === 'send') return this.api('POST', base + '/messages', {
+      requestId: p.requestId, text: p.text,
+      ...(p.attachments?.length ? { attachments: p.attachments } : {}),
+      ...(p.localFiles?.length ? { localFiles: p.localFiles } : {}),
+    });
     if (method === 'stop') return this.api('POST', base + '/stop', { requestId: p.requestId, turnId: p.turnId });
+    if (method === 'removeQueuedMessage') return this.api('DELETE', base + '/queue/' + p.queueId);
+    if (method === 'flushQueuedMessages') return this.api('POST', base + '/queue/flush', {});
     if (method === 'answerQuestion') {
       return this.api('POST', base + '/answer', {
         requestId: p.requestId,
@@ -756,6 +848,15 @@ export class DeviceClient {
     if (method === 'uploadAttachment') {
       const bytes = Buffer.from(p.dataBase64, 'base64');
       return this.uploadAttachmentBytes(p.sessionId, p.name, p.mime, bytes);
+    }
+    if (method === 'fetchAttachment') {
+      const res = await downloadBinary(this.cfg.url, this.tls, `${base}/attachments/${p.attachmentId}`, this.signed.token);
+      return { id: p.attachmentId, name: res.name || 'attachment', mime: res.mime, size: res.size, dataBase64: res.bytes.toString('base64') };
+    }
+    if (method === 'fetchWorkspaceImage') {
+      const q = new URLSearchParams({ path: p.path });
+      const res = await downloadBinary(this.cfg.url, this.tls, `${base}/workspace-image?${q.toString()}`, this.signed.token);
+      return { path: p.path, name: res.name || basename(p.path), mime: res.mime, size: res.size, dataBase64: res.bytes.toString('base64') };
     }
     if (method === 'uploadAttachmentFile') {
       const st = statSync(p.path);
@@ -839,6 +940,7 @@ export class DeviceClient {
       ...(clientVersion ? { clientVersion } : {}),
       ...(this.cfg.workspacePicker ? { workspacePicker: true } : {}),
       ...(this.browserManager ? { localBrowser: this.browserManager.publicState() } : {}),
+      ...(this.pluginManager ? { localPlugins: this.pluginManager.publicState() } : {}),
       ...(this.getRunningBgProcesses ? { localBgProcesses } : {}),
       ...(localRunningOps > 0 ? { localRunningOps } : {}),
     };
@@ -850,7 +952,7 @@ export class DeviceClient {
   }
   control(method, p = {}) {
     contract.internalValidate(method, p);
-    if (this.signed && CONCURRENT_READ_METHODS.has(method)) {
+    if (LOCAL_PLUGIN_METHODS.has(method) || (this.signed && CONCURRENT_READ_METHODS.has(method))) {
       return this.act(method, p);
     }
     return this.enqueue(() => this.act(method, p));

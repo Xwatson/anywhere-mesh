@@ -1,0 +1,305 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, join } from 'node:path';
+
+export function buildEnrichedPath(basePath = process.env.PATH || process.env.Path || '', { toolsDir = null, platform = process.platform } = {}) {
+  const home = homedir();
+  const extra = [];
+  if (toolsDir && existsSync(toolsDir)) extra.push(toolsDir);
+  if (platform === 'win32') {
+    const appData = process.env.APPDATA || join(home, 'AppData', 'Roaming');
+    const localAppData = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
+    const pf = process.env.PROGRAMFILES || 'C:\\Program Files';
+    extra.push(
+      join(appData, 'npm'),
+      join(home, '.local', 'bin'),
+      join(home, '.cargo', 'bin'),
+      join(pf, 'nodejs'),
+      join(localAppData, 'Programs', 'nodejs'),
+      join(localAppData, 'Programs', 'Python', 'Launcher'),
+    );
+  } else if (platform === 'darwin') {
+    extra.push(
+      '/opt/homebrew/bin',
+      '/opt/homebrew/sbin',
+      '/usr/local/bin',
+      join(home, '.local', 'bin'),
+      join(home, '.cargo', 'bin'),
+      join(home, '.nvm', 'current', 'bin'),
+      join(home, '.volta', 'bin'),
+      join(home, '.fnm', 'current', 'bin'),
+      '/usr/bin',
+      '/bin',
+    );
+  } else {
+    extra.push(
+      join(home, '.local', 'bin'),
+      join(home, '.cargo', 'bin'),
+      join(home, '.nvm', 'current', 'bin'),
+      join(home, '.volta', 'bin'),
+      '/usr/local/bin',
+      '/usr/bin',
+      '/bin',
+    );
+  }
+  const seen = new Set();
+  const parts = [];
+  for (const dir of [...String(basePath || '').split(delimiter), ...extra]) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    const key = platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    parts.push(trimmed);
+  }
+  return parts.join(delimiter);
+}
+
+function findInPath(cmd, pathStr, platform = process.platform) {
+  const dirs = String(pathStr || '').split(delimiter).filter(Boolean);
+  const exts = platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const full = join(dir, cmd.endsWith(ext) ? cmd : cmd + ext);
+      if (existsSync(full)) return full;
+    }
+  }
+  return null;
+}
+
+export function detectRuntimes({ toolsDir = null, platform = process.platform } = {}) {
+  const pathStr = buildEnrichedPath(process.env.PATH || process.env.Path || '', { toolsDir, platform });
+  const bundledNode = toolsDir ? join(toolsDir, platform === 'win32' ? 'node.exe' : 'node') : null;
+  const bundledNpxJs = toolsDir ? join(toolsDir, 'node_modules', 'npm', 'bin', 'npx-cli.js') : null;
+  const nodePath = findInPath('node', pathStr, platform) || (bundledNode && existsSync(bundledNode) ? bundledNode : process.execPath);
+  const npxPath = findInPath('npx', pathStr, platform) || (bundledNode && existsSync(bundledNode) && bundledNpxJs && existsSync(bundledNpxJs) ? bundledNpxJs : null);
+  const uvxPath = findInPath('uvx', pathStr, platform);
+  const pythonPath = findInPath(platform === 'win32' ? 'python' : 'python3', pathStr, platform) || findInPath('python', pathStr, platform);
+  const dockerPath = findInPath('docker', pathStr, platform);
+  return {
+    platform,
+    node: Boolean(nodePath),
+    npx: Boolean(npxPath),
+    uvx: Boolean(uvxPath),
+    python: Boolean(pythonPath),
+    docker: Boolean(dockerPath),
+  };
+}
+
+export function getPluginPresets(platform = process.platform) {
+  const computerUsePresets = [];
+  if (platform === 'win32') {
+    computerUsePresets.push({
+      presetId: 'windows-mcp',
+      id: 'windows-mcp',
+      name: 'Windows Computer Use',
+      description: '基于 Windows 原生 UI Automation 控制桌面应用、窗口与键鼠（CursorTouch/Windows-MCP）。',
+      category: 'computer-use',
+      risk: 'high',
+      transport: 'stdio',
+      command: 'uvx',
+      args: ['windows-mcp'],
+      access: 'full',
+      runtimeHint: 'uvx',
+      setupHint: '需要本机已安装 uv（uvx）。开启后 AI 可截屏并直接操控你的 Windows 桌面与应用，请务必在有人看管时使用。',
+      homepage: 'https://github.com/CursorTouch/Windows-MCP',
+    });
+  } else if (platform === 'darwin') {
+    computerUsePresets.push({
+      presetId: 'macos-mcp',
+      id: 'macos-mcp',
+      name: 'macOS Computer Use',
+      description: '基于 macOS Accessibility API 与 AppleScript 控制本机桌面应用与窗口（CursorTouch/MacOS-MCP）。',
+      category: 'computer-use',
+      risk: 'high',
+      transport: 'stdio',
+      command: 'uvx',
+      args: ['macos-mcp'],
+      access: 'full',
+      runtimeHint: 'uvx',
+      setupHint: '需要本机已安装 uv（uvx），并在「系统设置 → 隐私与安全性」中为 Telra 开启「辅助功能」和「屏幕录制」权限。',
+      homepage: 'https://github.com/CursorTouch/MacOS-MCP',
+    });
+  }
+  computerUsePresets.push({
+    presetId: 'computer-use-mcp',
+    id: 'computer-use',
+    name: '跨平台 Computer Use (nut.js)',
+    description: '开源跨平台桌面键鼠与屏幕控制 MCP（domdomegg/computer-use-mcp），支持 Windows / macOS / Linux。',
+    category: 'computer-use',
+    risk: 'high',
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', 'computer-use-mcp@latest'],
+    access: 'full',
+    runtimeHint: 'npx',
+    setupHint: '开启后 AI 可直接移动鼠标、点击与输入键盘。macOS 需授予辅助功能/屏幕录制权限；Linux 建议在 X11 会话下使用。',
+    homepage: 'https://github.com/domdomegg/computer-use-mcp',
+  });
+
+  return [
+    {
+      presetId: 'chrome-devtools-autoconnect',
+      id: 'chrome-devtools',
+      name: 'Chrome 官方接管（复用登录态）',
+      description: 'Google 官方 chrome-devtools-mcp --autoConnect，免装浏览器扩展直接连接你日常已登录的 Chrome（需 Chrome 144+）。',
+      category: 'browser',
+      risk: 'medium',
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', 'chrome-devtools-mcp@latest', '--autoConnect'],
+      access: 'full',
+      runtimeHint: 'npx',
+      setupHint: '使用步骤：① 在日常 Chrome 地址栏打开 chrome://inspect/#remote-debugging 并开启远程调试开关；② 启用此插件；③ 首次操作时在 Chrome 弹出的授权提示中点击「允许」即可复用所有已登录标签页。',
+      homepage: 'https://github.com/ChromeDevTools/chrome-devtools-mcp',
+    },
+    {
+      presetId: 'playwright-extension',
+      id: 'playwright-browser',
+      name: 'Playwright 浏览器扩展（复用登录态）',
+      description: '通过官方 Playwright MCP Bridge 浏览器扩展接管 Chrome / Edge 真实已登录标签页，绕开调试端口限制。',
+      category: 'browser',
+      risk: 'medium',
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', '@playwright/mcp@latest', '--extension'],
+      access: 'full',
+      runtimeHint: 'npx',
+      setupHint: '使用步骤：① 在日常 Chrome / Edge 安装「Playwright MCP Bridge」扩展；② 启用此插件后，AI 即可直接操作你当前浏览器中已登录的网页。',
+      homepage: 'https://github.com/microsoft/playwright-mcp',
+    },
+    {
+      presetId: 'browsermcp',
+      id: 'browsermcp',
+      name: 'BrowserMCP（标签组隔离复用登录态）',
+      description: '配合 Chrome 扩展复用真实浏览器登录态，并将 AI 打开的标签页自动归入独立彩色标签组，不打扰日常浏览。',
+      category: 'browser',
+      risk: 'medium',
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', '@jackwener/browsermcp@latest'],
+      access: 'full',
+      runtimeHint: 'npx',
+      setupHint: '使用步骤：在日常 Chrome 安装 BrowserMCP Connector 扩展并连接本地服务，随后启用此插件即可。',
+      homepage: 'https://github.com/jackwener/browsermcp',
+    },
+    ...computerUsePresets,
+    {
+      presetId: 'context7',
+      id: 'context7',
+      name: 'Context7 实时开源文档',
+      description: '为 AI 实时查询最新版开源框架与库文档（@upstash/context7-mcp），通用只读开发插件示例。',
+      category: 'general',
+      risk: 'low',
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', '@upstash/context7-mcp@latest'],
+      access: 'read',
+      runtimeHint: 'npx',
+      setupHint: '开箱即用，无需额外配置。你也可以通过下方「导入 MCP JSON」或「搜索开源 MCP Registry」安装任意第三方 MCP 插件。',
+      homepage: 'https://github.com/upstash/context7',
+    },
+  ];
+}
+
+function registryServerToCandidate(entry) {
+  const srv = entry?.server ?? entry;
+  if (!srv || typeof srv !== 'object' || !srv.name) return null;
+  const packages = Array.isArray(srv.packages) ? srv.packages : [];
+  const remotes = Array.isArray(srv.remotes) ? srv.remotes : [];
+  const rawName = String(srv.name);
+  const shortName = rawName.split('/').pop() || rawName;
+  const title = String(srv.title || shortName).slice(0, 64);
+  const description = String(srv.description || '').slice(0, 220);
+  const website = typeof srv.websiteUrl === 'string' ? srv.websiteUrl : (typeof srv.repository?.url === 'string' ? srv.repository.url : '');
+
+  // Prefer npm stdio package, then pypi uvx package, then Streamable HTTP remote.
+  const npmPkg = packages.find(p => (p.registryType === 'npm' || p.registry_type === 'npm') && p.identifier);
+  if (npmPkg) {
+    const idSpec = npmPkg.version ? `${npmPkg.identifier}@${npmPkg.version}` : `${npmPkg.identifier}@latest`;
+    return {
+      registryName: rawName,
+      name: title,
+      description,
+      homepage: website,
+      transport: 'stdio',
+      command: 'npx',
+      args: ['-y', idSpec],
+      runtimeHint: 'npx',
+      envKeys: Array.isArray(npmPkg.environmentVariables)
+        ? npmPkg.environmentVariables.slice(0, 8).map(e => String(e.name || '')).filter(Boolean)
+        : [],
+    };
+  }
+  const pypiPkg = packages.find(p => (p.registryType === 'pypi' || p.registry_type === 'pypi') && p.identifier);
+  if (pypiPkg) {
+    return {
+      registryName: rawName,
+      name: title,
+      description,
+      homepage: website,
+      transport: 'stdio',
+      command: 'uvx',
+      args: [String(pypiPkg.identifier)],
+      runtimeHint: 'uvx',
+      envKeys: Array.isArray(pypiPkg.environmentVariables)
+        ? pypiPkg.environmentVariables.slice(0, 8).map(e => String(e.name || '')).filter(Boolean)
+        : [],
+    };
+  }
+  const httpRemote = remotes.find(r => typeof r?.url === 'string' && /^https?:\/\//i.test(r.url));
+  if (httpRemote) {
+    return {
+      registryName: rawName,
+      name: title,
+      description,
+      homepage: website,
+      transport: 'http',
+      url: httpRemote.url,
+      runtimeHint: 'http',
+      envKeys: [],
+    };
+  }
+  return null;
+}
+
+export async function searchMcpRegistry(query = '', { limit = 12, timeoutMs = 10000 } = {}) {
+  const q = String(query || '').trim().slice(0, 120);
+  const url = new URL('https://registry.modelcontextprotocol.io/v0/servers');
+  url.searchParams.set('limit', String(Math.min(25, Math.max(1, Number(limit) || 12))));
+  if (q) url.searchParams.set('search', q);
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json', 'User-Agent': 'Telra/0.9' },
+      signal: ac.signal,
+    });
+    if (!res.ok) throw Error(`REGISTRY_HTTP_${res.status}`);
+    const json = await res.json();
+    const list = Array.isArray(json?.servers) ? json.servers : [];
+    const seen = new Set();
+    const items = [];
+    for (const entry of list) {
+      const item = registryServerToCandidate(entry);
+      if (!item || seen.has(item.registryName)) continue;
+      seen.add(item.registryName);
+      items.push(item);
+    }
+    return { ok: true, items };
+  } catch (err) {
+    return { ok: false, error: err?.name === 'AbortError' ? 'REGISTRY_TIMEOUT' : (err?.message || 'REGISTRY_UNAVAILABLE'), items: [] };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function probeSpawnVersion(cmd, args, pathStr) {
+  try {
+    const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 2500, windowsHide: true, env: { ...process.env, PATH: pathStr } });
+    return r.status === 0;
+  } catch {
+    return false;
+  }
+}

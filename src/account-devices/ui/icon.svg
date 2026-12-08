@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="telra-bg" x1="18%" y1="0%" x2="82%" y2="100%">
+      <stop offset="0%" stop-color="#1e2026"/>
+      <stop offset="50%" stop-color="#111317"/>
+      <stop offset="100%" stop-color="#08090c"/>
+    </linearGradient>
+    <linearGradient id="telra-edge" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.08"/>
+    </linearGradient>
+    <linearGradient id="telra-fg" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#eef0f4"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#telra-bg)"/>
+  <rect x="17" y="17" width="478" height="478" rx="111" fill="none" stroke="url(#telra-edge)" stroke-width="2"/>
+  <path d="M116 112 H227.5 A5.5 5.5 0 0 1 232.08 120.55 L186.42 189.04 A8 8 0 0 1 179.76 192.6 H116 A20 20 0 0 1 96 172.6 V132 A20 20 0 0 1 116 112 Z" fill="url(#telra-fg)"/>
+  <path d="M284.5 112 H396 A20 20 0 0 1 416 132 V172.6 A20 20 0 0 1 396 192.6 H332.24 A8 8 0 0 1 325.58 189.04 L279.92 120.55 A5.5 5.5 0 0 1 284.5 112 Z" fill="url(#telra-fg)"/>
+  <path d="M251.42 149.3 A5.5 5.5 0 0 1 260.58 149.3 L294.28 199.85 A16 16 0 0 1 297 208.73 V388 A20 20 0 0 1 277 408 H235 A20 20 0 0 1 215 388 V208.73 A16 16 0 0 1 217.72 199.85 Z" fill="url(#telra-fg)"/>
+</svg>

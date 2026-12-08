@@ -1,5 +1,5 @@
 'use strict';
-const { WebContentsView, session } = require('electron');
+const { WebContentsView, session, nativeImage } = require('electron');
 const { randomBytes, randomUUID } = require('node:crypto');
 const http = require('node:http');
 
@@ -628,6 +628,51 @@ class BuiltinBrowserBridge {
       }
       return { tabId: tab.id, result: result ?? {} };
     }
+    if (action === 'compressImage') {
+      const b64 = typeof params.data === 'string' ? params.data : '';
+      if (!b64) {
+        const err = Error('INVALID_IMAGE_DATA');
+        err.code = 'INVALID_IMAGE_DATA';
+        throw err;
+      }
+      const maxBase64Bytes = Math.min(300000, Math.max(32000, Number(params.maxBase64Bytes) || 220000));
+      const maxEdge = Math.min(2560, Math.max(480, Number(params.maxEdge) || 1440));
+      let img = nativeImage.createFromBuffer(Buffer.from(b64, 'base64'));
+      if (img.isEmpty()) {
+        const err = Error('INVALID_IMAGE_DATA');
+        err.code = 'INVALID_IMAGE_DATA';
+        throw err;
+      }
+      const origSize = img.getSize();
+      let cur = img;
+      if (origSize.width > maxEdge || origSize.height > maxEdge) {
+        const scale = maxEdge / Math.max(origSize.width, origSize.height);
+        cur = img.resize({
+          width: Math.max(1, Math.round(origSize.width * scale)),
+          height: Math.max(1, Math.round(origSize.height * scale)),
+          quality: 'good',
+        });
+      }
+      let outB64 = '';
+      for (const quality of [78, 62, 48, 34]) {
+        const buf = cur.toJPEG(quality);
+        outB64 = buf.toString('base64');
+        if (outB64.length <= maxBase64Bytes) {
+          const finalSize = cur.getSize();
+          return { data: outB64, mimeType: 'image/jpeg', width: finalSize.width, height: finalSize.height, origWidth: origSize.width, origHeight: origSize.height };
+        }
+      }
+      // If still oversized, scale down further once
+      const curSize = cur.getSize();
+      const smaller = cur.resize({
+        width: Math.max(1, Math.round(curSize.width * 0.65)),
+        height: Math.max(1, Math.round(curSize.height * 0.65)),
+        quality: 'good',
+      });
+      outB64 = smaller.toJPEG(45).toString('base64');
+      const finalSize = smaller.getSize();
+      return { data: outB64, mimeType: 'image/jpeg', width: finalSize.width, height: finalSize.height, origWidth: origSize.width, origHeight: origSize.height };
+    }
     const err = Error('UNKNOWN_BUILTIN_ACTION');
     err.code = 'UNKNOWN_BUILTIN_ACTION';
     throw err;
@@ -646,7 +691,7 @@ class BuiltinBrowserBridge {
       let raw = '';
       for await (const chunk of req) {
         raw += chunk;
-        if (raw.length > 512 * 1024) return reply(413, { error: 'BODY_LIMIT' });
+        if (raw.length > 12 * 1024 * 1024) return reply(413, { error: 'BODY_LIMIT' });
       }
       let msg;
       try { msg = JSON.parse(raw); } catch { return reply(400, { error: 'INVALID_JSON' }); }

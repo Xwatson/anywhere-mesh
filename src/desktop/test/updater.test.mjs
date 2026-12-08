@@ -1131,7 +1131,7 @@ test('UI localUpdateImpact ignores remote machine active turns and warns non-blo
   });
   assert.equal(bgOnly.impact.hasLocalTurn, false);
   assert.equal(bgOnly.impact.hasAny, true);
-  assert.match(bgOnly.warning, /3 个由 AnywhereMesh 启动的后台进程.*等 3 个.*会一并关闭这些后台服务/);
+  assert.match(bgOnly.warning, /3 个由 Telra 启动的后台进程.*等 3 个.*会一并关闭这些后台服务/);
 
   // 5. Confirm button stays non-blocking in renderUpdateDialog
   assert.match(appSrc, /installBtn\.disabled = updateActionBusy \|\| isInstalling;/);

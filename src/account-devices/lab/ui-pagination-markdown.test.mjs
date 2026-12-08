@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import vm from 'node:vm';
 import { SessionStore } from '../../session-host/store.mjs';
-import { formatTokenCount, highlightCode, renderLive, renderThread } from '../ui/thread.js';
+import { fmtDuration, formatTokenCount, formatTurnEndFullTime, formatTurnEndTime, highlightCode, renderLive, renderThread } from '../ui/thread.js';
 
 test('SessionStore.pageBefore loads tail 16 messages aligned on user_message and paginates backward losslessly', t => {
   const dir = mkdtempSync(join(tmpdir(), 'anywhere-paginate-'));
@@ -142,6 +143,164 @@ test('renderThread renders Markdown file:// links, web links, bold links, hr and
 
     const quotes = container.querySelectorAll(n => n.localName === 'blockquote' && n.className.includes('md-alert'));
     assert.equal(quotes.length, 1);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test('fmtDuration formats sub-second, seconds, minutes, and hours concisely without 60.0s overflow', () => {
+  assert.equal(fmtDuration(0), '');
+  assert.equal(fmtDuration(null), '');
+  assert.equal(fmtDuration(-1), '');
+  assert.equal(fmtDuration(420), '420ms');
+  assert.equal(fmtDuration(1000), '1s');
+  assert.equal(fmtDuration(1200), '1.2s');
+  assert.equal(fmtDuration(59940), '59.9s');
+  assert.equal(fmtDuration(59950), '1m');
+  assert.equal(fmtDuration(60000), '1m');
+  assert.equal(fmtDuration(1863500), '31m4s');
+  assert.equal(fmtDuration(3600000), '1h');
+  assert.equal(fmtDuration(3630000), '1h30s');
+  assert.equal(fmtDuration(3905000), '1h5m');
+  assert.equal(fmtDuration(3905000, { precise: true }), '1h5m5s');
+});
+
+test('formatTurnEndTime and formatTurnEndFullTime convert server UTC timestamps to client local timezone', () => {
+  const threadUrl = new URL('../ui/thread.js', import.meta.url).href;
+  const runInTz = tz => {
+    const script = `
+      const { formatTurnEndTime, formatTurnEndFullTime } = await import(process.argv[1]);
+      const endTs = Date.UTC(2026, 11, 2, 2, 19, 51);
+      const sameDayNow = Date.UTC(2026, 11, 2, 5, 0, 0);
+      const nextDayNow = Date.UTC(2026, 11, 3, 5, 0, 0);
+      const nextYearNow = Date.UTC(2027, 0, 2, 5, 0, 0);
+      console.log(JSON.stringify({
+        sameDay: formatTurnEndTime(endTs, sameDayNow),
+        nextDay: formatTurnEndTime(endTs, nextDayNow),
+        nextYear: formatTurnEndTime(endTs, nextYearNow),
+        iso: formatTurnEndTime('2026-12-02T02:19:51Z', sameDayNow),
+        sec: formatTurnEndTime(Math.floor(endTs / 1000), sameDayNow),
+        full: formatTurnEndFullTime(endTs),
+        invalid: formatTurnEndTime(null, sameDayNow),
+      }));
+    `;
+    const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', script, threadUrl], {
+      env: { ...process.env, TZ: tz },
+      encoding: 'utf8',
+    });
+    return JSON.parse(stdout.trim());
+  };
+
+  assert.deepEqual(runInTz('Asia/Shanghai'), {
+    sameDay: '10:19',
+    nextDay: '12-02 10:19',
+    nextYear: '2026-12-02 10:19',
+    iso: '10:19',
+    sec: '10:19',
+    full: '2026-12-02 10:19:51 (UTC+8)',
+    invalid: '',
+  });
+
+  assert.deepEqual(runInTz('America/Los_Angeles'), {
+    sameDay: '18:19',
+    nextDay: '12-01 18:19',
+    nextYear: '2026-12-01 18:19',
+    iso: '18:19',
+    sec: '18:19',
+    full: '2026-12-01 18:19:51 (UTC-8)',
+    invalid: '',
+  });
+});
+
+test('renderThread renders client-local end time followed by compact duration in turn-meta for succeeded and failed turns', () => {
+  class MiniNode {
+    constructor(tag) {
+      this.localName = tag;
+      this.className = '';
+      this.dataset = {};
+      this.attributes = {};
+      this.children = [];
+      this._text = '';
+    }
+    set textContent(v) { this._text = String(v); this.children = []; }
+    get textContent() { return this._text + this.children.map(c => (typeof c === 'string' ? c : c.textContent)).join(''); }
+    setAttribute(k, v) { this.attributes[k] = String(v); }
+    append(...items) {
+      for (const it of items) {
+        if (typeof it === 'string') { if (it) this.children.push(it); }
+        else if (it?.localName === '#fragment') this.children.push(...it.children);
+        else if (it) this.children.push(it);
+      }
+    }
+    replaceChildren(...items) { this.children = []; this._text = ''; this.append(...items); }
+    querySelectorAll(pred) {
+      if (typeof pred === 'string') return [];
+      const out = [];
+      const visit = n => {
+        if (!n || typeof n === 'string') return;
+        if (pred(n)) out.push(n);
+        for (const c of n.children || []) visit(c);
+      };
+      visit(this);
+      return out;
+    }
+  }
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: tag => new MiniNode(tag),
+    createElementNS: (_ns, tag) => new MiniNode(tag),
+    createTextNode: str => String(str),
+    createDocumentFragment: () => new MiniNode('#fragment'),
+  };
+  try {
+    const container = new MiniNode('div');
+    const endTs = Date.UTC(2026, 11, 2, 2, 19, 51);
+    const now = Date.UTC(2026, 11, 2, 5, 0, 0);
+    const expectedEnd = formatTurnEndTime(endTs, now);
+    const expectedFull = formatTurnEndFullTime(endTs);
+
+    renderThread(container, [
+      {
+        seq: 1,
+        ts: endTs,
+        event: {
+          type: 'turn_end',
+          ok: true,
+          model: 'gemini-pro-orchestrator-neon',
+          durationMs: 1863500,
+          toolCalls: { total: 97 },
+          usage: { inputTokens: 1462704, outputTokens: 73140 },
+        },
+      },
+      {
+        seq: 2,
+        ts: endTs,
+        event: { type: 'turn_end', ok: false, error: '连接超时', model: 'gpt-5.4', durationMs: 3905000 },
+      },
+      { seq: 3, event: { type: 'turn_end', ok: true, durationMs: 1200 } },
+      { seq: 4, ts: endTs, event: { type: 'turn_end', ok: true } },
+    ], { isWeb: true, hasActiveTurn: false, now });
+
+    const errors = container.querySelectorAll(n => n.className === 'turn-error').map(n => n.textContent);
+    assert.deepEqual(errors, ['连接超时']);
+
+    const metas = container.querySelectorAll(n => n.className === 'turn-meta');
+    assert.equal(metas.length, 4);
+    assert.equal(
+      metas[0].textContent,
+      `gemini-pro-orchestrator-neon · 97 次工具 · in 1462704 / out 73140 · 结束 ${expectedEnd} · 用时 31m4s`,
+    );
+    assert.ok(!metas[0].textContent.includes('1863.5s'));
+    assert.equal(metas[0].title, `结束 ${expectedFull} · 用时 31m4s`);
+
+    assert.equal(metas[1].textContent, `gpt-5.4 · 结束 ${expectedEnd} · 用时 1h5m`);
+    assert.equal(metas[1].title, `结束 ${expectedFull} · 用时 1h5m5s`);
+
+    assert.equal(metas[2].textContent, '用时 1.2s');
+    assert.equal(metas[2].title, '用时 1.2s');
+
+    assert.equal(metas[3].textContent, `结束 ${expectedEnd}`);
+    assert.equal(metas[3].title, `结束 ${expectedFull}`);
   } finally {
     globalThis.document = prevDoc;
   }

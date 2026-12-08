@@ -172,7 +172,7 @@ export class LocalAgent extends EventEmitter {
     try {
       const perform = spec.perform ?? spec.read;
       tool = await perform(abort.signal,(stream,data) => this.output(op.operationId,stream,data));
-      const maxResultBytes = spec.mutates ? 196608 : 360000;
+      const maxResultBytes = spec.maxResultBytes ?? (spec.mutates ? 196608 : 360000);
       if (Buffer.byteLength(JSON.stringify(tool)) > maxResultBytes) fail(spec.mutates ? 'WORKSPACE_COMMIT_UNCERTAIN' : 'RESULT_TOO_LARGE');
     } catch (error) {
       const reason = /^[A-Z][A-Z0-9_]{1,60}$/.test(error.code) ? error.code : (spec.read ? 'READ_FAILED' : 'WORKSPACE_OPERATION_FAILED');

@@ -158,12 +158,12 @@ $file='笔记-'+$RunId.Substring(0,8)+'.txt';$fixture=Join-Path (Join-Path $base
 $marker='GUI_'+[guid]::NewGuid().ToString('N')
 $created=$false;$signed=$false
 try {
-    $shortcut=Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'AnywhereMesh.lnk'
+    $shortcut=Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Telra.lnk'
     $target=(New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
-    if ($target -notlike "$env:LOCALAPPDATA\Programs\AnywhereMesh\app-*\AnywhereMesh.exe") {throw 'Expected installed shortcut'}
+    if ($target -notlike "$env:LOCALAPPDATA\Programs\AnywhereMesh\app-*\Telra.exe") {throw 'Expected installed shortcut'}
     if ($fresh) { $proc=Launch-Fresh } else {
     Start-Process -FilePath $shortcut
-    $proc=Wait-For 'installed desktop window' { Get-Process -Name 'AnywhereMesh' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $target -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1 }
+    $proc=Wait-For 'installed desktop window' { Get-Process -Name 'Telra' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $target -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1 }
     }
     $window=[System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
     $state.shortcut=$shortcut;$state.target=$target;$state.windowPid=$proc.Id

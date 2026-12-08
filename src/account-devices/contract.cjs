@@ -12,21 +12,32 @@ const routes = {
   compactSession: ['sessionId'],
   send: ['sessionId','requestId','text'], history: ['sessionId','afterSeq'], historyBefore: ['sessionId','beforeSeq'],
   stop: ['sessionId','requestId','turnId'],
+  removeQueuedMessage: ['sessionId','queueId'],
+  flushQueuedMessages: ['sessionId'],
   answerQuestion: ['sessionId','requestId','questionId'],
   subscribe: ['sessionId','afterSeq'], unsubscribe: [],
   reviewList: ['workspaceId'], reviewSubmit: ['workspaceId','requestId','operationId','expectedDigest','note'],
   chooseAttachment: ['sessionId'], uploadAttachment: ['sessionId','name','mime','dataBase64'],
+  fetchAttachment: ['sessionId','attachmentId'],
+  fetchWorkspaceImage: ['sessionId','path'],
+  openExternal: ['url'],
+  saveImageFile: ['name','mime','dataBase64'],
+  readClipboardFiles: [],
+  pickLocalFiles: [],
   memoriesList: ['scope'], memoriesSave: ['scope','key','content'], memoriesDelete: ['scope','key'], memoriesClear: ['scope'],
   updateStatus: [], updateCheck: [], updateDownload: [], updateCancel: [], updateInstall: [], updateSettings: [], updateDismiss: ['version'],
-  browserStatus: [], browserUpdateSettings: [], browserTestDaily: [], browserLaunchDaily: [], browserShowBuiltin: [], browserHideBuiltin: [], browserResetBuiltin: [],
+  browserStatus: [], browserUpdateSettings: [], browserShowBuiltin: [], browserHideBuiltin: [], browserResetBuiltin: [],
   browserDockSync: [], browserDockNavigate: ['action'],
+  pluginsStatus: [], pluginsSave: ['plugin'], pluginsImportJson: ['json'], pluginsInstallPreset: ['presetId'],
+  pluginsSetEnabled: ['pluginId', 'enabled'], pluginsTest: ['pluginId'], pluginsSetToolEnabled: ['pluginId', 'toolName', 'enabled'],
+  pluginsDelete: ['pluginId'], pluginsDisableAll: [], pluginsLogs: ['pluginId'], pluginsSearchRegistry: [],
 };
 const optional = {
   login: ['serverUrl'],
   quota: ['refresh'],
   adminUsage: ['range','refreshQuota'],
   create: ['options'],
-  send: ['attachments'],
+  send: ['attachments','localFiles'],
   answerQuestion: ['answers','skipped'],
   setSessionOptions: ['agent','model','effort'],
   memoriesList: ['workspaceId'],
@@ -36,11 +47,10 @@ const optional = {
   updateCheck: ['manual'],
   updateInstall: ['relaunch'],
   updateSettings: ['autoCheck','autoDownload','installOnQuit'],
-  browserUpdateSettings: ['builtin','daily'],
-  browserTestDaily: ['cdpUrl'],
-  browserLaunchDaily: ['port'],
+  browserUpdateSettings: ['builtin'],
   browserDockSync: ['open','covered','bounds'],
   browserDockNavigate: ['url','tabId'],
+  pluginsSearchRegistry: ['query'],
 };
 const AGENTS = new Set(['codex','antigravity']);
 const EFFORTS = new Set(['minimal','low','medium','high','xhigh','max']);
@@ -61,7 +71,7 @@ function validate(method, p = {}) {
   const optKeys = optional[method] ?? [];
   const allowed = new Set([...reqKeys, ...optKeys]);
   if (Object.keys(p).some(k => !allowed.has(k)) || !reqKeys.every(k => Object.hasOwn(p, k))) throw Error('INVALID_FIELDS');
-  for (const k of ['workspaceId','sessionId','turnId','requestId','operationId','id','questionId']) {
+  for (const k of ['workspaceId','sessionId','turnId','requestId','operationId','id','questionId','queueId','attachmentId']) {
     if (k in p && (typeof p[k] !== 'string' || !UUID_RE.test(p[k]))) throw Error('INVALID_ID');
   }
   for (const [k, max] of [['title',80],['text',65536],['username',32],['current',200],['password',200],['note',2048],['name',200],['mime',120]]) {
@@ -121,10 +131,6 @@ function validate(method, p = {}) {
     }
   }
   if ('mode' in p && !['revoked','read','edit','execute'].includes(p.mode)) throw Error('INVALID_PERMISSION');
-  if ('port' in p && (!Number.isSafeInteger(p.port) || p.port < 1024 || p.port > 65535)) throw Error('INVALID_FIELDS');
-  if ('cdpUrl' in p) {
-    if (typeof p.cdpUrl !== 'string' || p.cdpUrl.length > 256 || /[\s\0-\x1f\x7f]/.test(p.cdpUrl)) throw Error('INVALID_CDP_URL');
-  }
   if ('builtin' in p) {
     const b = p.builtin;
     if (!b || typeof b !== 'object' || Array.isArray(b)) throw Error('INVALID_FIELDS');
@@ -133,16 +139,16 @@ function validate(method, p = {}) {
       if (typeof b[k] !== 'boolean') throw Error('INVALID_FIELDS');
     }
   }
-  if ('daily' in p) {
-    const d = p.daily;
-    if (!d || typeof d !== 'object' || Array.isArray(d)) throw Error('INVALID_FIELDS');
-    for (const k of Object.keys(d)) {
-      if (!['enabled', 'access', 'backend', 'cdpUrl'].includes(k)) throw Error('INVALID_FIELDS');
-    }
-    if ('enabled' in d && typeof d.enabled !== 'boolean') throw Error('INVALID_FIELDS');
-    if ('access' in d && d.access !== 'full' && d.access !== 'read') throw Error('INVALID_FIELDS');
-    if ('backend' in d && !['cdp', 'chrome-devtools-mcp', 'playwright-mcp'].includes(d.backend)) throw Error('INVALID_FIELDS');
-    if ('cdpUrl' in d && (typeof d.cdpUrl !== 'string' || d.cdpUrl.length > 256 || /[\s\0-\x1f\x7f]/.test(d.cdpUrl))) throw Error('INVALID_CDP_URL');
+  if ('pluginId' in p && (typeof p.pluginId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,23}$/.test(p.pluginId))) throw Error('INVALID_PLUGIN_ID');
+  if ('presetId' in p && (typeof p.presetId !== 'string' || !p.presetId.trim() || p.presetId.length > 64)) throw Error('INVALID_FIELDS');
+  if ('toolName' in p && (typeof p.toolName !== 'string' || !p.toolName.trim() || p.toolName.length > 128 || /[\0\r\n]/.test(p.toolName))) throw Error('INVALID_FIELDS');
+  if ('enabled' in p && typeof p.enabled !== 'boolean') throw Error('INVALID_FIELDS');
+  if ('json' in p && (typeof p.json !== 'string' || !p.json.trim() || p.json.length > 128 * 1024)) throw Error('INVALID_PLUGIN_JSON');
+  if ('query' in p && (typeof p.query !== 'string' || p.query.length > 120)) throw Error('INVALID_TEXT');
+  if ('plugin' in p) {
+    const pl = p.plugin;
+    if (!pl || typeof pl !== 'object' || Array.isArray(pl)) throw Error('INVALID_PLUGIN_CONFIG');
+    if (Buffer.byteLength(JSON.stringify(pl), 'utf8') > 65536) throw Error('PLUGIN_CONFIG_TOO_LARGE');
   }
   if (method === 'browserDockSync') {
     if ('open' in p && typeof p.open !== 'boolean') throw Error('INVALID_FIELDS');
@@ -171,8 +177,35 @@ function validate(method, p = {}) {
       }
     }
   }
+  if (method === 'openExternal') {
+    if (typeof p.url !== 'string' || !p.url.trim() || p.url.length > 4096 || /[\0-\x1f\x7f]/.test(p.url)) throw Error('INVALID_URL');
+    let u;
+    try { u = new URL(p.url.trim()); } catch { throw Error('INVALID_URL'); }
+    if (!['http:', 'https:', 'mailto:'].includes(u.protocol)) throw Error('URL_SCHEME_DENIED');
+  }
+  if (method === 'fetchWorkspaceImage') {
+    if (typeof p.path !== 'string' || !p.path.trim() || p.path.length > 1024 || /[\0\r\n]/.test(p.path)) throw Error('INVALID_FIELDS');
+  }
+  if (method === 'saveImageFile') {
+    const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml', 'image/bmp', 'image/x-icon', 'image/avif']);
+    if (!allowedMimes.has(String(p.mime || '').toLowerCase().split(';')[0].trim())) throw Error('INVALID_FIELDS');
+  }
   if ('attachments' in p) {
     if (!Array.isArray(p.attachments) || p.attachments.length > 8 || !p.attachments.every(x => typeof x === 'string' && UUID_RE.test(x))) throw Error('INVALID_ID');
+  }
+  if ('localFiles' in p) {
+    if (!Array.isArray(p.localFiles) || p.localFiles.length > 16) throw Error('INVALID_FIELDS');
+    for (const item of p.localFiles) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw Error('INVALID_FIELDS');
+      for (const k of Object.keys(item)) {
+        if (!['name','path','size','mime','isDirectory'].includes(k)) throw Error('INVALID_FIELDS');
+      }
+      if (typeof item.path !== 'string' || !item.path.trim() || item.path.length > 2048 || /[\0\r\n]/.test(item.path)) throw Error('INVALID_FIELDS');
+      if (typeof item.name !== 'string' || !item.name.trim() || item.name.length > 260 || /[\0\r\n]/.test(item.name)) throw Error('INVALID_FIELDS');
+      if ('size' in item && (typeof item.size !== 'number' || !Number.isFinite(item.size) || item.size < 0)) throw Error('INVALID_FIELDS');
+      if ('mime' in item && (typeof item.mime !== 'string' || item.mime.length > 120)) throw Error('INVALID_FIELDS');
+      if ('isDirectory' in item && typeof item.isDirectory !== 'boolean') throw Error('INVALID_FIELDS');
+    }
   }
   if ('options' in p && p.options !== undefined) validateOptionsObj(p.options);
   if (method === 'setSessionOptions') {

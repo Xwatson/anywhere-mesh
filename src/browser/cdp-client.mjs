@@ -5,7 +5,6 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from '../execution/node_modules/ws/wrapper.mjs';
 import { fail } from '../execution/protocol.mjs';
-import { normalizeCdpUrl } from './settings.mjs';
 
 export function httpGetJson(urlStr, { method = 'GET', timeoutMs = 4000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -140,47 +139,6 @@ export class CdpSession {
   }
 }
 
-function candidateActivePortFiles(platform = process.platform) {
-  const home = homedir();
-  if (platform === 'win32') {
-    const local = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
-    return [
-      join(local, 'Google', 'Chrome', 'User Data', 'DevToolsActivePort'),
-      join(local, 'Microsoft', 'Edge', 'User Data', 'DevToolsActivePort'),
-      join(local, 'Chromium', 'User Data', 'DevToolsActivePort'),
-      join(local, 'BraveSoftware', 'Brave-Browser', 'User Data', 'DevToolsActivePort'),
-    ];
-  }
-  if (platform === 'darwin') {
-    return [
-      join(home, 'Library', 'Application Support', 'Google', 'Chrome', 'DevToolsActivePort'),
-      join(home, 'Library', 'Application Support', 'Microsoft Edge', 'DevToolsActivePort'),
-      join(home, 'Library', 'Application Support', 'Chromium', 'DevToolsActivePort'),
-    ];
-  }
-  return [
-    join(home, '.config', 'google-chrome', 'DevToolsActivePort'),
-    join(home, '.config', 'chromium', 'DevToolsActivePort'),
-    join(home, '.config', 'microsoft-edge', 'DevToolsActivePort'),
-    join(home, '.config', 'BraveSoftware', 'Brave-Browser', 'DevToolsActivePort'),
-  ];
-}
-
-export function readDevToolsActivePorts(platform = process.platform) {
-  const endpoints = [];
-  for (const file of candidateActivePortFiles(platform)) {
-    if (!existsSync(file)) continue;
-    try {
-      const [portLine] = readFileSync(file, 'utf8').trim().split(/\r?\n/);
-      const port = Number(portLine?.trim());
-      if (Number.isInteger(port) && port >= 1024 && port <= 65535) {
-        endpoints.push(`http://127.0.0.1:${port}`);
-      }
-    } catch {}
-  }
-  return endpoints;
-}
-
 export async function probeCdpHttp(baseUrl) {
   const version = await httpGetJson(`${baseUrl}/json/version`, { timeoutMs: 2500 });
   if (!version || typeof version !== 'object' || !version.webSocketDebuggerUrl) {
@@ -202,59 +160,6 @@ export async function probeCdpHttp(baseUrl) {
       url: p.url || '',
       wsUrl: p.webSocketDebuggerUrl,
     })),
-  };
-}
-
-export async function discoverDailyBrowser(cdpUrl = 'auto', { stateDir = null } = {}) {
-  const normalized = normalizeCdpUrl(cdpUrl);
-  if (normalized.startsWith('ws://') || normalized.startsWith('wss://')) {
-    const u = new URL(normalized);
-    const httpBase = `${u.protocol === 'wss:' ? 'https:' : 'http:'}//${u.host}`;
-    try {
-      return await probeCdpHttp(httpBase);
-    } catch {
-      return { ok: true, httpEndpoint: httpBase, browserWsUrl: normalized, browser: 'Custom CDP', protocolVersion: '1.3', tabs: [] };
-    }
-  }
-
-  const candidates = [];
-  if (normalized !== 'auto') {
-    candidates.push(normalized);
-  } else {
-    candidates.push('http://127.0.0.1:9222', 'http://127.0.0.1:9223');
-    for (const ep of readDevToolsActivePorts()) {
-      if (!candidates.includes(ep)) candidates.push(ep);
-    }
-    if (stateDir) {
-      const dedicated = join(stateDir, 'daily-chrome-profile', 'DevToolsActivePort');
-      if (existsSync(dedicated)) {
-        try {
-          const [portLine] = readFileSync(dedicated, 'utf8').trim().split(/\r?\n/);
-          const port = Number(portLine?.trim());
-          if (Number.isInteger(port) && port >= 1024 && port <= 65535) {
-            const ep = `http://127.0.0.1:${port}`;
-            if (!candidates.includes(ep)) candidates.unshift(ep);
-          }
-        } catch {}
-      }
-    }
-  }
-
-  let lastError = 'CDP_NOT_FOUND';
-  for (const base of candidates) {
-    try {
-      return await probeCdpHttp(base);
-    } catch (err) {
-      lastError = err?.message || 'CDP_UNREACHABLE';
-    }
-  }
-  return {
-    ok: false,
-    error: lastError,
-    checked: candidates,
-    hint: process.platform === 'win32'
-      ? '请先以调试端口启动 Chrome/Edge（例如 chrome.exe --remote-debugging-port=9222），或点击「以调试模式启动浏览器」。'
-      : '请先以调试端口启动 Chrome/Chromium（例如 google-chrome --remote-debugging-port=9222），或点击「以调试模式启动浏览器」。',
   };
 }
 

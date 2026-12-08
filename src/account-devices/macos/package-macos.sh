@@ -43,12 +43,30 @@ ditto -x -k "$stage/$electron" "$stage"
 tar -xf "$stage/$node_dist.tar.xz" -C "$stage" "$node_dist/bin/node" "$node_dist/LICENSE"
 unzip -q "$stage/$easytier" -d "$stage/easytier"
 
-bundle="$stage/AnywhereMesh.app"
+bundle="$stage/Telra.app"
 mv "$stage/Electron.app" "$bundle"
 resources="$bundle/Contents/Resources"
 tools="$resources/tools"
 mkdir -p "$tools"
 rm -f "$resources/default_app.asar"
+rm -f "$resources/electron.icns"
+
+# Build native multi-resolution macOS .icns from the Apple HIG 1024px master
+iconset="$stage/Telra.iconset"
+mkdir -p "$iconset"
+icon_src="src/account-devices/macos/icon-1024.png"
+sips -z 16 16     "$icon_src" --out "$iconset/icon_16x16.png" >/dev/null
+sips -z 32 32     "$icon_src" --out "$iconset/icon_16x16@2x.png" >/dev/null
+sips -z 32 32     "$icon_src" --out "$iconset/icon_32x32.png" >/dev/null
+sips -z 64 64     "$icon_src" --out "$iconset/icon_32x32@2x.png" >/dev/null
+sips -z 128 128   "$icon_src" --out "$iconset/icon_128x128.png" >/dev/null
+sips -z 256 256   "$icon_src" --out "$iconset/icon_128x128@2x.png" >/dev/null
+sips -z 256 256   "$icon_src" --out "$iconset/icon_256x256.png" >/dev/null
+sips -z 512 512   "$icon_src" --out "$iconset/icon_256x256@2x.png" >/dev/null
+sips -z 512 512   "$icon_src" --out "$iconset/icon_512x512.png" >/dev/null
+cp "$icon_src" "$iconset/icon_512x512@2x.png"
+iconutil -c icns "$iconset" -o "$resources/Telra.icns"
+
 install -m 755 "$stage/$node_dist/bin/node" "$tools/node"
 install -m 644 "$stage/$node_dist/LICENSE" "$tools/node-LICENSE"
 install -m 755 "$(find "$stage/easytier" -type f -name easytier-core)" "$tools/easytier-core"
@@ -89,7 +107,7 @@ with tarfile.open(archive, "r:gz") as tar:
 
 (app / "package.json").write_text(json.dumps({
     "name": "anywhere-mesh",
-    "productName": "AnywhereMesh",
+    "productName": "Telra",
     "version": version,
     "runtimeAbi": "e45.3.3-n24.21.0-et2.6.4-mac",
     "main": "src/desktop/main.cjs",
@@ -97,10 +115,11 @@ with tarfile.open(archive, "r:gz") as tar:
 PY
 
 plist="$bundle/Contents/Info.plist"
-mv "$bundle/Contents/MacOS/Electron" "$bundle/Contents/MacOS/AnywhereMesh"
-plutil -replace CFBundleExecutable -string AnywhereMesh "$plist"
-plutil -replace CFBundleName -string AnywhereMesh "$plist"
-plutil -replace CFBundleDisplayName -string AnywhereMesh "$plist"
+mv "$bundle/Contents/MacOS/Electron" "$bundle/Contents/MacOS/Telra"
+plutil -replace CFBundleExecutable -string Telra "$plist"
+plutil -replace CFBundleName -string Telra "$plist"
+plutil -replace CFBundleDisplayName -string Telra "$plist"
+plutil -replace CFBundleIconFile -string Telra "$plist"
 plutil -replace CFBundleIdentifier -string com.anywheremesh.desktop "$plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$plist"
 plutil -replace CFBundleVersion -string "$version" "$plist"
@@ -125,10 +144,10 @@ assert.equal(canMigrateLegacyRootIdentity("99999999:" + (st.ino + 1n).toString()
 console.log("macOS APFS root identity check passed:", id);
 ')
 mkdir -p "$stage/updater-test"
-ditto "$bundle" "$stage/updater-test/AnywhereMesh.app"
+ditto "$bundle" "$stage/updater-test/Telra.app"
 cp "$tools/node" "$stage/updater-test/runner-node"
 chmod 755 "$stage/updater-test/runner-node"
-TEST_BUNDLE="$stage/updater-test/AnywhereMesh.app" TEST_DATA="$stage/updater-test/data" TEST_NODE="$stage/updater-test/runner-node" BASE_VERSION="$version" "$stage/updater-test/runner-node" --input-type=module -e '
+TEST_BUNDLE="$stage/updater-test/Telra.app" TEST_DATA="$stage/updater-test/data" TEST_NODE="$stage/updater-test/runner-node" BASE_VERSION="$version" "$stage/updater-test/runner-node" --input-type=module -e '
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -145,7 +164,7 @@ const core = await import(join(appDir, "src/desktop/updater-core.mjs"));
 const req = createRequire(import.meta.url);
 const { checkStartupRollbackSync } = req(join(appDir, "src/desktop/updater.cjs"));
 const tarGz = core.createTarGz([
-  { name: "package.json", content: JSON.stringify({ name: "anywhere-mesh", productName: "AnywhereMesh", version: nextVer, runtimeAbi: "e45.3.3-n24.21.0-et2.6.4-mac", main: "src/desktop/main.cjs" }) + "\n" },
+  { name: "package.json", content: JSON.stringify({ name: "anywhere-mesh", productName: "Telra", version: nextVer, runtimeAbi: "e45.3.3-n24.21.0-et2.6.4-mac", main: "src/desktop/main.cjs" }) + "\n" },
   { name: "src/desktop/main.cjs", content: readFileSync(join(appDir, "src/desktop/main.cjs")) },
 ]);
 mkdirSync(join(dataRoot, "updates/runner"), { recursive: true });
@@ -191,13 +210,13 @@ execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundleDir],
 console.log("macOS auto-update + codesign + rollback check passed");
 '
 smoke_log="$stage/smoke.log"
-ANYWHERE_MESH_DATA_DIR="$stage/smoke" "$bundle/Contents/MacOS/AnywhereMesh" --macos-package-smoke > "$smoke_log" 2>&1 || {
+ANYWHERE_MESH_DATA_DIR="$stage/smoke" "$bundle/Contents/MacOS/Telra" --macos-package-smoke > "$smoke_log" 2>&1 || {
   cat "$smoke_log"
   exit 1
 }
 cat "$smoke_log"
 grep -Fx 'macOS desktop smoke passed' "$smoke_log"
 
-archive="$output_dir/AnywhereMesh-$version-macos-$arch.zip"
+archive="$output_dir/Telra-$version-macos-$arch.zip"
 ditto -c -k --keepParent "$bundle" "$archive"
 (cd "$output_dir" && shasum -a 256 "$(basename "$archive")" > "$(basename "$archive").sha256")

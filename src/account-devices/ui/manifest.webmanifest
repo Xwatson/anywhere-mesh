@@ -1,16 +1,22 @@
 {
   "id": "/",
-  "name": "AnywhereMesh",
-  "short_name": "AnywhereMesh",
-  "description": "One AI host, every machine you own",
+  "name": "Telra",
+  "short_name": "Telra",
+  "description": "跨设备 AI 工作台 — One AI workspace across every machine you own",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#fdfdfa",
-  "theme_color": "#293d32",
+  "background_color": "#fafafa",
+  "theme_color": "#111317",
   "lang": "zh-CN",
   "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
     {
       "src": "./icon-192.png",
       "sizes": "192x192",

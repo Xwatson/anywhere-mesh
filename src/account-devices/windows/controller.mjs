@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { BrowserManager } from '../../browser/manager.mjs';
+import { PluginManager } from '../../plugins/manager.mjs';
 import { loadSavedServerUrl, readDefaultServerUrl, saveServerUrl } from '../server-config.mjs';
 import { WindowsClient } from './client.mjs';
 import { WindowsPeer } from './network.mjs';
@@ -27,6 +28,10 @@ function protect(mode, input) {
 }
 const reply = value => process.stdout.write(JSON.stringify(value)+'\n');
 let client = null;
+const secretProtection = {
+  seal: bytes => protect('seal', bytes),
+  open: bytes => protect('open', bytes),
+};
 const browserManager = new BrowserManager({
   stateDir: cfg.stateDir,
   builtinBridgeUrl: process.env.ANYWHERE_BUILTIN_BROWSER_URL || null,
@@ -36,13 +41,24 @@ const browserManager = new BrowserManager({
     reply({ event: 'stream', data: { type: 'browser_state', payload: browserManager.publicState() } });
   },
 });
-const workspace=windowsWorkspace(fileURLToPath(new URL('./WorkspaceSnapshot.exe',import.meta.url)), { browserManager });
+const pluginManager = new PluginManager({
+  stateDir: cfg.stateDir,
+  toolsDir: process.env.ANYWHERE_MESH_TOOLS_DIR || dirname(process.execPath),
+  bridgeUrl: process.env.ANYWHERE_BUILTIN_BROWSER_URL || null,
+  bridgeToken: process.env.ANYWHERE_BUILTIN_BROWSER_TOKEN || null,
+  secretProtection,
+  onChange: summary => {
+    client?.notifyWorkspaceChanged();
+    reply({ event: 'stream', data: { type: 'plugins_state', payload: summary } });
+  },
+});
+const workspace=windowsWorkspace(fileURLToPath(new URL('./WorkspaceSnapshot.exe',import.meta.url)), { browserManager, pluginManager });
 client=new WindowsClient(cfg,{...workspace,
   browserManager,
+  pluginManager,
   onStream:data=>reply({event:'stream',data}),
-  loginProtection:{
-    seal:bytes=>protect('seal',bytes),open:bytes=>protect('open',bytes)
-  }},{peer,serverUrl:initialServerUrl,saveServerUrl:url=>saveServerUrl(root,url),privatePaths:[root,packageRoot,dirname(process.execPath)]});
+  loginProtection: secretProtection},{peer,serverUrl:initialServerUrl,saveServerUrl:url=>saveServerUrl(root,url),privatePaths:[root,packageRoot,dirname(process.execPath)]});
+void pluginManager.initEnabled().catch(() => {});
 if (peer.legacy) await peer.start().catch(()=>{});
 // Recover a missing peer even when the window is minimized.
 const repair = setInterval(() => {
@@ -68,6 +84,7 @@ try {
   await Promise.allSettled([...inflight]);
 } finally {
   clearInterval(repair);
+  try { await pluginManager.close(); } catch {}
   try { await browserManager.close(); } catch {}
   try { await client.suspend(); } finally { await peer.stop(); }
 }

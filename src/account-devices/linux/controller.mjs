@@ -3,6 +3,7 @@ import { homedir, hostname } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { BrowserManager } from '../../browser/manager.mjs';
+import { PluginManager } from '../../plugins/manager.mjs';
 import { linuxWorkspace } from '../linux-workspace.mjs';
 import { loadSavedServerUrl, readDefaultServerUrl, saveServerUrl } from '../server-config.mjs';
 import { LinuxClient } from './client.mjs';
@@ -50,10 +51,21 @@ const browserManager = new BrowserManager({
     reply({ event: 'stream', data: { type: 'browser_state', payload: browserManager.publicState() } });
   },
 });
-const workspace = linuxWorkspace({ browserManager });
+const pluginManager = new PluginManager({
+  stateDir: cfg.stateDir,
+  toolsDir: process.env.ANYWHERE_MESH_TOOLS_DIR || dirname(process.execPath),
+  bridgeUrl: process.env.ANYWHERE_BUILTIN_BROWSER_URL || null,
+  bridgeToken: process.env.ANYWHERE_BUILTIN_BROWSER_TOKEN || null,
+  onChange: summary => {
+    client?.notifyWorkspaceChanged();
+    reply({ event: 'stream', data: { type: 'plugins_state', payload: summary } });
+  },
+});
+const workspace = linuxWorkspace({ browserManager, pluginManager });
 client = new LinuxClient(cfg, {
   ...workspace,
   browserManager,
+  pluginManager,
   onStream: data => reply({ event: 'stream', data }),
 }, {
   peer,
@@ -61,6 +73,7 @@ client = new LinuxClient(cfg, {
   saveServerUrl: url => saveServerUrl(root, url),
   privatePaths: [root, packageRoot, dirname(process.execPath)],
 });
+void pluginManager.initEnabled().catch(() => {});
 
 const repair = setInterval(() => {
   const signed = client.signed;
@@ -89,6 +102,7 @@ try {
   await Promise.allSettled([...inflight]);
 } finally {
   clearInterval(repair);
+  try { await pluginManager.close(); } catch {}
   try { await browserManager.close(); } catch {}
   try { await client.suspend(); } finally { await peer.stop(); }
 }

@@ -13,8 +13,11 @@ import { resolveTaskCwd, runTask, WINDOWS_SANDBOX } from './tasks.mjs';
 
 const exec = promisify(execFile);
 const snapshotLimit = 1024*1024;
-const imageInlineLimit = 128*1024;
-const imageMimes = {'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp'};
+const imageInlineLimit = 1024*1024;
+const imageMimes = {
+  '.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp',
+  '.ico':'image/x-icon','.bmp':'image/bmp','.avif':'image/avif',
+};
 const options = {windowsHide:true,timeout:10000,maxBuffer:snapshotLimit+4096};
 const textReader = new TextFileHandler();
 const revision = bytes => 'file-v1:'+createHash('sha256').update(bytes).digest('hex');
@@ -51,7 +54,7 @@ async function backup(stateDir,operationId,path,bytes) {
   catch(error){if(error.code!=='EEXIST'||await readFile(target,'utf8')!==data)throw error;}
 }
 
-export function windowsWorkspace(executable, { browserManager = null } = {}) {
+export function windowsWorkspace(executable, { browserManager = null, pluginManager = null } = {}) {
   const identifyRoot = root => {
     const identity=execFileSync(executable,[root],{...options,encoding:'utf8'}).trim();
     if(!/^[A-F0-9]{8}:[A-F0-9]{16}$/.test(identity)) fail('WORKSPACE_ROOT_CHANGED');
@@ -69,10 +72,14 @@ export function windowsWorkspace(executable, { browserManager = null } = {}) {
   const buildSandbox = () => {
     const browserTools = browserManager?.supportedTools?.() ?? [];
     const browserInfo = browserManager?.publicState?.() ?? null;
+    const pluginTools = pluginManager?.exposedTools?.() ?? [];
+    const pluginInfo = pluginManager?.publicState?.() ?? null;
     return {
       ...WINDOWS_SANDBOX,
       supportedTools: [...WINDOWS_SANDBOX.supportedTools, ...browserTools],
       ...(browserInfo ? { browser: browserInfo } : {}),
+      ...(pluginTools.length ? { pluginTools } : {}),
+      ...(pluginInfo ? { plugins: pluginInfo } : {}),
     };
   };
   return {
@@ -309,6 +316,15 @@ export function windowsWorkspace(executable, { browserManager = null } = {}) {
         if(r.kind==='dc.run'&&grant.mode==='execute')
           return {mutates:true,perform:(signal,output)=>runTask({stateDir,workspaceRoot,rootIdentity,identifyRoot,request:r,signal,output})};
         if(r.cwdRelative!=='.')fail('TOOL_UNAVAILABLE_ON_DEVICE');
+        if(r.kind==='dc.tool'&&name==='plugin_invoke'){
+          if(!pluginManager)fail('PLUGINS_NOT_AVAILABLE');
+          const pArgs = r.args.arguments ?? {};
+          const pluginReadOnly = pluginManager.isToolReadOnly(pArgs.pluginId, pArgs.toolName);
+          const execPlugin = signal => pluginManager.execute(pArgs.pluginId, pArgs.toolName, pArgs.arguments ?? {}, { signal });
+          return pluginReadOnly
+            ? {mutates:false,maxResultBytes:360000,read:execPlugin}
+            : {mutates:true,maxResultBytes:360000,perform:execPlugin};
+        }
         if(r.kind==='dc.tool'&&(browserReadTools.has(name)||browserWriteTools.has(name))){
           if(!browserManager)fail('BROWSER_NOT_AVAILABLE');
           const execBrowser = signal => browserManager.execute(name, r.args.arguments ?? {}, { signal });

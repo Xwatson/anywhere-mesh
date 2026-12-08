@@ -36,7 +36,7 @@ jobs:
           bash src/account-devices/macos/package-macos.sh dist
       - uses: actions/upload-artifact@v4
         with:
-          name: AnywhereMesh-macos-${{ matrix.arch }}
+          name: Telra-macos-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
           retention-days: 14

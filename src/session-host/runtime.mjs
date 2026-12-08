@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, extname, join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { control } from '../execution/control.mjs';
@@ -12,6 +12,66 @@ import { parseMock } from './mock.mjs';
 import { TurnLaunchLimiter } from './launch-limiter.mjs';
 import { PROJECT_DOC_CANDIDATES, extractProjectDocsFromReadResult, normalizeMemoryScope } from './memory.mjs';
 import { formatAnswersForPrompt, normalizeSubmittedAnswers } from './questions.mjs';
+
+const WORKSPACE_IMAGE_MIMES = Object.freeze({
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+});
+const TOOL_IMAGE_EXT = Object.freeze({
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/svg+xml': 'svg',
+  'image/x-icon': 'ico',
+  'image/bmp': 'bmp',
+  'image/avif': 'avif',
+});
+const WORKSPACE_PLACEHOLDER_ROOTS = ['/var/lib/anywhere-wan-agy', '/var/lib/anywhere-wan-codex'];
+
+function normalizeWorkspaceImagePath(rawPath) {
+  let p = String(rawPath || '').trim();
+  if (!p || p.length > 1024 || /[\0\r\n]/.test(p)) fail('INVALID_IMAGE_PATH');
+  p = p.replace(/\\/g, '/');
+  for (const root of WORKSPACE_PLACEHOLDER_ROOTS) {
+    if (p.startsWith(root + '/')) {
+      p = p.slice(root.length + 1);
+      break;
+    }
+  }
+  p = p.replace(/^(?:\.\/)+/, '').replace(/\/{2,}/g, '/');
+  if (!p || p.startsWith('/') || /^[A-Za-z]:\//.test(p)) fail('INVALID_IMAGE_PATH');
+  const segs = p.split('/');
+  if (segs.some(seg => !seg || seg === '.' || seg === '..')) fail('INVALID_IMAGE_PATH');
+  const mime = WORKSPACE_IMAGE_MIMES[extname(p).toLowerCase()];
+  if (!mime) fail('UNSUPPORTED_IMAGE_FORMAT');
+  return { path: p, mime };
+}
+
+function extractSvgPageText(rawText) {
+  const lines = String(rawText || '').replace(/\r\n/g, '\n').split('\n');
+  let totalLines = null;
+  let endLine = null;
+  if (lines.length && /^---\s+.*\(lines\s+(\d+)-(\d+)\s+of\s+(\d+)/.test(lines[lines.length - 1])) {
+    const m = lines.pop().match(/\(lines\s+(\d+)-(\d+)\s+of\s+(\d+)/);
+    if (m) {
+      endLine = Number(m[2]);
+      totalLines = Number(m[3]);
+    }
+  }
+  const nonEmpty = lines.filter(l => l.length > 0);
+  const allNumbered = nonEmpty.length > 0 && nonEmpty.every(l => /^\d+\t/.test(l));
+  const cleaned = allNumbered ? lines.map(l => l.replace(/^\d+\t/, '')) : lines;
+  return { text: cleaned.join('\n'), endLine, totalLines };
+}
 
 function createDirectWorkspaceClient(executor, { waitMs = 0 } = {}) {
   return {
@@ -46,7 +106,40 @@ function createDirectWorkspaceClient(executor, { waitMs = 0 } = {}) {
 }
 
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+const MAX_PENDING_MESSAGES = 20;
+const MAX_LOCAL_FILES = 16;
 const sanitizeFileName = name => basename(String(name || 'file')).replace(/[\x00-\x1f/\\<>:"|?*]/g, '_').trim().slice(0, 120) || 'file';
+
+function normalizeLocalFiles(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > MAX_LOCAL_FILES) throw Error('INVALID_FIELDS');
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw Error('INVALID_FIELDS');
+    const path = typeof item.path === 'string' ? item.path.trim() : '';
+    if (!path || path.length > 2048 || /[\0\r\n]/.test(path)) throw Error('INVALID_FIELDS');
+    const rawName = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : basename(path);
+    const name = rawName.replace(/[\0\r\n]/g, '').slice(0, 260) || 'file';
+    const entry = { name, path };
+    if (typeof item.size === 'number' && Number.isFinite(item.size) && item.size >= 0) entry.size = Math.floor(item.size);
+    if (typeof item.mime === 'string' && item.mime.trim() && item.mime.length <= 120) entry.mime = item.mime.trim().toLowerCase();
+    if (typeof item.isDirectory === 'boolean') entry.isDirectory = item.isDirectory;
+    out.push(entry);
+  }
+  return out;
+}
+
+function publicPendingMessages(session) {
+  const list = Array.isArray(session?.pendingMessages) ? session.pendingMessages : [];
+  return list.map(m => ({
+    id: m.id,
+    requestId: m.requestId,
+    text: m.text,
+    ...(m.attachments?.length ? { attachments: m.attachments } : {}),
+    ...(m.localFiles?.length ? { localFiles: m.localFiles } : {}),
+    createdAt: m.createdAt,
+  }));
+}
 
 const AUTO_RESUME_ERRORS = new Set([
   'ANTIGRAVITY_IDLE_TIMEOUT',
@@ -90,6 +183,7 @@ export class SessionHost extends EventEmitter {
     this.projectDocInflight = new Map();
     this.autoResume = resolveAutoResumeConfig(config.autoResume);
     this.autoResuming = new Set();
+    this.drainingSessions = new Set();
     this.closeController = new AbortController();
   }
   withWorkspaceLock(workspaceId, fn) {
@@ -263,6 +357,7 @@ export class SessionHost extends EventEmitter {
       ...s,
       compacting: this.compacting.has(s.id),
       activeTurn: s.activeTurnId ? this.publicTurn(this.store.get('turns', s.activeTurnId)) : null,
+      pendingMessages: publicPendingMessages(s),
     })).sort((a, b) => b.updatedAt - a.updatedAt);
   }
   publicTurn(t) {
@@ -494,27 +589,217 @@ export class SessionHost extends EventEmitter {
     const { att, path } = this.attachmentPath(sessionId, attId);
     return { att, bytes: await readFile(path) };
   }
+  async saveToolImages(sessionId, items, namePrefix = 'tool-image') {
+    if (!Array.isArray(items) || !items.length) return [];
+    const saved = [];
+    const prefix = String(namePrefix || 'tool-image').replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 40) || 'tool-image';
+    let idx = 0;
+    for (const item of items) {
+      if (saved.length >= 4) break;
+      if (!item || item.type !== 'image' || typeof item.data !== 'string' || !item.data) continue;
+      const mime = String(item.mimeType || '').toLowerCase().split(';')[0].trim();
+      const ext = TOOL_IMAGE_EXT[mime];
+      if (!ext) continue;
+      let bytes;
+      try { bytes = Buffer.from(item.data, 'base64'); } catch { continue; }
+      if (!bytes.length || bytes.length > 10 * 1024 * 1024) continue;
+      idx++;
+      const name = `${prefix}-${idx}.${ext}`;
+      try {
+        const meta = await this.saveAttachment(sessionId, { name, mime, bytes });
+        saved.push(meta);
+      } catch {}
+    }
+    return saved;
+  }
+  async readWorkspaceImage(sessionId, rawPath) {
+    const s = this.session(sessionId);
+    const w = this.workspace(s.workspaceId);
+    const { path: rel, mime } = normalizeWorkspaceImagePath(rawPath);
+    return await this.withWorkspaceLock(w.id, async () => {
+      const info = await this.broker(w, 'workspace');
+      if (!info?.confirmed || info.phase !== 'ready' || info.grant?.revoked || !['read', 'edit', 'execute'].includes(info.grant?.mode)) {
+        fail('LOCAL_PERMISSION_REQUIRED');
+      }
+      const binding = {
+        accountId: s.accountId,
+        deviceId: s.deviceId,
+        workspaceId: s.workspaceId,
+        grantVersion: info.grant.grantVersion,
+        turnId: randomUUID(),
+        turnEpoch: 1,
+        sessionId: s.id,
+      };
+      const executor = new WorkspaceExecutor({
+        journal: this.store,
+        binding,
+        control: (m, p) => this.broker(w, m, p),
+      });
+      const readChunk = async (offset, length) => {
+        const callId = 'ws-img:' + randomUUID();
+        const args = { path: rel, offset, length };
+        const ticket = await executor.issue(callId, 'workspace_read_file', args, { expiresAt: Date.now() + 15000 });
+        let result = await executor.invoke('workspace_read_file', args, ticket.ticket, { waitMs: 8000 });
+        let task = result?.structuredContent?.task;
+        const deadline = Date.now() + 10000;
+        while (task && !task.resultReady && Date.now() < deadline) {
+          if (task.state === 'unknown') fail('WORKSPACE_RESULT_PENDING');
+          await delay(80);
+          result = await executor.status(ticket.operationId);
+          task = result?.structuredContent?.task;
+        }
+        if (!task?.resultReady) {
+          if (task?.state !== 'unknown') await executor.cancel(ticket.operationId).catch(() => {});
+          fail('WORKSPACE_IMAGE_TIMEOUT');
+        }
+        await executor.consumeAfterPersist({
+          operationId: ticket.operationId,
+          resultDigest: task.resultDigest,
+          receiptId: 'ws-img:' + ticket.operationId,
+        });
+        if (result.isError || task.state !== 'succeeded') {
+          const errMsg = (result.content ?? []).filter(x => x.type === 'text').map(x => x.text).join('\n') || 'NOT_FOUND';
+          fail(errMsg.slice(0, 120));
+        }
+        return result.content ?? result.structuredContent?.result?.response?.content ?? [];
+      };
+      if (mime === 'image/svg+xml') {
+        const parts = [];
+        let offset = 0;
+        for (let pageNo = 0; pageNo < 4; pageNo++) {
+          const content = await readChunk(offset, 500);
+          const rawText = content.filter(x => x.type === 'text').map(x => x.text).join('\n');
+          const parsed = extractSvgPageText(rawText);
+          parts.push(parsed.text);
+          if (!parsed.totalLines || !parsed.endLine || parsed.endLine >= parsed.totalLines) break;
+          offset = parsed.endLine;
+        }
+        const svgText = parts.join('\n').trim();
+        if (!/<svg[\s>]/i.test(svgText)) fail('INVALID_SVG_IMAGE');
+        const bytes = Buffer.from(svgText, 'utf8');
+        if (!bytes.length || bytes.length > 2 * 1024 * 1024) fail('FILE_TOO_LARGE');
+        return { name: basename(rel), path: rel, mime, size: bytes.length, bytes };
+      }
+      const content = await readChunk(0, 1);
+      const imgItem = content.find(x => x.type === 'image' && typeof x.data === 'string' && x.data);
+      if (!imgItem) fail('IMAGE_UNAVAILABLE');
+      const bytes = Buffer.from(imgItem.data, 'base64');
+      if (!bytes.length || bytes.length > 10 * 1024 * 1024) fail('FILE_TOO_LARGE');
+      const finalMime = imgItem.mimeType && TOOL_IMAGE_EXT[imgItem.mimeType.toLowerCase()] ? imgItem.mimeType.toLowerCase() : mime;
+      return { name: basename(rel), path: rel, mime: finalMime, size: bytes.length, bytes };
+    });
+  }
+  async presentWorkspaceImages(sessionId, args) {
+    const rawPaths = [];
+    if (typeof args?.path === 'string' && args.path.trim()) rawPaths.push(args.path.trim());
+    if (Array.isArray(args?.paths)) {
+      for (const p of args.paths) {
+        if (typeof p === 'string' && p.trim()) rawPaths.push(p.trim());
+      }
+    }
+    const uniquePaths = [...new Set(rawPaths)].slice(0, 4);
+    if (!uniquePaths.length) return { ok: false, images: [], text: 'Provide at least one workspace-relative image path via "path" or "paths".' };
+    const caption = typeof args?.caption === 'string' ? args.caption.trim().slice(0, 400) : '';
+    const images = [];
+    const errors = [];
+    for (const p of uniquePaths) {
+      try {
+        const img = await this.readWorkspaceImage(sessionId, p);
+        const saved = await this.saveAttachment(sessionId, { name: img.name, mime: img.mime, bytes: img.bytes });
+        images.push({ ...saved, path: img.path });
+      } catch (err) {
+        errors.push(`${p}: ${err?.code ?? err?.message ?? 'FAILED'}`);
+      }
+    }
+    if (!images.length) {
+      return { ok: false, images: [], text: `Failed to display image(s):\n${errors.join('\n')}` };
+    }
+    const lines = images.map(img => `- ${img.name} (${img.path}, ${img.mime}, ${img.size} bytes)`);
+    if (errors.length) lines.push(`Skipped:\n${errors.join('\n')}`);
+    return {
+      ok: true,
+      caption,
+      images,
+      text: `Displayed ${images.length} image(s) inline in chat:\n${lines.join('\n')}`,
+    };
+  }
   async send(sessionId, body) {
-    fields(body,['requestId','text'],['attachments']); uuid(body.requestId); text(body.text);
+    fields(body,['requestId','text'],['attachments','localFiles']); uuid(body.requestId); text(body.text);
     const attIds = body.attachments ?? [];
     if (!Array.isArray(attIds) || attIds.length > 8) throw Error('INVALID_FIELDS');
+    const localFiles = normalizeLocalFiles(body.localFiles);
     const resolvedAtts = attIds.map(id => {
       const { att, path } = this.attachmentPath(sessionId, id);
       return { id: att.id, name: att.name, mime: att.mime, size: att.size, path };
     });
+    const publicAtts = resolvedAtts.map(({ id, name, mime, size }) => ({ id, name, mime, size }));
     const s = this.session(sessionId);
-    const payload = { kind:'send',sessionId,text:body.text,...(attIds.length ? { attachments: attIds } : {}) };
+    const w = this.workspace(s.workspaceId);
+    const payload = {
+      kind: 'send', sessionId, text: body.text,
+      ...(attIds.length ? { attachments: attIds } : {}),
+      ...(localFiles.length ? { localFiles } : {}),
+    };
     const prior = this.store.request(body.requestId,payload);
     if (prior) return prior;
-    if (s.activeTurnId) throw Error('SESSION_BUSY');
-    const w = this.workspace(s.workspaceId);
+
+    const enqueueWhileActive = () => {
+      const queuedResult = this.store.tx(() => {
+        const existing = this.store.request(body.requestId, payload);
+        if (existing) return existing;
+        const cur = this.session(s.id);
+        if (!cur.activeTurnId) return null;
+        const list = Array.isArray(cur.pendingMessages) ? [...cur.pendingMessages] : [];
+        if (list.length >= MAX_PENDING_MESSAGES) throw Error('QUEUE_LIMIT');
+        const item = {
+          id: randomUUID(),
+          requestId: body.requestId,
+          text: body.text,
+          attachmentIds: attIds,
+          attachments: publicAtts,
+          localFiles,
+          createdAt: Date.now(),
+        };
+        list.push(item);
+        const updatedSession = { ...cur, pendingMessages: list, updatedAt: Date.now() };
+        this.store.put('sessions', cur.id, updatedSession);
+        const pendingMessages = publicPendingMessages(updatedSession);
+        const queuedMessage = pendingMessages[pendingMessages.length - 1];
+        const reply = {
+          sessionId: cur.id,
+          workspaceId: w.id,
+          historyEpoch: cur.historyEpoch,
+          queued: true,
+          queuedMessage,
+          pendingMessages,
+        };
+        this.store.receipt(body.requestId, payload, reply);
+        return reply;
+      });
+      if (!queuedResult) return null;
+      const latestSession = this.session(s.id);
+      const pendingMessages = publicPendingMessages(latestSession);
+      this.delta(s.id, { kind: 'pending_queue', sessionId: s.id, pendingMessages });
+      this.emit('state');
+      return {
+        ...queuedResult,
+        pendingMessages,
+        activeTurn: latestSession.activeTurnId ? this.publicTurn(this.store.get('turns', latestSession.activeTurnId)) : null,
+      };
+    };
+
+    if (s.activeTurnId) {
+      const queued = enqueueWhileActive();
+      if (queued) return queued;
+    }
+
     const diagnostic = /^\s*\/(?:read|list|search|append|build|long|run|help)(?:\s|$)/.test(body.text);
     const requestedAgent = s.options?.agent;
     const chosenEngine = diagnostic ? null :
       requestedAgent === 'antigravity' && this.antigravity ? 'antigravity' :
       requestedAgent === 'codex' && this.codex ? 'codex' :
       this.codex ? 'codex' : this.antigravity ? 'antigravity' : null;
-    const parsed = chosenEngine ? { engine: chosenEngine, text: body.text, attachments: resolvedAtts, calls: [] } :
+    const parsed = chosenEngine ? { engine: chosenEngine, text: body.text, attachments: resolvedAtts, localFiles, calls: [] } :
       parseMock(body.text, path => this.store.get('revisions',hash({sessionId,workspaceId:w.id,path}))?.revision);
     let binding;
     if (!parsed.help) {
@@ -533,14 +818,47 @@ export class SessionHost extends EventEmitter {
     }
     this.store.ensureCapacity(1024*1024);
     if (this.store.all('turns').length >= 2000) throw Error('TURN_LIMIT');
-    const publicAtts = resolvedAtts.map(({ id, name, mime, size }) => ({ id, name, mime, size }));
+    let queuedFallback = false;
     const result = this.store.tx(()=>{
       const existing = this.store.request(body.requestId,payload); if(existing)return existing;
-      if (this.session(s.id).activeTurnId) throw Error('SESSION_BUSY');
+      const curSession = this.session(s.id);
+      if (curSession.activeTurnId) {
+        const list = Array.isArray(curSession.pendingMessages) ? [...curSession.pendingMessages] : [];
+        if (list.length >= MAX_PENDING_MESSAGES) throw Error('QUEUE_LIMIT');
+        const item = {
+          id: randomUUID(),
+          requestId: body.requestId,
+          text: body.text,
+          attachmentIds: attIds,
+          attachments: publicAtts,
+          localFiles,
+          createdAt: Date.now(),
+        };
+        list.push(item);
+        const updatedSession = { ...curSession, pendingMessages: list, updatedAt: Date.now() };
+        this.store.put('sessions', curSession.id, updatedSession);
+        const pendingMessages = publicPendingMessages(updatedSession);
+        const queuedMessage = pendingMessages[pendingMessages.length - 1];
+        const reply = {
+          sessionId: curSession.id,
+          workspaceId: w.id,
+          historyEpoch: curSession.historyEpoch,
+          queued: true,
+          queuedMessage,
+          pendingMessages,
+        };
+        this.store.receipt(body.requestId, payload, reply);
+        queuedFallback = true;
+        return reply;
+      }
       if (!parsed.help && !chosenEngine && this.store.all('turns').some(t=>t.workspaceId===w.id&&!t.done)) throw Error('WORKSPACE_NOT_READY');
       const id = randomUUID(), turn = { id,sessionId:s.id,workspaceId:w.id,createdAt:Date.now(),state:'preparing',done:false,consumed:false,
-        ...parsed,historyBefore:s.lastSeq,binding:binding?{...binding,sessionId:s.id,turnId:id,turnEpoch:1}:null };
-      this.store.append(s.id,{type:'user_message',text:body.text,...(publicAtts.length?{attachments:publicAtts}:{})});
+        ...parsed,historyBefore:curSession.lastSeq,binding:binding?{...binding,sessionId:s.id,turnId:id,turnEpoch:1}:null };
+      const userEvent = this.store.append(s.id,{
+        type:'user_message', text:body.text, requestId:body.requestId,
+        ...(publicAtts.length?{attachments:publicAtts}:{}),
+        ...(localFiles.length?{localFiles}:{}),
+      });
       if(parsed.help){
         turn.done=true;turn.consumed=true;turn.state='succeeded';
         this.store.append(s.id,{type:'assistant_text',id:randomUUID(),text:parsed.help});this.store.append(s.id,{type:'turn_end',ok:true});
@@ -548,15 +866,170 @@ export class SessionHost extends EventEmitter {
         if (parsed.tool) this.store.append(s.id,{type:'tool_call',id,name:parsed.tool,input:parsed.args,status:'running'});
         const current=this.session(s.id);current.activeTurnId=id;this.store.put('sessions',s.id,current);
       }
-      this.store.put('turns',id,turn);const reply={sessionId:s.id,workspaceId:w.id,historyEpoch:s.historyEpoch,turnId:id,acceptedSeq:this.session(s.id).lastSeq};this.store.receipt(body.requestId,payload,reply);return reply;
+      this.store.put('turns',id,turn);
+      const reply={
+        sessionId:s.id,workspaceId:w.id,historyEpoch:s.historyEpoch,turnId:id,
+        acceptedSeq:this.session(s.id).lastSeq,
+        userEvent,
+        pendingMessages: publicPendingMessages(this.session(s.id)),
+      };
+      this.store.receipt(body.requestId,payload,reply);
+      return reply;
     });
+    if (queuedFallback || result.queued) {
+      const latestSession = this.session(s.id);
+      const pendingMessages = publicPendingMessages(latestSession);
+      this.delta(s.id, { kind: 'pending_queue', sessionId: s.id, pendingMessages });
+      this.emit('state');
+      return {
+        ...result,
+        pendingMessages,
+        activeTurn: latestSession.activeTurnId ? this.publicTurn(this.store.get('turns', latestSession.activeTurnId)) : null,
+      };
+    }
     this.emit('events',s.id);
+    this.emit('state');
     const turn=this.store.get('turns',result.turnId);
     if(!turn.done) {
       if (turn.engine === 'codex' || turn.engine === 'antigravity') this.scheduleAiTurn(turn);
       else this.track(this.dispatch(turn));
     }
     return { ...result, activeTurn: this.publicTurn(this.store.get('turns', result.turnId)) };
+  }
+  removePendingMessage(sessionId, queueId) {
+    uuid(queueId);
+    const updated = this.store.tx(() => {
+      const cur = this.session(sessionId);
+      const list = Array.isArray(cur.pendingMessages) ? cur.pendingMessages : [];
+      const next = list.filter(m => m.id !== queueId);
+      if (next.length === list.length) throw Error('QUEUE_ITEM_NOT_FOUND');
+      const nextSession = { ...cur, pendingMessages: next, updatedAt: Date.now() };
+      this.store.put('sessions', cur.id, nextSession);
+      return publicPendingMessages(nextSession);
+    });
+    this.delta(sessionId, { kind: 'pending_queue', sessionId, pendingMessages: updated });
+    this.emit('state');
+    return { ok: true, pendingMessages: updated };
+  }
+  async flushPendingMessages(sessionId) {
+    const s = this.session(sessionId);
+    if (s.activeTurnId) {
+      return {
+        ok: true,
+        started: false,
+        pendingMessages: publicPendingMessages(s),
+        activeTurn: this.publicTurn(this.store.get('turns', s.activeTurnId)),
+      };
+    }
+    if (!Array.isArray(s.pendingMessages) || !s.pendingMessages.length) {
+      return { ok: true, started: false, pendingMessages: [] };
+    }
+    const res = await this.startNextPendingMessage(sessionId);
+    return { ok: true, started: Boolean(res?.turnId), ...(res ?? {}), pendingMessages: publicPendingMessages(this.session(sessionId)) };
+  }
+  drainPendingMessages(sessionId, finishedTurn = null) {
+    if (this.closing) return;
+    if (finishedTurn?.cancelRequested) return;
+    if (finishedTurn && this.autoResuming.has(finishedTurn.id)) return;
+    let s;
+    try { s = this.session(sessionId); } catch { return; }
+    if (s.activeTurnId || !Array.isArray(s.pendingMessages) || !s.pendingMessages.length) return;
+    if (this.drainingSessions.has(sessionId)) return;
+    this.drainingSessions.add(sessionId);
+    this.track((async () => {
+      try {
+        await this.startNextPendingMessage(sessionId);
+      } finally {
+        this.drainingSessions.delete(sessionId);
+      }
+    })());
+  }
+  async startNextPendingMessage(sessionId) {
+    if (this.closing) return null;
+    let s, w;
+    try {
+      s = this.session(sessionId);
+      w = this.workspace(s.workspaceId);
+    } catch { return null; }
+    if (s.activeTurnId || !Array.isArray(s.pendingMessages) || !s.pendingMessages.length) return null;
+    const item = s.pendingMessages[0];
+    const attIds = Array.isArray(item.attachmentIds) ? item.attachmentIds : [];
+    const resolvedAtts = [];
+    for (const id of attIds) {
+      try {
+        const { att, path } = this.attachmentPath(sessionId, id);
+        resolvedAtts.push({ id: att.id, name: att.name, mime: att.mime, size: att.size, path });
+      } catch {}
+    }
+    const publicAtts = resolvedAtts.map(({ id, name, mime, size }) => ({ id, name, mime, size }));
+    const localFiles = Array.isArray(item.localFiles) ? item.localFiles : [];
+    const diagnostic = /^\s*\/(?:read|list|search|append|build|long|run|help)(?:\s|$)/.test(item.text);
+    const requestedAgent = s.options?.agent;
+    const chosenEngine = diagnostic ? null :
+      requestedAgent === 'antigravity' && this.antigravity ? 'antigravity' :
+      requestedAgent === 'codex' && this.codex ? 'codex' :
+      this.codex ? 'codex' : this.antigravity ? 'antigravity' : null;
+    const parsed = chosenEngine ? { engine: chosenEngine, text: item.text, attachments: resolvedAtts, localFiles, calls: [] } :
+      parseMock(item.text, path => this.store.get('revisions', hash({ sessionId, workspaceId: w.id, path }))?.revision);
+    let binding = null;
+    if (!parsed.help) {
+      let remote;
+      try { remote = await this.broker(w, 'workspace'); } catch { return null; }
+      if (this.closing) return null;
+      if (this.config.requireDeviceBinding && (remote.grant.accountId !== s.accountId ||
+          remote.grant.deviceId !== s.deviceId || remote.grant.workspaceId !== s.workspaceId)) return null;
+      const hasUnknown = Array.isArray(remote.unknownOperations) ? remote.unknownOperations.length > 0 : remote.blockers.length > 0;
+      if (!remote.confirmed || hasUnknown || (!chosenEngine && (remote.blockers.length || this.store.all('turns').some(t => t.workspaceId === w.id && !t.consumed && !t.done)))) return null;
+      const modes = parsed.tool === 'workspace_run' ? ['execute'] : parsed.tool === 'workspace_write_file' ? ['edit', 'execute'] : ['read', 'edit', 'execute'];
+      if (!modes.includes(remote.grant.mode)) return null;
+      const supported = remote.sandbox?.supportedTools;
+      if (parsed.tool && supported !== undefined && !(Array.isArray(supported) && supported.includes(parsed.tool))) return null;
+      binding = Object.fromEntries(['accountId', 'deviceId', 'workspaceId', 'grantVersion'].map(k => [k, remote.grant[k]]));
+    }
+    try { this.store.ensureCapacity(1024 * 1024); } catch { return null; }
+    if (this.store.all('turns').length >= 2000) return null;
+    const started = this.store.tx(() => {
+      const cur = this.session(sessionId);
+      if (cur.activeTurnId) return null;
+      const list = Array.isArray(cur.pendingMessages) ? [...cur.pendingMessages] : [];
+      if (!list.length || list[0].id !== item.id) return null;
+      list.shift();
+      const id = randomUUID();
+      const turn = {
+        id, sessionId: cur.id, workspaceId: w.id, createdAt: Date.now(), state: 'preparing', done: false, consumed: false,
+        ...parsed, historyBefore: cur.lastSeq, binding: binding ? { ...binding, sessionId: cur.id, turnId: id, turnEpoch: 1 } : null,
+      };
+      const userEvent = this.store.append(cur.id, {
+        type: 'user_message', text: item.text, requestId: item.requestId,
+        ...(publicAtts.length ? { attachments: publicAtts } : {}),
+        ...(localFiles.length ? { localFiles } : {}),
+      });
+      if (parsed.help) {
+        turn.done = true; turn.consumed = true; turn.state = 'succeeded';
+        this.store.append(cur.id, { type: 'assistant_text', id: randomUUID(), text: parsed.help });
+        this.store.append(cur.id, { type: 'turn_end', ok: true });
+        const latest = this.session(cur.id);
+        this.store.put('sessions', cur.id, { ...latest, pendingMessages: list });
+      } else {
+        if (parsed.tool) this.store.append(cur.id, { type: 'tool_call', id, name: parsed.tool, input: parsed.args, status: 'running' });
+        const latest = this.session(cur.id);
+        this.store.put('sessions', cur.id, { ...latest, activeTurnId: id, pendingMessages: list });
+      }
+      this.store.put('turns', id, turn);
+      return { turnId: id, userEvent, pendingMessages: publicPendingMessages(this.session(cur.id)) };
+    });
+    if (!started) return null;
+    this.delta(sessionId, { kind: 'pending_queue', sessionId, pendingMessages: started.pendingMessages });
+    this.emit('events', sessionId);
+    this.emit('state');
+    const turn = this.store.get('turns', started.turnId);
+    if (!turn.done) {
+      if (turn.engine === 'codex' || turn.engine === 'antigravity') this.scheduleAiTurn(turn);
+      else this.track(this.dispatch(turn));
+    } else if (started.pendingMessages.length) {
+      this.drainPendingMessages(sessionId, turn);
+    }
+    return { ...started, activeTurn: this.publicTurn(this.store.get('turns', started.turnId)) };
   }
   scheduleAiTurn(turn) {
     const slot = this.launchLimiter.enqueue(turn.engine, turn.id, {
@@ -716,7 +1189,8 @@ export class SessionHost extends EventEmitter {
     if(task.resultReady){
       await h.executor.consumeAfterPersist({operationId:t.operationId,...t.receipt});
       this.store.tx(()=>{t.done=true;t.consumed=true;this.store.put('turns',t.id,t);const s=this.session(t.sessionId);if(s.activeTurnId===t.id){s.activeTurnId=null;this.store.put('sessions',s.id,s);}});
-      await this.closeHost(t.id);this.emit('events',t.sessionId);
+      await this.closeHost(t.id);this.emit('events',t.sessionId);this.emit('state');
+      this.drainPendingMessages(t.sessionId, t);
     }
   }
   findQuestionPrompt(sessionId, questionId) {

@@ -207,6 +207,8 @@ export class SessionStore extends Journal {
       ev && (
         ev.type === 'user_message' ||
         ev.type === 'assistant_text' ||
+        ev.type === 'assistant_media' ||
+        ev.type === 'question_prompt' ||
         ev.type === 'tool_call' ||
         ev.type === 'context_compacted' ||
         ev.type === 'turn_notice' ||

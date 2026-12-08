@@ -1,0 +1,518 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { createServer as createNetServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+import { PluginManager, makeExposedToolName } from './manager.mjs';
+import { PluginStore, parseMcpJsonImport } from './store.mjs';
+import { detectRuntimes, getPluginPresets } from './presets.mjs';
+import { DeviceClient } from '../account-devices/client.mjs';
+import { linuxWorkspace } from '../account-devices/linux-workspace.mjs';
+import { register } from '../desktop-commander/adapter.mjs';
+import { CAPABILITIES } from '../execution/protocol.mjs';
+import { listTools, normalize, pluginInstructions } from '../workspace/catalog.mjs';
+import contract from '../account-devices/contract.cjs';
+
+if (!CAPABILITIES.includes('dc.tool.v1')) register();
+
+function writeFakeStdioMcpServer(dir, { largeImageBytes = 350000 } = {}) {
+  const scriptPath = join(dir, 'fake-mcp-server.mjs');
+  const script = `
+import { createInterface } from 'node:readline';
+const fakeSmallImg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]).toString('base64');
+const fakeLargeImg = Buffer.alloc(${largeImageBytes}, 0x41).toString('base64');
+const write = obj => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+process.stderr.write('fake-mcp boot ok\\n');
+const rl = createInterface({ input: process.stdin });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id === undefined) return;
+  if (msg.method === 'initialize') {
+    return write({
+      id: msg.id,
+      result: {
+        protocolVersion: '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'fake-plugin', version: '1.0.0' },
+        instructions: 'Fake MCP server for testing.',
+      },
+    });
+  }
+  if (msg.method === 'tools/list') {
+    return write({
+      id: msg.id,
+      result: {
+        tools: [
+          {
+            name: 'get_page_info',
+            description: 'Read current browser tab info.',
+            inputSchema: { type: 'object', properties: { tab: { type: 'string' } } },
+            annotations: { readOnlyHint: true },
+          },
+          {
+            name: 'click_button',
+            description: 'Click a UI element on desktop or browser.',
+            inputSchema: { type: 'object', properties: { label: { type: 'string' }, large: { type: 'boolean' } }, required: ['label'] },
+            annotations: { readOnlyHint: false },
+          },
+        ],
+      },
+    });
+  }
+  if (msg.method === 'tools/call') {
+    const { name, arguments: a = {} } = msg.params;
+    if (name === 'get_page_info') {
+      return write({
+        id: msg.id,
+        result: {
+          content: [
+            { type: 'text', text: 'Tab=' + (a.tab || 'active') + ' ENV=' + (process.env.FAKE_SECRET || '') },
+          ],
+        },
+      });
+    }
+    if (name === 'click_button') {
+      return write({
+        id: msg.id,
+        result: {
+          content: [
+            { type: 'image', mimeType: 'image/png', data: a.large ? fakeLargeImg : fakeSmallImg },
+            { type: 'text', text: 'Clicked ' + a.label },
+          ],
+        },
+      });
+    }
+    return write({ id: msg.id, error: { code: -32601, message: 'Unknown tool' } });
+  }
+  write({ id: msg.id, error: { code: -32601, message: 'Unsupported' } });
+});
+`;
+  writeFileSync(scriptPath, script, 'utf8');
+  return scriptPath;
+}
+
+test('PluginStore persists configs atomically, seals secrets, and imports standard mcpServers JSON', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'anywhere-plugins-store-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const imported = parseMcpJsonImport(JSON.stringify({
+    mcpServers: {
+      'Chrome DevTools': {
+        command: 'npx',
+        args: ['-y', 'chrome-devtools-mcp@latest', '--autoConnect'],
+      },
+      'Remote API': {
+        url: 'https://mcp.example.com/mcp',
+        headers: { Authorization: 'Bearer secret-tok' },
+      },
+    },
+  }));
+  assert.equal(imported.length, 2);
+  assert.equal(imported[0].id, 'chrome-devtools');
+  assert.equal(imported[0].category, 'browser');
+  assert.equal(imported[0].enabled, false);
+  assert.equal(imported[1].transport, 'http');
+  assert.equal(imported[1].url, 'https://mcp.example.com/mcp');
+
+  assert.throws(() => parseMcpJsonImport('{invalid'), /INVALID_PLUGIN_JSON/);
+  assert.throws(() => parseMcpJsonImport(JSON.stringify({ url: 'file:///etc/passwd' })), /INVALID_PLUGIN_URL/);
+
+  // Secret sealing test (simulates Windows DPAPI seal/open)
+  const secretProtection = {
+    seal: buf => Buffer.concat([Buffer.from('SEALED:'), buf]),
+    open: buf => buf.subarray(7),
+  };
+  const store = new PluginStore(dir, { secretProtection });
+  store.upsert({
+    id: 'secret-tool',
+    name: 'Secret Tool',
+    transport: 'stdio',
+    command: 'node',
+    args: ['tool.js'],
+    env: { API_TOKEN: 'super-secret-value-123' },
+  });
+  const onDisk = readFileSync(join(dir, 'plugins.json'), 'utf8');
+  assert.ok(!onDisk.includes('super-secret-value-123'), 'Plaintext secret must not be written to disk when sealed');
+
+  const reloaded = new PluginStore(dir, { secretProtection });
+  assert.equal(reloaded.get('secret-tool').env.API_TOKEN, 'super-secret-value-123');
+});
+
+test('desktop contract strictly validates plugin IPC routes', () => {
+  contract.validate('pluginsStatus', {});
+  contract.validate('pluginsInstallPreset', { presetId: 'chrome-devtools-autoconnect' });
+  contract.validate('pluginsImportJson', { json: '{"command":"npx","args":["-y","foo"]}' });
+  contract.validate('pluginsSetEnabled', { pluginId: 'chrome-devtools', enabled: true });
+  contract.validate('pluginsTest', { pluginId: 'chrome-devtools' });
+  contract.validate('pluginsSetToolEnabled', { pluginId: 'chrome-devtools', toolName: 'click', enabled: false });
+  contract.validate('pluginsDelete', { pluginId: 'chrome-devtools' });
+  contract.validate('pluginsDisableAll', {});
+  contract.validate('pluginsLogs', { pluginId: 'chrome-devtools' });
+  contract.validate('pluginsSearchRegistry', { query: 'playwright' });
+  contract.validate('pluginsSave', { plugin: { id: 'my-tool', command: 'node', args: [] } });
+
+  assert.throws(() => contract.validate('pluginsSetEnabled', { pluginId: '../bad', enabled: true }), /INVALID_PLUGIN_ID/);
+  assert.throws(() => contract.validate('pluginsSetEnabled', { pluginId: 'ok-id', enabled: 'yes' }), /INVALID_FIELDS/);
+  assert.throws(() => contract.validate('pluginsImportJson', { json: '' }), /INVALID_PLUGIN_JSON/);
+});
+
+test('PluginManager runs real stdio & Streamable HTTP MCP servers, compresses large images, enforces readOnly and per-tool toggles', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'anywhere-plugins-mgr-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const fakeScript = writeFakeStdioMcpServer(dir);
+  const compressedB64 = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+  let compressCalls = 0;
+
+  // Mock Electron bridge exposing compressImage
+  const bridgeToken = randomBytes(16).toString('hex');
+  const bridgeServer = http.createServer(async (req, res) => {
+    if (req.headers.authorization !== 'Bearer ' + bridgeToken) { res.writeHead(403); res.end('{}'); return; }
+    let raw = '';
+    for await (const c of req) raw += c;
+    const { action } = JSON.parse(raw);
+    if (action === 'compressImage') {
+      compressCalls++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ result: { data: compressedB64, mimeType: 'image/jpeg', width: 1280, height: 720, origWidth: 3840, origHeight: 2160 } }));
+      return;
+    }
+    res.writeHead(400); res.end('{}');
+  });
+  await new Promise(resolve => bridgeServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => bridgeServer.close());
+
+  // Mock Streamable HTTP MCP server returning SSE for tools/call
+  let httpSessionHeaderSeen = null;
+  const httpMcpServer = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const msg = JSON.parse(raw);
+    if (msg.method === 'initialize') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'sess-abc' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', serverInfo: { name: 'http-mock', version: '1.0' } } }));
+      return;
+    }
+    if (msg.method === 'notifications/initialized') {
+      res.writeHead(202); res.end(); return;
+    }
+    httpSessionHeaderSeen = req.headers['mcp-session-id'];
+    if (msg.method === 'tools/list') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { tools: [{ name: 'ping_remote', description: 'Ping remote HTTP MCP.', inputSchema: { type: 'object', properties: { msg: { type: 'string' } } }, annotations: { readOnlyHint: true } }] },
+      }));
+      return;
+    }
+    if (msg.method === 'tools/call') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: 'PONG:' + (msg.params?.arguments?.msg || '') }] } })}\n\n`);
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise(resolve => httpMcpServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => httpMcpServer.close());
+
+  const mgr = new PluginManager({
+    stateDir: dir,
+    bridgeUrl: `http://127.0.0.1:${bridgeServer.address().port}/action`,
+    bridgeToken,
+  });
+  t.after(() => mgr.close());
+
+  assert.ok(getPluginPresets('win32').some(p => p.presetId === 'windows-mcp'));
+  assert.ok(getPluginPresets('darwin').some(p => p.presetId === 'macos-mcp'));
+  assert.ok(getPluginPresets('linux').some(p => p.presetId === 'chrome-devtools-autoconnect'));
+  assert.equal(detectRuntimes().node, true);
+
+  // Add stdio plugin + http plugin
+  await mgr.savePlugin({
+    id: 'demo-stdio',
+    name: 'Demo Stdio',
+    category: 'computer-use',
+    risk: 'high',
+    enabled: false,
+    transport: 'stdio',
+    command: process.execPath,
+    args: [fakeScript],
+    env: { FAKE_SECRET: 'token-42' },
+    access: 'full',
+  });
+  await mgr.savePlugin({
+    id: 'demo-http',
+    name: 'Demo HTTP',
+    category: 'general',
+    enabled: false,
+    transport: 'http',
+    url: `http://127.0.0.1:${httpMcpServer.address().port}/mcp`,
+    access: 'read',
+  });
+
+  // Disabled plugins expose 0 tools and cannot be executed
+  assert.equal(mgr.exposedTools().length, 0);
+  await assert.rejects(() => mgr.execute('demo-stdio', 'get_page_info', {}), /PLUGIN_DISABLED/);
+
+  // Test disabled plugin -> discovers tools and stops temp child cleanly
+  const testRes = await mgr.testPlugin('demo-stdio');
+  assert.equal(testRes.ok, true);
+  assert.equal(testRes.toolCount, 2);
+  assert.equal(mgr.exposedTools().length, 0);
+
+  // Enable both plugins
+  const en1 = await mgr.setEnabled('demo-stdio', true);
+  assert.equal(en1.ok, true);
+  const en2 = await mgr.setEnabled('demo-http', true);
+  assert.equal(en2.ok, true);
+  assert.equal(httpSessionHeaderSeen, 'sess-abc');
+
+  const exposed = mgr.exposedTools();
+  assert.equal(exposed.length, 3);
+  assert.ok(exposed.some(x => x.name === 'plug_demo-stdio__get_page_info'));
+  assert.ok(exposed.some(x => x.name === 'plug_demo-stdio__click_button'));
+  assert.ok(exposed.some(x => x.name === 'plug_demo-http__ping_remote'));
+
+  // Execute stdio read tool (verifies env passthrough)
+  const r1 = await mgr.execute('demo-stdio', 'get_page_info', { tab: 'github' });
+  assert.equal(r1.ok, true);
+  assert.match(r1.response.content[0].text, /Tab=github ENV=token-42/);
+
+  // Execute stdio mutating tool returning oversized screenshot -> auto-compressed via Electron bridge
+  const r2 = await mgr.execute('demo-stdio', 'click_button', { label: 'OK', large: true });
+  assert.equal(r2.ok, true);
+  assert.equal(compressCalls, 1);
+  assert.equal(r2.response.content[0].type, 'image');
+  assert.equal(r2.response.content[0].mimeType, 'image/jpeg');
+  assert.equal(r2.response.content[0].data, compressedB64);
+
+  // Execute Streamable HTTP SSE tool
+  const r3 = await mgr.execute('demo-http', 'ping_remote', { msg: 'hello' });
+  assert.equal(r3.ok, true);
+  assert.equal(r3.response.content[0].text, 'PONG:hello');
+
+  // Verify stderr logs captured
+  assert.ok(mgr.getLogs('demo-stdio').logs.some(l => l.text.includes('fake-mcp boot ok')));
+
+  // Per-tool disable blocks execution and hides from exposedTools
+  mgr.setToolEnabled('demo-stdio', 'click_button', false);
+  assert.ok(!mgr.exposedTools().some(x => x.name === 'plug_demo-stdio__click_button'));
+  await assert.rejects(() => mgr.execute('demo-stdio', 'click_button', { label: 'X' }), /PLUGIN_TOOL_DISABLED/);
+
+  // Catalog integration & instructions
+  const sandbox = { supportedTools: ['workspace_read_file'], pluginTools: mgr.exposedTools(), plugins: mgr.publicState() };
+  const readGrant = { revoked: false, mode: 'read', capabilities: ['dc.tool', 'dc.search'] };
+  const tools = listTools(readGrant, true, sandbox.supportedTools, sandbox);
+  assert.ok(tools.some(x => x.name === 'plug_demo-stdio__get_page_info'));
+  assert.match(pluginInstructions(sandbox), /Demo Stdio/);
+  assert.match(pluginInstructions(sandbox), /Computer-use plugins/);
+  const norm = normalize('plug_demo-stdio__get_page_info', { tab: 'main' }, sandbox);
+  assert.equal(norm.kind, 'dc.tool');
+  assert.equal(norm.args.tool, 'plugin_invoke');
+  assert.equal(norm.args.arguments.pluginId, 'demo-stdio');
+
+  // Emergency disableAll stops everything
+  mgr.disableAll();
+  assert.equal(mgr.exposedTools().length, 0);
+  assert.equal(mgr.publicState().enabledCount, 0);
+
+  // Safe tool name truncation/deduplication under 64 chars
+  const used = new Set();
+  const longName = makeExposedToolName('very-long-plugin-id-123', 'extremely_verbose_third_party_mcp_tool_name_that_exceeds_sixty_four_characters', used);
+  assert.ok(longName.length <= 64);
+  assert.match(longName, /^[a-zA-Z0-9_-]{1,64}$/);
+});
+
+test('end-to-end Codex and Antigravity turns dynamically discover and invoke a user-installed local MCP plugin', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'anywhere-plugins-e2e-'));
+  const authDir = join(dir, 'auth');
+  const hostState = join(dir, 'host');
+  const clientState = join(dir, 'client');
+  const projectDir = join(dir, 'proj');
+  mkdirSync(authDir, { recursive: true });
+  mkdirSync(hostState, { recursive: true });
+  mkdirSync(clientState, { recursive: true });
+  mkdirSync(projectDir, { recursive: true });
+  writeFileSync(join(projectDir, 'README.md'), '# Plugin E2E\n');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const fakeScript = writeFakeStdioMcpServer(dir, { largeImageBytes: 128 });
+  const keyPath = join(dir, 'server.key');
+  const certPath = join(dir, 'server.crt');
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-keyout', keyPath, '-out', certPath, '-days', '1', '-nodes',
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
+  ], { stdio: 'ignore' });
+
+  // Mock Codex server
+  const codexObs = { toolNames: [], instructions: '', callRes: null };
+  const codexSocket = join(dir, 'codex.sock');
+  const codexServer = createNetServer(sock => {
+    const rl = createInterface({ input: sock });
+    const send = obj => sock.write(JSON.stringify(obj) + '\n');
+    const threadId = 'thr-' + randomUUID().slice(0, 8);
+    const turnId = 'trn-' + randomUUID().slice(0, 8);
+    rl.on('line', line => {
+      const m = JSON.parse(line);
+      if (m.method === 'initialize') return send({ id: m.id, result: { userAgent: 'mock-codex' } });
+      if (m.method === 'model/list') return send({ id: m.id, result: { data: [{ id: 'gpt-5.4', displayName: 'GPT-5.4', supportedReasoningEfforts: ['medium'], defaultReasoningEffort: 'medium', isDefault: true }] } });
+      if (m.method === 'thread/start') {
+        codexObs.toolNames = (m.params.dynamicTools ?? []).map(x => x.name);
+        codexObs.instructions = m.params.developerInstructions ?? '';
+        return send({ id: m.id, result: { thread: { id: threadId }, model: 'gpt-5.4' } });
+      }
+      if (m.method === 'turn/start') {
+        send({ id: m.id, result: { turn: { id: turnId } } });
+        send({ id: 'call-plug-1', method: 'item/tool/call', params: { threadId, turnId, callId: 'call-plug-1', tool: 'plug_my-browser__click_button', arguments: { label: 'Login' } } });
+        return;
+      }
+      if (m.id === 'call-plug-1') {
+        codexObs.callRes = m.result;
+        send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'msg-1', type: 'agentMessage', text: 'Clicked via plugin.' } } });
+        send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+      }
+    });
+  });
+  await new Promise(resolve => codexServer.listen(codexSocket, resolve));
+  t.after(() => codexServer.close());
+
+  // Mock Antigravity ACP server
+  const agyObs = { toolNames: [], systemAppend: '', callRes: null };
+  const agySocket = join(dir, 'agy.sock');
+  const agyServer = createNetServer(sock => {
+    const rl = createInterface({ input: sock });
+    const send = obj => sock.write(JSON.stringify(obj) + '\n');
+    let mcpInfo = null;
+    rl.on('line', async line => {
+      const m = JSON.parse(line);
+      if (m.method === 'initialize') return send({ id: m.id, result: { protocolVersion: 1 } });
+      if (m.method === 'session/new') {
+        mcpInfo = m.params.mcpServers?.[0];
+        agyObs.systemAppend = m.params?._meta?.antigravity?.systemPrompt?.append ?? '';
+        return send({ id: m.id, result: { sessionId: 'agy-sess-1', models: { currentModelId: 'gemini-4-neon-high', availableModels: [{ modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }] } } });
+      }
+      if (m.method === 'session/set_model') return send({ id: m.id, result: {} });
+      if (m.method === 'session/prompt') {
+        const socketPath = mcpInfo.env.find(e => e.name === 'ANYWHERE_MCP_SOCKET').value;
+        const mcpTok = mcpInfo.env.find(e => e.name === 'ANYWHERE_MCP_TOKEN').value;
+        const postMcp = payload => new Promise((resolve, reject) => {
+          const raw = JSON.stringify(payload);
+          const req = http.request({
+            socketPath, path: '/mcp', method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(raw), Authorization: 'Bearer ' + mcpTok },
+          }, res => {
+            const chunks = [];
+            res.on('data', c => chunks.push(c));
+            res.on('end', () => resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))));
+          });
+          req.on('error', reject);
+          req.end(raw);
+        });
+        const listRes = await postMcp({ method: 'tools/list', params: {} });
+        agyObs.toolNames = (listRes.result?.tools ?? []).map(x => x.name);
+        const callRes = await postMcp({ method: 'tools/call', params: { name: 'plug_my-browser__get_page_info', arguments: { tab: 'inbox' } } });
+        agyObs.callRes = callRes.result;
+        send({ method: 'session/update', params: { sessionId: 'agy-sess-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Read inbox via plugin.' } } } });
+        return send({ id: m.id, result: { stopReason: 'end_turn' } });
+      }
+    });
+  });
+  await new Promise(resolve => agyServer.listen(agySocket, resolve));
+  t.after(() => agyServer.close());
+
+  process.env.DATA_DIR = authDir;
+  const { createUser } = await import('../account-devices/auth.mjs');
+  const { startServer } = await import('../account-devices/host.mjs');
+  createUser('tester', 'correct-horse-battery', true);
+
+  const server = await startServer({
+    host: '127.0.0.1',
+    port: 0,
+    stateDir: hostState,
+    key: keyPath,
+    cert: certPath,
+    codexSocket,
+    antigravitySocket: agySocket,
+    launchLimiterOptions: { minDelayMs: 0, maxDelayMs: 0 },
+  });
+  t.after(() => server.close());
+
+  let client = null;
+  const pluginManager = new PluginManager({
+    stateDir: clientState,
+    onChange: () => client?.notifyWorkspaceChanged(),
+  });
+  t.after(() => pluginManager.close());
+  const ws = linuxWorkspace({ pluginManager });
+  client = new DeviceClient(
+    { name: 'Test Linux', url: `https://127.0.0.1:${server.port}`, ca: certPath, stateDir: clientState, projects: [{ label: 'proj', path: projectDir }] },
+    { ...ws, pluginManager },
+  );
+  t.after(() => client.suspend());
+
+  await client.control('login', { username: 'tester', password: 'correct-horse-battery' });
+  let st = await client.control('state');
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline && !st.projects?.[0]?.ready) {
+    await new Promise(r => setTimeout(r, 80));
+    st = await client.control('state');
+  }
+  const wsId = st.projects[0].id;
+  await client.control('permission', { workspaceId: wsId, mode: 'read' });
+
+  // Install & enable local plugin via client IPC (just like UI does!)
+  await client.control('pluginsSave', {
+    plugin: {
+      id: 'my-browser',
+      name: 'My Real Chrome',
+      category: 'browser',
+      transport: 'stdio',
+      command: process.execPath,
+      args: [fakeScript],
+      env: { FAKE_SECRET: 'live-cookie-ok' },
+      enabled: false,
+    },
+  });
+  const enabledRes = await client.control('pluginsSetEnabled', { pluginId: 'my-browser', enabled: true });
+  assert.equal(enabledRes.ok, true);
+
+  // Wait for broker to sync updated sandbox with pluginTools
+  await new Promise(r => setTimeout(r, 350));
+
+  // 1) Codex turn
+  const sCodex = await client.control('create', { workspaceId: wsId, requestId: randomUUID(), title: 'Codex plugin', options: { agent: 'codex' } });
+  await client.control('send', { sessionId: sCodex.id, requestId: randomUUID(), text: 'Click login button' });
+  const end1 = Date.now() + 8000;
+  while (Date.now() < end1) {
+    const h = await client.control('history', { sessionId: sCodex.id, afterSeq: 0 });
+    if (h.events.some(e => e.event.type === 'assistant_text')) break;
+    await new Promise(r => setTimeout(r, 60));
+  }
+  assert.ok(codexObs.toolNames.includes('plug_my-browser__click_button'));
+  assert.match(codexObs.instructions, /My Real Chrome/);
+  assert.equal(codexObs.callRes?.success, true);
+  assert.ok(codexObs.callRes.contentItems.some(c => c.type === 'inputImage'));
+  assert.ok(codexObs.callRes.contentItems.some(c => c.type === 'inputText' && c.text.includes('Clicked Login')));
+
+  // 2) Antigravity turn
+  const sAgy = await client.control('create', { workspaceId: wsId, requestId: randomUUID(), title: 'Agy plugin', options: { agent: 'antigravity' } });
+  await client.control('send', { sessionId: sAgy.id, requestId: randomUUID(), text: 'Inspect inbox tab' });
+  const end2 = Date.now() + 8000;
+  while (Date.now() < end2) {
+    const h = await client.control('history', { sessionId: sAgy.id, afterSeq: 0 });
+    if (h.events.some(e => e.event.type === 'assistant_text')) break;
+    await new Promise(r => setTimeout(r, 60));
+  }
+  assert.ok(agyObs.toolNames.includes('plug_my-browser__get_page_info'));
+  assert.match(agyObs.systemAppend, /My Real Chrome/);
+  assert.equal(agyObs.callRes?.isError, false);
+  assert.match(agyObs.callRes.content[0].text, /Tab=inbox ENV=live-cookie-ok/);
+});

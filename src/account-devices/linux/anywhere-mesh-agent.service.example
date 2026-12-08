@@ -1,8 +1,8 @@
-# AnywhereMesh Linux Headless Agent systemd user service template.
+# Telra Linux Headless Agent systemd user service template.
 #
 # Setup:
 #   1. Sign in once interactively so credentials are saved under ~/.anywhere-mesh/linux-agent:
-#        anywhere-mesh-agent --project /path/to/your/repo --mode execute
+#        telra-agent --project /path/to/your/repo --mode execute
 #      Wait for "ONLINE & READY", then press Ctrl+C.
 #   2. Copy this template and edit --project / --mode as needed:
 #        mkdir -p ~/.config/systemd/user
@@ -12,13 +12,13 @@
 #        journalctl --user -u anywhere-mesh-agent.service -f
 
 [Unit]
-Description=AnywhereMesh Linux Device Agent
+Description=Telra Linux Device Agent
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/anywhere-mesh-agent --project %h/workspace --mode execute
+ExecStart=%h/.local/bin/telra-agent --project %h/workspace --mode execute
 Restart=on-failure
 RestartSec=5
 

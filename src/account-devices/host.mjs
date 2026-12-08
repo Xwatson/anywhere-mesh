@@ -160,12 +160,14 @@ export async function startServer(config) {
       const broker = projects.get(p.id)?.broker;
       const unknownOps = broker?.workspaceStatus?.unknownOperations ?? [];
       const browser = broker?.workspaceStatus?.sandbox?.browser ?? null;
+      const plugins = broker?.workspaceStatus?.sandbox?.plugins ?? null;
       return {
         id: p.id, label: p.label, deviceId: p.deviceId,
         ready: online.has(p.deviceId) && broker?.phase === 'ready',
         mode: broker?.grant.mode ?? 'revoked',
         unknownCount: unknownOps.length,
         ...(browser ? { browser } : {}),
+        ...(plugins ? { plugins } : {}),
         ...(p.deviceId === thisDevice ? { localId: p.localId } : {}),
       };
     });
@@ -268,12 +270,15 @@ export async function startServer(config) {
     ['/', ['index.html', 'text/html']],
     ['/app.js', ['app.js', 'text/javascript']],
     ['/thread.js', ['thread.js', 'text/javascript']],
+    ['/rich-render.js', ['rich-render.js', 'text/javascript']],
     ['/session-cache.js', ['session-cache.js', 'text/javascript']],
     ['/style.css', ['style.css', 'text/css']],
     ['/manifest.webmanifest', ['manifest.webmanifest', 'application/manifest+json']],
     ['/sw.js', ['sw.js', 'text/javascript']],
+    ['/icon.svg', ['icon.svg', 'image/svg+xml']],
     ['/icon-192.png', ['icon-192.png', 'image/png']],
     ['/icon-512.png', ['icon-512.png', 'image/png']],
+    ['/favicon.ico', ['icon-192.png', 'image/png']],
     ['/apple-touch-icon.png', ['icon-192.png', 'image/png']],
   ]);
   const uiVersion = (() => {
@@ -368,7 +373,7 @@ export async function startServer(config) {
     const url = new URL(req.url, 'https://local.invalid'), path = url.pathname;
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+    res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' data: blob: https:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
     if (req.headers.origin && req.headers.origin !== 'https://' + req.headers.host) throw Error('FORBIDDEN');
     const bindOptionalUser = () => {
       try {
@@ -635,8 +640,37 @@ export async function startServer(config) {
         'Content-Length': bytes.length,
         'Cache-Control': 'private, max-age=300',
         'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(att.name)}`,
+        'X-Content-Type-Options': 'nosniff',
+        ...(att.mime === 'image/svg+xml' ? { 'Content-Security-Policy': "default-src 'none'; sandbox" } : {}),
       });
       res.end(bytes); return;
+    }
+    const wsImgGet = path.match(/^\/api\/sessions\/([a-f0-9-]{36})\/workspace-image$/);
+    if (wsImgGet && req.method === 'GET') {
+      const s = host.session(wsImgGet[1]);
+      if (!online.has(s.deviceId)) throw Error('DEVICE_OFFLINE');
+      const relPath = url.searchParams.get('path') ?? '';
+      const img = await host.readWorkspaceImage(s.id, relPath);
+      res.writeHead(200, {
+        'Content-Type': img.mime,
+        'Content-Length': img.bytes.length,
+        'Cache-Control': 'private, max-age=120',
+        'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(img.name)}`,
+        'X-Content-Type-Options': 'nosniff',
+        ...(img.mime === 'image/svg+xml' ? { 'Content-Security-Policy': "default-src 'none'; sandbox" } : {}),
+      });
+      res.end(img.bytes); return;
+    }
+    const queueDel = path.match(/^\/api\/sessions\/([a-f0-9-]{36})\/queue\/([a-f0-9-]{36})$/);
+    if (req.method === 'DELETE' && queueDel) {
+      const s = host.session(queueDel[1]);
+      json(res, 200, host.removePendingMessage(s.id, queueDel[2])); return;
+    }
+    const queueFlush = path.match(/^\/api\/sessions\/([a-f0-9-]{36})\/queue\/flush$/);
+    if (req.method === 'POST' && queueFlush) {
+      const s = host.session(queueFlush[1]);
+      if (!online.has(s.deviceId)) throw Error('DEVICE_OFFLINE');
+      json(res, 200, await host.flushPendingMessages(s.id)); return;
     }
     const match = path.match(/^\/api\/sessions\/([a-f0-9-]{36})\/(events|messages|stop|stream|attachments|compact|answer)$/);
     if (!match) throw Error('NOT_FOUND');
@@ -716,8 +750,12 @@ export async function startServer(config) {
       json(res, 200, await host.saveAttachment(s.id, { name, mime, bytes })); return;
     }
     if (req.method === 'POST' && match[2] === 'messages') {
-      const b = await body(req); fields(b, ['requestId', 'text'], ['attachments']);
-      const prior = host.store.request(b.requestId, { kind: 'send', sessionId: s.id, text: b.text, ...(b.attachments?.length ? { attachments: b.attachments } : {}) });
+      const b = await body(req); fields(b, ['requestId', 'text'], ['attachments', 'localFiles']);
+      const prior = host.store.request(b.requestId, {
+        kind: 'send', sessionId: s.id, text: b.text,
+        ...(b.attachments?.length ? { attachments: b.attachments } : {}),
+        ...(b.localFiles?.length ? { localFiles: b.localFiles } : {}),
+      });
       if (!prior && !online.has(s.deviceId)) throw Error('DEVICE_OFFLINE');
       json(res, 200, prior ?? await host.send(s.id, b)); return;
     }
@@ -746,7 +784,7 @@ export async function startServer(config) {
         LOGIN_THROTTLED: 429, PASSWORD_THROTTLED: 429, INVALID_FIELDS: 400, INVALID_ID: 400, INVALID_TEXT: 400, INVALID_USERNAME: 400,
         INVALID_MEMORY_SCOPE: 400, MEMORY_TOO_LARGE: 400, MEMORY_LIMIT_REACHED: 409, MEMORY_STORAGE_LIMIT: 409,
         QUESTION_NOT_FOUND: 404, QUESTION_ALREADY_ANSWERED: 409, QUESTION_EXPIRED: 409, INVALID_ANSWER: 400,
-        INVALID_ATTACHMENT: 400, BODY_LIMIT: 413, USERNAME_TAKEN: 409, LAST_ADMIN_PROTECTED: 400, CANNOT_DELETE_SELF: 400, DEVICE_BUSY: 409,
+        INVALID_ATTACHMENT: 400, BODY_LIMIT: 413, QUEUE_LIMIT: 409, QUEUE_ITEM_NOT_FOUND: 404, USERNAME_TAKEN: 409, LAST_ADMIN_PROTECTED: 400, CANNOT_DELETE_SELF: 400, DEVICE_BUSY: 409,
         INCORRECT_CURRENT_PASSWORD: 400, INVALID_NEW_PASSWORD: 400, PASSWORD_UNCHANGED: 400 }[message] ?? 409;
       if (!res.headersSent) json(res, status, { error: /^[A-Z0-9_]+$/.test(message) ? message : 'REQUEST_FAILED' });
     });

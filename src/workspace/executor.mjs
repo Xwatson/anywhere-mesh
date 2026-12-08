@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { exact, string, integer, hash, canonical, validateScope, TERMINAL, fail } from '../execution/protocol.mjs';
 import { assertIdentity } from '../execution/grants.mjs';
-import { normalize, listTools, CATALOG, allowed } from './catalog.mjs';
+import { normalize, listTools, CATALOG, allowed, findToolSpec, isPluginToolName } from './catalog.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 export class WorkspaceExecutor {
@@ -27,13 +27,21 @@ export class WorkspaceExecutor {
   // never registered as a model-callable tool or derived from an MCP request ID.
   async issue(callId, toolName, args, { expiresAt } = {}) {
     const requestedExpiry = expiresAt;
-    const normalized = normalize(toolName, args), key = this.key(callId), inputHash = hash({ toolName, normalized });
+    const key = this.key(callId);
     let record = this.journal.get('calls', key);
+    let info = null;
+    if (!record || isPluginToolName(toolName)) {
+      info = await this.control('workspace'); assertIdentity(info.grant, this.binding);
+    }
+    const sandboxForNorm = info?.sandbox ?? (record?.params?.args?.tool === 'plugin_invoke'
+      ? { pluginTools: [{ name: toolName, pluginId: record.params.args.arguments.pluginId, toolName: record.params.args.arguments.toolName }] }
+      : undefined);
+    const normalized = normalize(toolName, args, sandboxForNorm), inputHash = hash({ toolName, normalized });
     if (record && (record.inputHash !== inputHash || (expiresAt !== undefined && record.params.expiresAt !== expiresAt))) fail('TOOL_CALL_CONFLICT');
     if (!record) {
-      const info = await this.control('workspace'); assertIdentity(info.grant, this.binding);
       if (info.grant.grantVersion !== this.binding.grantVersion) fail('GRANT_CHANGED');
-      if (!allowed(CATALOG.find(t => t.name === toolName), info.grant, info.sandbox?.supportedTools, info.sandbox)) fail('CAPABILITY_DENIED');
+      const spec = findToolSpec(toolName, info.sandbox);
+      if (!allowed(spec, info.grant, info.sandbox?.supportedTools, info.sandbox)) fail('CAPABILITY_DENIED');
       if (!info.confirmed) fail('DEVICE_RECOVERING');
       expiresAt ??= Date.now() + 120000; integer(expiresAt, 1, Number.MAX_SAFE_INTEGER);
       if (expiresAt <= Date.now() || expiresAt > Date.now() + 120000) fail('INVALID_DEADLINE');
@@ -108,7 +116,10 @@ export class WorkspaceExecutor {
     const ref = this.journal.get('tokens', hash(ticket)) ?? fail('CALL_TICKET_REQUIRED');
     const record = this.journal.get('calls', ref.key);
     if (canonical(record.binding) !== canonical(this.binding)) fail('CALL_TICKET_SCOPE_DENIED');
-    if (record.inputHash !== hash({ toolName, normalized: normalize(toolName, args) })) fail('CALL_TICKET_MISMATCH');
+    const sandboxForNorm = record?.params?.args?.tool === 'plugin_invoke'
+      ? { pluginTools: [{ name: toolName, pluginId: record.params.args.arguments.pluginId, toolName: record.params.args.arguments.toolName }] }
+      : undefined;
+    if (record.inputHash !== hash({ toolName, normalized: normalize(toolName, args, sandboxForNorm) })) fail('CALL_TICKET_MISMATCH');
     if (!record.operationId) fail('TICKET_NOT_READY');
     // MCP SDK also aborts request signals on transport disconnect. That only
     // stops waiting here; task cancellation requires the explicit durable API.

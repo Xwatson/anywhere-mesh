@@ -11,8 +11,8 @@ const file = (tool, args) => ({ kind: 'dc.tool', cwdRelative: '.', args: { tool,
 
 const browserTarget = {
   type: 'string',
-  enum: ['builtin', 'daily'],
-  description: 'Browser target: "builtin" (isolated Electron dev browser) or "daily" (user daily Chrome/Edge takeover, if enabled). Defaults to "builtin" when available.',
+  enum: ['builtin'],
+  description: 'Browser target: "builtin" (isolated built-in dev browser inside the desktop client). Defaults to "builtin".',
 };
 const tabIdProp = { type: 'string', minLength: 1, maxLength: 128, description: 'Optional tab ID from browser_tabs; defaults to the active tab.' };
 const selectorProp = { type: 'string', minLength: 1, maxLength: 512, description: 'CSS selector fallback if ref is not provided.' };
@@ -73,11 +73,11 @@ const PROCESS_DEFINITIONS = [
 ];
 
 const BROWSER_DEFINITIONS = [
-  ['browser_status', 'Inspect enabled browser targets on the remote device (builtin Electron dev browser and/or daily browser takeover), active tabs, and current URLs.', 'browser_read',
+  ['browser_status', 'Inspect the built-in isolated dev browser on the remote device, active tabs, and current URLs.', 'browser_read',
     {}, [],
     () => file('browser_status', {}),
     { domain: 'browser', optIn: true, mutates: false, browserAccess: 'read' }],
-  ['browser_tabs', 'List open tabs for an enabled browser target ("builtin" or "daily").', 'browser_read',
+  ['browser_tabs', 'List open tabs in the built-in dev browser.', 'browser_read',
     { target: browserTarget }, [],
     a => file('browser_tabs', { ...(a.target !== undefined ? { target: a.target } : {}) }),
     { domain: 'browser', optIn: true, mutates: false, browserAccess: 'read' }],
@@ -155,42 +155,118 @@ export const LIFECYCLE = [
   { name: 'workspace_task_cancel', description: 'Request cancellation; cancelling is pending until the device confirms termination.', inputSchema: schema({ operationId: { type: 'string', maxLength: 128 } }, ['operationId']) },
 ];
 
+export function isPluginToolName(name) {
+  return typeof name === 'string' && name.startsWith('plug_') && name.includes('__') && /^[a-zA-Z0-9_-]{1,64}$/.test(name);
+}
+
+export function findPluginTool(name, sandbox) {
+  if (!isPluginToolName(name) || !Array.isArray(sandbox?.pluginTools)) return null;
+  const hit = sandbox.pluginTools.find(t => t && t.name === name && typeof t.pluginId === 'string' && typeof t.toolName === 'string');
+  if (!hit) return null;
+  const readOnly = Boolean(hit.annotations?.readOnlyHint);
+  return {
+    name: hit.name,
+    description: String(hit.description || `Plugin tool ${hit.toolName}`),
+    domain: 'plugin',
+    pluginId: hit.pluginId,
+    pluginName: hit.pluginName || hit.pluginId,
+    pluginCategory: hit.pluginCategory || 'general',
+    toolName: hit.toolName,
+    mutates: !readOnly,
+    inputSchema: (hit.inputSchema && typeof hit.inputSchema === 'object' && !Array.isArray(hit.inputSchema))
+      ? hit.inputSchema
+      : { type: 'object', properties: {} },
+    annotations: {
+      readOnlyHint: readOnly,
+      destructiveHint: !readOnly,
+      openWorldHint: true,
+    },
+    translate: a => file('plugin_invoke', {
+      pluginId: hit.pluginId,
+      toolName: hit.toolName,
+      arguments: (a && typeof a === 'object' && !Array.isArray(a)) ? a : {},
+    }),
+  };
+}
+
+export function findToolSpec(name, sandbox) {
+  return CATALOG.find(t => t.name === name) ?? findPluginTool(name, sandbox) ?? null;
+}
+
+export function listPluginTools(grant, executable = true, sandbox) {
+  if (!executable || !grant || grant.revoked || !grant.capabilities?.includes('dc.tool')) return [];
+  if (!Array.isArray(sandbox?.pluginTools) || !sandbox.pluginTools.length) return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of sandbox.pluginTools) {
+    if (!raw || !isPluginToolName(raw.name) || seen.has(raw.name)) continue;
+    const spec = findPluginTool(raw.name, { pluginTools: [raw] });
+    if (!spec) continue;
+    seen.add(spec.name);
+    out.push({
+      name: spec.name,
+      description: spec.description,
+      inputSchema: spec.inputSchema,
+      annotations: spec.annotations,
+      domain: 'plugin',
+      pluginId: spec.pluginId,
+      pluginName: spec.pluginName,
+      pluginCategory: spec.pluginCategory,
+      toolName: spec.toolName,
+    });
+  }
+  return out;
+}
+
 export function enabledBrowserTargets(sandbox) {
   const b = sandbox?.browser;
   if (!b || typeof b !== 'object') return [];
-  const targets = [];
-  if (b.builtin?.enabled) targets.push('builtin');
-  if (b.daily?.enabled) targets.push('daily');
-  return targets;
+  return b.builtin?.enabled ? ['builtin'] : [];
 }
 
 export function browserCanWrite(sandbox) {
-  const b = sandbox?.browser;
-  if (!b || typeof b !== 'object') return false;
-  return Boolean(b.builtin?.enabled || (b.daily?.enabled && b.daily.access !== 'read'));
+  return Boolean(sandbox?.browser?.builtin?.enabled);
 }
 
 export function browserInstructions(sandbox) {
-  const b = sandbox?.browser;
-  if (!b || (!b.builtin?.enabled && !b.daily?.enabled)) return '';
-  const parts = [];
-  if (b.builtin?.enabled) {
-    parts.push('target="builtin" controls the isolated built-in dev browser inside the desktop client (ideal for localhost/frontend testing and visual inspection)');
-  }
-  if (b.daily?.enabled) {
-    const access = b.daily.access === 'read' ? 'read-only (snapshot/screenshot/logs only)' : 'full interactive control';
-    parts.push(`target="daily" controls the user's daily browser (${access}; be mindful of logged-in sessions and avoid destructive actions without user intent)`);
-  }
-  return `Browser control is enabled on the remote device: ${parts.join('; ')}. Prefer browser_snapshot before browser_click/browser_type so you can target stable refs (e.g. e12), and use browser_screenshot to visually inspect pages.`;
+  if (!sandbox?.browser?.builtin?.enabled) return '';
+  return 'Built-in dev browser is enabled on the remote device: target="builtin" controls the isolated Chromium preview panel inside the desktop client (ideal for localhost/frontend testing and visual inspection). Prefer browser_snapshot before browser_click/browser_type so you can target stable refs (e.g. e12), and use browser_screenshot to visually inspect pages.';
 }
 
-export function normalize(name, args) {
-  const tool = CATALOG.find(t => t.name === name) ?? fail('TOOL_NOT_FOUND');
-  exact(args, Object.keys(tool.inputSchema.properties));
-  for (const key of tool.inputSchema.required) if (!Object.hasOwn(args, key)) fail('MISSING_ARGUMENT');
-  const request = tool.translate(args);
-  // Validate shape independently of current permission so an old ticket can
-  // still retrieve its recorded result after a local permission change.
+export function pluginInstructions(sandbox) {
+  const active = Array.isArray(sandbox?.plugins?.active)
+    ? sandbox.plugins.active.filter(p => p && p.status === 'ready' && p.toolCount > 0)
+    : [];
+  if (!active.length) return '';
+  const summary = active.map(p => {
+    const cat = p.category === 'browser' ? 'browser plugin' : p.category === 'computer-use' ? 'computer-use GUI plugin' : 'MCP plugin';
+    const ro = p.access === 'read' ? ', read-only' : '';
+    return `${p.name} (id=${p.id}, ${cat}${ro}, ${p.toolCount} tools, prefix plug_${p.id}__)`;
+  }).join('; ');
+  const hasHighRisk = active.some(p => p.risk === 'high' || p.category === 'computer-use');
+  const hasBrowser = active.some(p => p.category === 'browser');
+  const cautions = [];
+  if (hasBrowser) cautions.push('Browser plugins may access the user\'s real logged-in browser tabs—avoid destructive actions (purchases, deletions, posting, credential changes) without explicit user intent.');
+  if (hasHighRisk) cautions.push('Computer-use plugins directly control the user\'s live desktop mouse/keyboard—act carefully, verify screen state via screenshots/accessibility snapshots, and never alter security or Telra settings without user confirmation.');
+  return `User-installed local MCP plugins are enabled on the remote device: ${summary}.${cautions.length ? ' ' + cautions.join(' ') : ''}`;
+}
+
+export function normalize(name, args, sandbox) {
+  const staticTool = CATALOG.find(t => t.name === name);
+  if (staticTool) {
+    exact(args, Object.keys(staticTool.inputSchema.properties));
+    for (const key of staticTool.inputSchema.required) if (!Object.hasOwn(args, key)) fail('MISSING_ARGUMENT');
+    const request = staticTool.translate(args);
+    // Validate shape independently of current permission so an old ticket can
+    // still retrieve its recorded result after a local permission change.
+    validate(request, { capabilities: ['dc.tool', 'dc.search', 'dc.run', 'workspace.exec', 'workspace.write'] });
+    if (Buffer.byteLength(JSON.stringify(request)) > 262144) fail('REQUEST_TOO_LARGE');
+    return request;
+  }
+  const pluginTool = findPluginTool(name, sandbox);
+  if (!pluginTool) fail('TOOL_NOT_FOUND');
+  if (!args || typeof args !== 'object' || Array.isArray(args)) fail('INVALID_FIELDS');
+  const request = pluginTool.translate(args);
   validate(request, { capabilities: ['dc.tool', 'dc.search', 'dc.run', 'workspace.exec', 'workspace.write'] });
   if (Buffer.byteLength(JSON.stringify(request)) > 262144) fail('REQUEST_TOO_LARGE');
   return request;
@@ -198,6 +274,10 @@ export function normalize(name, args) {
 
 export function allowed(tool, grant, supportedTools, sandbox) {
   if (!tool || grant.revoked) return false;
+  if (tool.domain === 'plugin') {
+    if (!grant.capabilities.includes('dc.tool')) return false;
+    return Boolean(findPluginTool(tool.name, sandbox));
+  }
   if (tool.optIn) {
     if (!(Array.isArray(supportedTools) && supportedTools.includes(tool.name))) return false;
   } else if (supportedTools !== undefined && !(Array.isArray(supportedTools) && supportedTools.includes(tool.name))) {
@@ -230,10 +310,10 @@ export function workspaceRunDescription(sandbox) {
   }
   const timeoutSec = Number.isFinite(sandbox?.timeoutMs) && sandbox.timeoutMs > 0 ? Math.round(sandbox.timeoutMs / 1000) : 120;
   if (sandbox?.platform === 'win32' || sandbox?.shell === 'cmd.exe') {
-    return `Run a finite Windows cmd.exe command directly on the remote device as the current user (cwd defaults to the workspace root; full network and local toolchain access; ${timeoutSec}s timeout). Do not kill or restart the AnywhereMesh process hosting this session.`;
+    return `Run a finite Windows cmd.exe command directly on the remote device as the current user (cwd defaults to the workspace root; full network and local toolchain access; ${timeoutSec}s timeout). Do not kill or restart the Telra process hosting this session.`;
   }
   if (sandbox?.platform === 'linux' || sandbox?.shell === '/bin/bash') {
-    return `Run a finite /bin/bash -lc command directly on the remote Linux device as the current user (cwd defaults to the workspace root; full network and local toolchain access; ${timeoutSec}s timeout). Do not kill or restart the AnywhereMesh process hosting this session.`;
+    return `Run a finite /bin/bash -lc command directly on the remote Linux device as the current user (cwd defaults to the workspace root; full network and local toolchain access; ${timeoutSec}s timeout). Do not kill or restart the Telra process hosting this session.`;
   }
   return 'Run a finite shell command on the bound workspace device (cwd defaults to the workspace root) and wait for completion.';
 }
@@ -241,18 +321,14 @@ export function workspaceRunDescription(sandbox) {
 function adaptBrowserSchema(tool, sandbox) {
   const targets = enabledBrowserTargets(sandbox);
   if (!targets.length || !tool.inputSchema?.properties?.target) return tool.inputSchema;
-  const writeOnlyTargets = tool.browserAccess === 'write'
-    ? targets.filter(t => t === 'builtin' || (t === 'daily' && sandbox.browser.daily?.access !== 'read'))
-    : targets;
-  const enumVals = writeOnlyTargets.length ? writeOnlyTargets : targets;
   return {
     ...tool.inputSchema,
     properties: {
       ...tool.inputSchema.properties,
       target: {
         ...tool.inputSchema.properties.target,
-        enum: enumVals,
-        default: enumVals[0],
+        enum: targets,
+        default: targets[0],
       },
     },
   };
@@ -261,7 +337,7 @@ function adaptBrowserSchema(tool, sandbox) {
 export function listTools(grant, executable = true, supportedTools, sandbox) {
   const runDesc = sandbox ? workspaceRunDescription(sandbox) : null;
   const offline = sandbox ? isOfflineSandbox(sandbox) : true;
-  return [...CATALOG.filter(t => executable && allowed(t, grant, supportedTools, sandbox)).map(({ translate, permission, domain, optIn, mutates, browserAccess, ...t }) => ({
+  const staticTools = CATALOG.filter(t => executable && allowed(t, grant, supportedTools, sandbox)).map(({ translate, permission, domain, optIn, mutates, browserAccess, ...t }) => ({
     ...t,
     ...(t.name === 'workspace_run' && runDesc ? { description: runDesc } : {}),
     ...(domain === 'browser' && sandbox?.browser ? { inputSchema: adaptBrowserSchema({ ...t, browserAccess }, sandbox) } : {}),
@@ -270,5 +346,7 @@ export function listTools(grant, executable = true, supportedTools, sandbox) {
       destructiveHint: mutates,
       openWorldHint: (permission === 'execute' && !offline) || domain === 'browser',
     },
-  })), ...LIFECYCLE];
+  }));
+  const pluginTools = listPluginTools(grant, executable, sandbox).map(({ domain: _d, pluginId: _pid, pluginName: _pn, pluginCategory: _pc, toolName: _tn, ...t }) => t);
+  return [...staticTools, ...pluginTools, ...LIFECYCLE];
 }

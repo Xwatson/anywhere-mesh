@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# AnywhereMesh Linux Headless Device Agent launcher.
-# Works both from a source checkout and from an installed AnywhereMesh Linux package.
+# Telra Linux Headless Device Agent launcher.
+# Works both from a source checkout and from an installed Telra Linux package.
 #
 # Usage:
-#   anywhere-mesh-agent --url https://mesh.example.com --project /path/to/repo [--label my-repo] [--mode read|edit|execute]
-#   anywhere-mesh-agent --check-update
-#   anywhere-mesh-agent --update
-#   anywhere-mesh-agent --logout
+#   telra-agent --url https://agent.example.com --project /path/to/repo [--label my-repo] [--mode read|edit|execute]
+#   telra-agent --check-update
+#   telra-agent --update
+#   telra-agent --logout
 #
 # Environment overrides:
-#   ANYWHERE_MESH_URL       Server URL (e.g. https://mesh.example.com; saved after first sign-in)
+#   ANYWHERE_MESH_URL       Server URL (e.g. https://agent.example.com; saved after first sign-in)
 #   ANYWHERE_MESH_CA        Deployment CA certificate path
 #   ANYWHERE_MESH_EASYTIER  Path to easytier-core binary
 #   ANYWHERE_MESH_NODE      Path to Node.js 24+ binary
@@ -93,9 +93,9 @@ ARGS=("$AGENT_JS")
 ARGS+=("$@")
 
 if [[ ! -f "$STATE_DIR/login.json" && "$HAS_USER" -eq 0 && -t 0 ]]; then
-  echo "=== AnywhereMesh Linux Agent First-Time Sign-In ==="
+  echo "=== Telra Linux Agent First-Time Sign-In ==="
   if [[ "$HAS_URL" -eq 0 && -z "${ANYWHERE_MESH_URL:-}" && ! -f "$STATE_DIR/server.json" ]]; then
-    read -r -p "Server URL (e.g. https://mesh.example.com): " MESH_URL
+    read -r -p "Server URL (e.g. https://agent.example.com): " MESH_URL
     ARGS+=(--url "$MESH_URL")
   fi
   read -r -p "Username: " MESH_USER

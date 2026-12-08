@@ -3,7 +3,7 @@ import { MEMORY_TOOL_NAMES } from './memory.mjs';
 
 const TOOL_BY_NAME = new Map(CATALOG.map(tool => [tool.name, tool]));
 
-export const LOCAL_TOOL_NAMES = new Set(['session_read_attachment', ...MEMORY_TOOL_NAMES]);
+export const LOCAL_TOOL_NAMES = new Set(['session_read_attachment', 'session_show_image', ...MEMORY_TOOL_NAMES]);
 
 export const DEFAULT_TOOL_BUDGET = Object.freeze({
   maxTotalCalls: 240,
@@ -158,6 +158,7 @@ export function boundEventInput(args, maxBytes = 16384) {
 export class TurnToolGuard {
   constructor(policyOrOverrides = {}, initialCalls = []) {
     this.policy = resolveToolBudget(policyOrOverrides);
+    this.readOnlyTools = new Set();
     this.workspaceTotal = 0;
     this.workspaceMutations = 0;
     this.localTotal = 0;
@@ -176,6 +177,15 @@ export class TurnToolGuard {
         this.recordWorkspaceOutcome(eff, call.inputHash ?? '', Boolean(call.ok));
       }
     }
+  }
+
+  setReadOnlyTools(names = []) {
+    this.readOnlyTools = new Set(names);
+  }
+
+  isToolMutating(toolName) {
+    if (this.readOnlyTools.has(toolName)) return false;
+    return isMutationTool(toolName);
   }
 
   markNoticeEmitted(code) {
@@ -232,7 +242,7 @@ export class TurnToolGuard {
         },
       };
     }
-    if (isMutationTool(effectiveTool) && this.workspaceMutations >= this.policy.maxMutationCalls) {
+    if (this.isToolMutating(effectiveTool) && this.workspaceMutations >= this.policy.maxMutationCalls) {
       const remainingReads = Math.max(0, this.policy.maxTotalCalls - this.workspaceTotal);
       return {
         allowed: false,
@@ -270,7 +280,7 @@ export class TurnToolGuard {
 
   recordWorkspaceDispatched(effectiveTool) {
     this.workspaceTotal += 1;
-    if (isMutationTool(effectiveTool)) this.workspaceMutations += 1;
+    if (this.isToolMutating(effectiveTool)) this.workspaceMutations += 1;
   }
 
   recordWorkspaceOutcome(effectiveTool, inputHash, ok) {
@@ -313,24 +323,24 @@ export class TurnToolGuard {
     const remTotal = Math.max(0, this.policy.maxTotalCalls - this.workspaceTotal);
     const remMut = Math.max(0, this.policy.maxMutationCalls - this.workspaceMutations);
     if (this.circuitBroken) {
-      return `[AnywhereMesh Notice] Consecutive tool failure limit reached (${this.consecutiveFailures}/${this.policy.maxConsecutiveFailures}). Further workspace calls will be blocked in this turn; summarize the blocker and next steps for the user.`;
+      return `[Telra Notice] Consecutive tool failure limit reached (${this.consecutiveFailures}/${this.policy.maxConsecutiveFailures}). Further workspace calls will be blocked in this turn; summarize the blocker and next steps for the user.`;
     }
     if (remTotal === 0) {
-      return `[AnywhereMesh Notice] Workspace tool budget exhausted for this turn (${this.workspaceTotal}/${this.policy.maxTotalCalls}). Do not call more workspace tools; summarize your progress and remaining work so the user can continue.`;
+      return `[Telra Notice] Workspace tool budget exhausted for this turn (${this.workspaceTotal}/${this.policy.maxTotalCalls}). Do not call more workspace tools; summarize your progress and remaining work so the user can continue.`;
     }
     if (this.policy.warnRemainingTotal > 0 && remTotal <= this.policy.warnRemainingTotal) {
-      return `[AnywhereMesh Budget] ${remTotal} workspace tool call${remTotal === 1 ? '' : 's'} remaining in this turn (${this.workspaceTotal}/${this.policy.maxTotalCalls}; write/run left: ${remMut}). Prioritize verification and wrap up cleanly.`;
+      return `[Telra Budget] ${remTotal} workspace tool call${remTotal === 1 ? '' : 's'} remaining in this turn (${this.workspaceTotal}/${this.policy.maxTotalCalls}; write/run left: ${remMut}). Prioritize verification and wrap up cleanly.`;
     }
-    if (isMutationTool(effectiveTool) && remMut === 0) {
-      return `[AnywhereMesh Notice] Write/execute tool budget exhausted for this turn (${this.workspaceMutations}/${this.policy.maxMutationCalls}). Read-only tools remain available (${remTotal} total left) for verification; summarize your changes so the user can continue.`;
+    if (this.isToolMutating(effectiveTool) && remMut === 0) {
+      return `[Telra Notice] Write/execute tool budget exhausted for this turn (${this.workspaceMutations}/${this.policy.maxMutationCalls}). Read-only tools remain available (${remTotal} total left) for verification; summarize your changes so the user can continue.`;
     }
-    if (isMutationTool(effectiveTool) && this.policy.warnRemainingMutations > 0 && remMut <= this.policy.warnRemainingMutations) {
-      return `[AnywhereMesh Budget] ${remMut} write/execute call${remMut === 1 ? '' : 's'} remaining in this turn (${this.workspaceMutations}/${this.policy.maxMutationCalls}; total left: ${remTotal}). Finish current edits and verify cleanly.`;
+    if (this.isToolMutating(effectiveTool) && this.policy.warnRemainingMutations > 0 && remMut <= this.policy.warnRemainingMutations) {
+      return `[Telra Budget] ${remMut} write/execute call${remMut === 1 ? '' : 's'} remaining in this turn (${this.workspaceMutations}/${this.policy.maxMutationCalls}; total left: ${remTotal}). Finish current edits and verify cleanly.`;
     }
     const failWarnAt = Math.max(3, this.policy.maxConsecutiveFailures - 2);
     if (this.policy.maxConsecutiveFailures >= 4 && this.consecutiveFailures >= failWarnAt) {
       const remFail = this.policy.maxConsecutiveFailures - this.consecutiveFailures;
-      return `[AnywhereMesh Notice] ${this.consecutiveFailures} consecutive workspace tool failures (${remFail} more before circuit breaker pauses this turn). Diagnose the underlying error before retrying.`;
+      return `[Telra Notice] ${this.consecutiveFailures} consecutive workspace tool failures (${remFail} more before circuit breaker pauses this turn). Diagnose the underlying error before retrying.`;
     }
     return null;
   }

@@ -1,15 +1,9 @@
 import http from 'node:http';
 import { fail } from '../execution/protocol.mjs';
-import { BROWSER_READ_TOOL_NAMES, BROWSER_TOOL_NAMES } from '../workspace/catalog.mjs';
+import { BROWSER_TOOL_NAMES } from '../workspace/catalog.mjs';
 import { buildAccessibilitySnapshot } from './accessibility.mjs';
-import { CdpSession, discoverDailyBrowser, findBrowserBinary, httpGetJson, launchDebugBrowser } from './cdp-client.mjs';
-import { ExternalBrowserMcp } from './external-mcp.mjs';
+import { CdpSession, findBrowserBinary, httpGetJson, launchDebugBrowser } from './cdp-client.mjs';
 import { BrowserSettingsStore } from './settings.mjs';
-
-const WRITE_TOOLS = new Set([
-  'browser_navigate', 'browser_click', 'browser_type', 'browser_press',
-  'browser_scroll', 'browser_eval', 'browser_tab_action',
-]);
 
 const MAX_IMAGE_BASE64_BYTES = 240000;
 const MAX_LOGS = 100;
@@ -139,9 +133,8 @@ class ElectronBuiltinBackend {
 }
 
 class CdpHttpBackend {
-  constructor({ kind, getEndpoint, stateDir = null, launchHeadless = false }) {
+  constructor({ kind, stateDir = null, launchHeadless = true }) {
     this.kind = kind;
-    this.getEndpoint = getEndpoint;
     this.stateDir = stateDir;
     this.launchHeadless = launchHeadless;
     this.httpEndpoint = null;
@@ -160,22 +153,15 @@ class CdpHttpBackend {
         this.httpEndpoint = null;
       }
     }
-    if (this.launchHeadless) {
-      const launched = await launchDebugBrowser({
-        stateDir: this.stateDir,
-        port: 0,
-        headless: true,
-        profileName: 'builtin-headless-profile',
-      });
-      this.httpEndpoint = launched.httpEndpoint;
-      this.browserName = launched.browser;
-      this.headlessProc = launched.child;
-      return this.httpEndpoint;
-    }
-    const found = await discoverDailyBrowser(this.getEndpoint(), { stateDir: this.stateDir });
-    if (!found.ok) fail('DAILY_BROWSER_NOT_CONNECTED');
-    this.httpEndpoint = found.httpEndpoint;
-    this.browserName = found.browser;
+    const launched = await launchDebugBrowser({
+      stateDir: this.stateDir,
+      port: 0,
+      headless: true,
+      profileName: 'builtin-headless-profile',
+    });
+    this.httpEndpoint = launched.httpEndpoint;
+    this.browserName = launched.browser;
+    this.headlessProc = launched.child;
     return this.httpEndpoint;
   }
 
@@ -315,9 +301,8 @@ class CdpHttpBackend {
   }
 
   async status() {
-    if (!this.httpEndpoint && !this.launchHeadless) {
-      const probe = await discoverDailyBrowser(this.getEndpoint(), { stateDir: this.stateDir });
-      return { connected: probe.ok, browser: probe.browser ?? null, tabCount: probe.tabs?.length ?? 0, endpoint: probe.httpEndpoint ?? null };
+    if (!this.httpEndpoint) {
+      return { connected: false, browser: null, tabCount: 0, endpoint: null };
     }
     try {
       const tabs = await this.listTabs();
@@ -349,32 +334,14 @@ export class BrowserManager {
       initial: initialSettings,
       onChange: (next, prev) => {
         if (prev?.builtin?.enabled && !next.builtin.enabled) void this.builtinBackend?.close();
-        if (prev?.daily?.enabled && !next.daily.enabled) {
-          void this.dailyCdpBackend.close();
-          this.externalMcp?.close();
-          this.externalMcp = null;
-        }
-        if (prev?.daily?.cdpUrl !== next.daily.cdpUrl || prev?.daily?.backend !== next.daily.backend) {
-          void this.dailyCdpBackend.close();
-          this.dailyCdpBackend.httpEndpoint = null;
-          this.externalMcp?.close();
-          this.externalMcp = null;
-        }
         this.onSettingsChange?.(next, prev);
       },
     });
     this.builtinBackend = this.hasElectronBuiltin
       ? new ElectronBuiltinBackend({ url: builtinBridgeUrl, token: builtinBridgeToken })
       : this.hasLocalChrome
-        ? new CdpHttpBackend({ kind: 'builtin', getEndpoint: () => 'auto', stateDir, launchHeadless: true })
+        ? new CdpHttpBackend({ kind: 'builtin', stateDir, launchHeadless: true })
         : null;
-    this.dailyCdpBackend = new CdpHttpBackend({
-      kind: 'daily',
-      getEndpoint: () => this.settingsStore.get().daily.cdpUrl,
-      stateDir,
-      launchHeadless: false,
-    });
-    this.externalMcp = null;
     this.refCaches = new Map(); // `${target}:${tabId}` -> Map(ref -> { backendDOMNodeId, role, name })
   }
 
@@ -401,20 +368,12 @@ export class BrowserManager {
         kind: this.builtinKind(),
         autoShow: s.builtin.autoShow,
       },
-      daily: {
-        enabled: s.daily.enabled,
-        access: s.daily.access,
-        backend: s.daily.backend,
-      },
     };
   }
 
   supportedTools() {
     const pub = this.publicState();
-    const anyEnabled = pub.builtin.enabled || pub.daily.enabled;
-    if (!anyEnabled) return [];
-    const canWrite = pub.builtin.enabled || (pub.daily.enabled && pub.daily.access !== 'read');
-    return canWrite ? [...BROWSER_TOOL_NAMES] : [...BROWSER_READ_TOOL_NAMES];
+    return pub.builtin.enabled ? [...BROWSER_TOOL_NAMES] : [];
   }
 
   async uiStatus() {
@@ -423,9 +382,6 @@ export class BrowserManager {
     const builtinRuntime = builtinAvailable && settings.builtin.enabled
       ? await this.builtinBackend.status().catch(() => ({ connected: false }))
       : { connected: false, tabCount: 0 };
-    const dailyProbe = settings.daily.enabled
-      ? await discoverDailyBrowser(settings.daily.cdpUrl, { stateDir: this.stateDir }).catch(e => ({ ok: false, error: e.message }))
-      : { ok: false, skipped: true };
     return {
       settings,
       builtin: {
@@ -433,41 +389,7 @@ export class BrowserManager {
         kind: this.builtinKind(),
         ...builtinRuntime,
       },
-      daily: {
-        connected: Boolean(dailyProbe.ok),
-        browser: dailyProbe.browser ?? null,
-        endpoint: dailyProbe.httpEndpoint ?? null,
-        tabCount: dailyProbe.tabs?.length ?? 0,
-        tabs: (dailyProbe.tabs ?? []).slice(0, 12).map(({ id, title, url }) => ({ id, title, url })),
-        ...(dailyProbe.hint ? { hint: dailyProbe.hint } : {}),
-        ...(dailyProbe.error ? { error: dailyProbe.error } : {}),
-      },
       chromeInstalled: Boolean(findBrowserBinary()),
-    };
-  }
-
-  async testDailyConnection(cdpUrl) {
-    const targetUrl = cdpUrl !== undefined ? cdpUrl : this.settingsStore.get().daily.cdpUrl;
-    const probe = await discoverDailyBrowser(targetUrl, { stateDir: this.stateDir });
-    return {
-      ok: probe.ok,
-      browser: probe.browser ?? null,
-      endpoint: probe.httpEndpoint ?? null,
-      tabCount: probe.tabs?.length ?? 0,
-      tabs: (probe.tabs ?? []).slice(0, 12).map(({ id, title, url }) => ({ id, title, url })),
-      ...(probe.error ? { error: probe.error } : {}),
-      ...(probe.hint ? { hint: probe.hint } : {}),
-    };
-  }
-
-  async launchDailyBrowser(port = 9222) {
-    const res = await launchDebugBrowser({ stateDir: this.stateDir, port, headless: false, profileName: 'daily-chrome-profile' });
-    this.dailyCdpBackend.httpEndpoint = res.httpEndpoint;
-    return {
-      ok: true,
-      endpoint: res.httpEndpoint,
-      browser: res.browser,
-      tabCount: res.tabs.length,
     };
   }
 
@@ -489,36 +411,12 @@ export class BrowserManager {
     return { ok: true };
   }
 
-  resolveTarget(requestedTarget, tool) {
+  resolveTarget(requestedTarget) {
     const s = this.settingsStore.get();
     const builtinOn = s.builtin.enabled && Boolean(this.builtinBackend);
-    const dailyOn = s.daily.enabled;
-    if (!builtinOn && !dailyOn) fail('BROWSER_DISABLED');
-    let target = requestedTarget;
-    if (!target) {
-      target = builtinOn ? 'builtin' : 'daily';
-    }
-    if (target === 'builtin') {
-      if (!builtinOn) fail('BROWSER_BUILTIN_DISABLED');
-      return { target: 'builtin', settings: s };
-    }
-    if (target === 'daily') {
-      if (!dailyOn) fail('BROWSER_DAILY_DISABLED');
-      if (WRITE_TOOLS.has(tool) && s.daily.access === 'read') fail('BROWSER_DAILY_READONLY');
-      return { target: 'daily', settings: s };
-    }
-    fail('INVALID_BROWSER_TARGET');
-  }
-
-  async getExternalMcp(settings) {
-    const probe = await discoverDailyBrowser(settings.daily.cdpUrl, { stateDir: this.stateDir });
-    if (!probe.ok) fail('DAILY_BROWSER_NOT_CONNECTED');
-    if (this.externalMcp && this.externalMcp.backend === settings.daily.backend && this.externalMcp.httpEndpoint === probe.httpEndpoint) {
-      return this.externalMcp;
-    }
-    this.externalMcp?.close();
-    this.externalMcp = new ExternalBrowserMcp({ backend: settings.daily.backend, httpEndpoint: probe.httpEndpoint });
-    return this.externalMcp;
+    if (requestedTarget !== undefined && requestedTarget !== 'builtin') fail('INVALID_BROWSER_TARGET');
+    if (!builtinOn) fail('BROWSER_DISABLED');
+    return { target: 'builtin', settings: s };
   }
 
   async resolveElementBox(backend, target, tabId, { ref, selector }, autoShow) {
@@ -558,33 +456,13 @@ export class BrowserManager {
         builtin: pub.builtin.enabled
           ? { ...pub.builtin, ...(await this.builtinBackend.status().catch(() => ({ connected: false }))) }
           : pub.builtin,
-        daily: pub.daily.enabled
-          ? { ...pub.daily, ...(await this.dailyCdpBackend.status().catch(() => ({ connected: false }))) }
-          : pub.daily,
       };
       return { version: 1, ok: true, calls: 1, response: { content: [{ type: 'text', text: JSON.stringify(details, null, 2) }] } };
     }
 
     const { target, settings } = this.resolveTarget(args.target, tool);
-
-    // Optional external open-source MCP backend for daily browser
-    if (target === 'daily' && settings.daily.backend !== 'cdp') {
-      const mcp = await this.getExternalMcp(settings);
-      const res = await mcp.callMapped(tool, args);
-      const content = Array.isArray(res?.content) && res.content.length
-        ? res.content
-        : [{ type: 'text', text: JSON.stringify(res) }];
-      return {
-        version: 1,
-        ok: !res?.isError,
-        committed: WRITE_TOOLS.has(tool),
-        calls: 1,
-        response: { ...(res?.isError ? { isError: true } : {}), content },
-      };
-    }
-
-    const backend = target === 'builtin' ? this.builtinBackend : this.dailyCdpBackend;
-    const autoShow = target === 'builtin' && Boolean(settings.builtin.autoShow);
+    const backend = this.builtinBackend;
+    const autoShow = Boolean(settings.builtin.autoShow);
 
     if (tool === 'browser_tabs') {
       const tabs = await backend.listTabs();
@@ -872,11 +750,6 @@ export class BrowserManager {
   }
 
   async close() {
-    await Promise.allSettled([
-      this.builtinBackend?.close?.(),
-      this.dailyCdpBackend.close(),
-    ]);
-    this.externalMcp?.close();
-    this.externalMcp = null;
+    await this.builtinBackend?.close?.();
   }
 }

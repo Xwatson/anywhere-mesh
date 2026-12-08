@@ -1,10 +1,10 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, protocol, session, net, screen, clipboard, dialog, Menu, nativeTheme, powerMonitor } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, session, net, screen, clipboard, dialog, Menu, nativeTheme, powerMonitor, shell } = require('electron');
 const { spawn } = require('node:child_process');
-const { accessSync, realpathSync, mkdirSync, existsSync, copyFileSync, readFileSync, constants } = require('node:fs');
+const { accessSync, realpathSync, mkdirSync, existsSync, copyFileSync, readFileSync, writeFileSync, statSync, constants } = require('node:fs');
 const { homedir } = require('node:os');
-const { resolve, sep, extname } = require('node:path');
-const { pathToFileURL } = require('node:url');
+const { basename, resolve, sep, extname } = require('node:path');
+const { fileURLToPath, pathToFileURL } = require('node:url');
 const { createInterface } = require('node:readline');
 const { trustedSender } = require('./contract.cjs');
 const { DesktopUpdater, checkStartupRollbackSync } = require('./updater.cjs');
@@ -32,12 +32,107 @@ let updater = null;
 let builtinBrowser = null;
 let windowLoaded = false;
 
+function parseSafeExternalUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 4096 || /[\0-\x1f\x7f]/.test(trimmed)) return null;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol === 'http:' || u.protocol === 'https:' || u.protocol === 'mailto:') return u.href;
+  } catch {}
+  return null;
+}
+async function safeOpenExternal(rawUrl) {
+  const safe = parseSafeExternalUrl(rawUrl);
+  if (!safe) throw Error('URL_SCHEME_DENIED');
+  await shell.openExternal(safe);
+  return { ok: true, url: safe };
+}
+
 function readInstalledVersion(dir) {
   try {
     const raw = JSON.parse(readFileSync(resolve(dir, 'package.json'), 'utf8'));
     if (typeof raw?.version === 'string' && raw.version.trim()) return raw.version.trim();
   } catch {}
   return app.getVersion();
+}
+
+const LOCAL_FILE_MIME = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml',
+  '.pdf': 'application/pdf', '.json': 'application/json', '.md': 'text/markdown', '.txt': 'text/plain', '.log': 'text/plain', '.csv': 'text/csv',
+  '.js': 'text/javascript', '.mjs': 'text/javascript', '.cjs': 'text/javascript', '.ts': 'text/typescript', '.tsx': 'text/typescript',
+  '.py': 'text/x-python', '.sh': 'text/x-shellscript', '.html': 'text/html', '.css': 'text/css', '.xml': 'application/xml', '.yml': 'text/yaml', '.yaml': 'text/yaml',
+};
+function describeLocalFilePath(rawPath) {
+  const cleaned = String(rawPath || '').trim().replace(/\0+$/g, '');
+  if (!cleaned) return null;
+  try {
+    const st = statSync(cleaned);
+    const isDirectory = st.isDirectory();
+    if (!isDirectory && !st.isFile()) return null;
+    const ext = extname(cleaned).toLowerCase();
+    return {
+      name: basename(cleaned) || cleaned,
+      path: cleaned,
+      size: isDirectory ? 0 : st.size,
+      mime: isDirectory ? 'inode/directory' : (LOCAL_FILE_MIME[ext] || 'application/octet-stream'),
+      isDirectory,
+    };
+  } catch {
+    return null;
+  }
+}
+function decodeXmlEntities(s) {
+  return String(s).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+}
+function readClipboardLocalFiles() {
+  const candidates = [];
+  const pushUrl = (raw) => {
+    const s = String(raw || '').trim().replace(/\0+$/g, '');
+    if (!s || s.startsWith('#')) return;
+    if (/^file:\/\//i.test(s)) {
+      try { candidates.push(fileURLToPath(s)); } catch {}
+    } else if (s.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(s)) {
+      candidates.push(s);
+    }
+  };
+  try {
+    if (process.platform === 'darwin') {
+      const plistBuf = clipboard.readBuffer('NSFilenamesPboardType');
+      if (plistBuf && plistBuf.length) {
+        const xml = plistBuf.toString('utf8');
+        for (const m of xml.matchAll(/<string>([\s\S]*?)<\/string>/g)) {
+          const p = decodeXmlEntities(m[1]).trim();
+          if (p) candidates.push(p);
+        }
+      }
+      if (!candidates.length) {
+        const urlStr = clipboard.read('public.file-url');
+        if (urlStr) pushUrl(urlStr);
+      }
+    } else if (process.platform === 'win32') {
+      const buf = clipboard.readBuffer('FileNameW');
+      if (buf && buf.length) {
+        const decoded = buf.toString('ucs2').replace(/\0+$/g, '');
+        if (decoded) candidates.push(decoded);
+      }
+    } else {
+      const uriList = clipboard.read('text/uri-list');
+      if (uriList) {
+        for (const line of uriList.split(/\r?\n/)) pushUrl(line);
+      }
+    }
+  } catch {}
+  const seen = new Set();
+  const out = [];
+  for (const p of candidates) {
+    const info = describeLocalFilePath(p);
+    if (!info || seen.has(info.path)) continue;
+    seen.add(info.path);
+    out.push(info);
+    if (out.length >= 16) break;
+  }
+  return out;
 }
 
 function macInstallBlockReason(bundleDir, appDirPath) {
@@ -74,7 +169,7 @@ const profile = installedMac ? resolve(macRoot, 'profile') : windowsDevice ? res
   sessionsProfile ? '/srv/anywhere-lab/desktop-d2/shell-profile' : '/srv/anywhere-lab/desktop-d/shell-profile';
 mkdirSync(profile, { recursive: true, mode: 0o700 });
 app.setPath('userData', profile);
-app.setName('AnywhereMesh');
+app.setName('Telra');
 app.disableHardwareAcceleration();
 app.enableSandbox();
 protocol.registerSchemesAsPrivileged([{ scheme: 'anywhere-desktop', privileges: { standard: true, secure: true, supportFetchAPI: false, corsEnabled: false } }]);
@@ -88,7 +183,9 @@ function request(method, params) {
   if (pending.size >= 16) return Promise.reject(Error('TOO_MANY_REQUESTS'));
   const id = nextId++;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { pending.delete(id); reject(Error('DESKTOP_REQUEST_TIMEOUT')); }, standaloneDevice && (method === 'login' || method === 'state') ? 65000 : 40000);
+    const isLongPluginOp = method === 'pluginsSetEnabled' || method === 'pluginsTest' || method === 'pluginsSave';
+    const timeoutMs = isLongPluginOp ? 105000 : (standaloneDevice && (method === 'login' || method === 'state') ? 65000 : 40000);
+    const timer = setTimeout(() => { pending.delete(id); reject(Error('DESKTOP_REQUEST_TIMEOUT')); }, timeoutMs);
     pending.set(id, { method, resolve, reject, timer });
     child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
   });
@@ -106,7 +203,7 @@ async function stop() {
 }
 if (single) app.whenReady().then(async () => {
   if (installedWindows) {
-    app.setAppUserModelId('AnywhereMesh.Desktop');
+    app.setAppUserModelId('Telra.Desktop');
     mkdirSync(resolve(windowsRoot,'project'), {recursive:true});
     if (!existsSync(resolve(windowsRoot,'ca.crt'))) {
       copyFileSync(resolve(process.resourcesPath,'tools/ca.crt'),resolve(windowsRoot,'ca.crt'),constants.COPYFILE_EXCL);
@@ -136,14 +233,20 @@ if (single) app.whenReady().then(async () => {
     windowsDevice ? resolve(windowsRoot,'runtime/node.exe') :
     (installedLinux || installedMac) ? resolve(process.resourcesPath, 'tools/node') :
     linuxDesktop ? (process.env.ANYWHERE_MESH_NODE || process.execPath) : '/usr/local/bin/node';
+  const toolsDir = (installedWindows || installedLinux || installedMac) ? resolve(process.resourcesPath, 'tools') : null;
   const posixEnv = Object.fromEntries(
-    ['PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'TMPDIR',
+    ['PATH', 'HOME', 'USER', 'SHELL', 'LANG', 'LC_ALL', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'TMPDIR',
       'ANYWHERE_MESH_DATA_DIR', 'ANYWHERE_MESH_URL', 'ANYWHERE_MESH_CA', 'ANYWHERE_MESH_EASYTIER',
       'ANYWHERE_MESH_NAME', 'ANYWHERE_MESH_USE_PROXY', 'ANYWHERE_MESH_TRANSPORT']
       .filter(k => process.env[k] !== undefined).map(k => [k, process.env[k]])
   );
-  const env = windowsDevice ? Object.fromEntries(['SystemRoot','WINDIR','LOCALAPPDATA','USERPROFILE','TEMP','TMP'].map(k=>[k,process.env[k]])) :
-    (linuxDesktop || installedMac) ? posixEnv : { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/home/lab', LANG: 'C.UTF-8' };
+  const winEnv = Object.fromEntries(
+    ['SystemRoot', 'WINDIR', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
+      'PROGRAMFILES', 'PROGRAMFILES(X86)', 'ProgramData', 'TEMP', 'TMP', 'PATH', 'Path', 'PATHEXT', 'ComSpec']
+      .filter(k => process.env[k] !== undefined).map(k => [k, process.env[k]])
+  );
+  const env = windowsDevice ? { ...winEnv, ...(toolsDir ? { ANYWHERE_MESH_TOOLS_DIR: toolsDir } : {}) } :
+    (linuxDesktop || installedMac) ? { ...posixEnv, ...(toolsDir ? { ANYWHERE_MESH_TOOLS_DIR: toolsDir } : {}) } : { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/home/lab', LANG: 'C.UTF-8' };
   let builtinEnv = {};
   if (standaloneDevice) {
     builtinBrowser = new BuiltinBrowserBridge({
@@ -227,16 +330,25 @@ if (single) app.whenReady().then(async () => {
   });
   child.on('error', e => console.error('Desktop backend:', e.message));
   const area = screen.getPrimaryDisplay().workAreaSize;
-  const iconPath = installedWindows ? resolve(process.resourcesPath, 'AnywhereMesh.ico') :
-    installedLinux ? resolve(process.resourcesPath, 'AnywhereMesh.png') : null;
+  const iconCandidates = installedWindows
+    ? [resolve(process.resourcesPath, 'Telra.ico'), resolve(appDir, 'ui/icon-512.png'), resolve(process.resourcesPath, 'AnywhereMesh.ico')]
+    : installedLinux
+      ? [resolve(process.resourcesPath, 'Telra.png'), resolve(appDir, 'ui/icon-512.png'), resolve(process.resourcesPath, 'AnywhereMesh.png')]
+      : [resolve(appDir, 'ui/icon-512.png')];
+  const iconPath = iconCandidates.find(p => existsSync(p)) ?? null;
   win = new BrowserWindow({ width: Math.min(area.width, 1280), height: Math.min(area.height, 900), minWidth: 900, minHeight: 680,
-    show: false, backgroundColor: standaloneDevice || deviceSlot ? (nativeTheme.shouldUseDarkColors ? '#1c201d' : '#fdfdfa') : '#09090b',
-    title: 'AnywhereMesh', autoHideMenuBar: true,
+    show: false, backgroundColor: standaloneDevice || deviceSlot ? (nativeTheme.shouldUseDarkColors ? '#0e1013' : '#fafafa') : '#09090b',
+    title: 'Telra', autoHideMenuBar: true,
     ...(iconPath && existsSync(iconPath) ? { icon: iconPath } : {}),
     webPreferences: { preload: resolve(appDir, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false,
       webSecurity: true, allowRunningInsecureContent: false, webviewTag: false, devTools: false, spellcheck: false },
   });
-  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (parseSafeExternalUrl(url)) {
+      void safeOpenExternal(url).catch(() => {});
+    }
+    return { action: 'deny' };
+  });
   win.webContents.on('will-navigate', event => event.preventDefault());
   win.webContents.on('will-attach-webview', event => event.preventDefault());
   builtinBrowser?.attachHostWindow(win);
@@ -271,6 +383,41 @@ if (single) app.whenReady().then(async () => {
     if (method === 'browserDockNavigate') {
       if (!builtinBrowser) throw Error('BUILTIN_WINDOW_UNAVAILABLE');
       return builtinBrowser.dockNavigate(params);
+    }
+    if (method === 'readClipboardFiles') {
+      return { files: readClipboardLocalFiles() };
+    }
+    if (method === 'openExternal') {
+      return safeOpenExternal(params.url);
+    }
+    if (method === 'saveImageFile') {
+      const safeBase = basename(String(params.name || 'image.png').replace(/[\\/:*?"<>|\0-\x1f]/g, '_')) || 'image.png';
+      const extMap = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/svg+xml': 'svg', 'image/bmp': 'bmp', 'image/x-icon': 'ico', 'image/avif': 'avif' };
+      const ext = extMap[String(params.mime || '').toLowerCase()] || 'png';
+      const defaultName = extname(safeBase) ? safeBase : `${safeBase}.${ext}`;
+      const picked = await dialog.showSaveDialog(win, {
+        title: '保存图片',
+        defaultPath: defaultName,
+        filters: [
+          { name: '图片文件', extensions: [ext, 'png', 'jpg', 'jpeg', 'webp', 'gif', 'svg'] },
+          { name: '所有文件', extensions: ['*'] },
+        ],
+      });
+      if (picked.canceled || !picked.filePath) return { saved: false };
+      const buf = Buffer.from(params.dataBase64, 'base64');
+      if (!buf.length || buf.length > 16 * 1024 * 1024) throw Error('BODY_LIMIT');
+      writeFileSync(picked.filePath, buf);
+      return { saved: true, path: picked.filePath };
+    }
+    if ((standaloneDevice || deviceSlot) && method === 'pickLocalFiles') {
+      const picked = await dialog.showOpenDialog(win, {
+        title: '选择本地文件',
+        buttonLabel: '添加',
+        properties: ['openFile', 'multiSelections', 'dontAddToRecent'],
+      });
+      if (picked.canceled || !picked.filePaths?.length) return { files: [] };
+      const files = picked.filePaths.map(describeLocalFilePath).filter(Boolean).slice(0, 16);
+      return { files };
     }
     if (standaloneDevice && method === 'chooseAttachment') {
       const picked = await dialog.showOpenDialog(win, { title: '选择附件', buttonLabel: '添加附件',

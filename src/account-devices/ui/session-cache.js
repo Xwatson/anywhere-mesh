@@ -18,7 +18,7 @@ export function isValidEventRow(row) {
 
 export function isRenderableEvent(event) {
   if (!event || typeof event !== 'object') return false;
-  if (event.type === 'user_message' || event.type === 'tool_call' || event.type === 'context_compacted' || event.type === 'turn_notice') return true;
+  if (event.type === 'user_message' || event.type === 'assistant_media' || event.type === 'question_prompt' || event.type === 'tool_call' || event.type === 'context_compacted' || event.type === 'turn_notice') return true;
   if (event.type === 'assistant_text') return typeof event.text === 'string';
   if (event.type === 'thinking') return Boolean(event.text);
   if (event.type === 'turn_end') {

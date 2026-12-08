@@ -4,22 +4,22 @@ Unicode true
 !include "x64.nsh"
 !include "FileFunc.nsh"
 !include "release.nsh"
-!define NAME "AnywhereMesh"
+!define NAME "Telra"
 !define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\AnywhereMesh"
 !define RELDIR "app-${RELEASE}"
-Name "AnywhereMesh"
-OutFile "AnywhereMesh-${VERSION}-win-x64-Setup.exe"
+Name "Telra"
+OutFile "Telra-${VERSION}-win-x64-Setup.exe"
 RequestExecutionLevel user
 InstallDir "$LOCALAPPDATA\Programs\AnywhereMesh"
 SetCompressor zlib
-Icon "payload/resources/AnywhereMesh.ico"
-UninstallIcon "payload/resources/AnywhereMesh.ico"
+Icon "payload/resources/Telra.ico"
+UninstallIcon "payload/resources/Telra.ico"
 VIProductVersion "${VERSION}.0"
-VIAddVersionKey "ProductName" "AnywhereMesh"
+VIAddVersionKey "ProductName" "Telra"
 VIAddVersionKey "ProductVersion" "${VERSION}"
-VIAddVersionKey "FileDescription" "AnywhereMesh Windows x64 Setup"
+VIAddVersionKey "FileDescription" "Telra Windows x64 Setup"
 VIAddVersionKey "FileVersion" "${VERSION}.0"
-VIAddVersionKey "LegalCopyright" "AnywhereMesh"
+VIAddVersionKey "LegalCopyright" "Telra"
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -34,7 +34,7 @@ Function .onInit
   SetShellVarContext current
 FunctionEnd
 
-Section "AnywhereMesh"
+Section "Telra"
   SetOutPath "$INSTDIR\${RELDIR}"
   ClearErrors
   File /r "payload/*"
@@ -50,13 +50,15 @@ Section "AnywhereMesh"
   FileClose $0
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   SetOutPath "$INSTDIR\${RELDIR}"
-  CreateShortcut "$DESKTOP\AnywhereMesh.lnk" "$INSTDIR\${RELDIR}\AnywhereMesh.exe" "" "$INSTDIR\${RELDIR}\resources\AnywhereMesh.ico"
-  CreateShortcut "$SMPROGRAMS\AnywhereMesh.lnk" "$INSTDIR\${RELDIR}\AnywhereMesh.exe" "" "$INSTDIR\${RELDIR}\resources\AnywhereMesh.ico"
-  WriteRegStr HKCU "${REGKEY}" "DisplayName" "AnywhereMesh"
+  Delete "$DESKTOP\AnywhereMesh.lnk"
+  Delete "$SMPROGRAMS\AnywhereMesh.lnk"
+  CreateShortcut "$DESKTOP\Telra.lnk" "$INSTDIR\${RELDIR}\Telra.exe" "" "$INSTDIR\${RELDIR}\resources\Telra.ico"
+  CreateShortcut "$SMPROGRAMS\Telra.lnk" "$INSTDIR\${RELDIR}\Telra.exe" "" "$INSTDIR\${RELDIR}\resources\Telra.ico"
+  WriteRegStr HKCU "${REGKEY}" "DisplayName" "Telra"
   WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${REGKEY}" "Publisher" "AnywhereMesh"
+  WriteRegStr HKCU "${REGKEY}" "Publisher" "Telra"
   WriteRegStr HKCU "${REGKEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\${RELDIR}\resources\AnywhereMesh.ico"
+  WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\${RELDIR}\resources\Telra.ico"
   WriteRegStr HKCU "${REGKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${REGKEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "${REGKEY}" "NoModify" 1
@@ -80,11 +82,11 @@ Section "AnywhereMesh"
   ClearErrors
   ${GetOptions} $R0 "/RELAUNCH" $R1
   IfErrors done
-  Exec '"$INSTDIR\${RELDIR}\AnywhereMesh.exe"'
+  Exec '"$INSTDIR\${RELDIR}\Telra.exe"'
   Goto done
   failed:
     SetErrorLevel 1
-    Abort "安装未完成。请关闭正在运行的 AnywhereMesh 后重试。"
+    Abort "安装未完成。请关闭正在运行的 Telra 后重试。"
   done:
 SectionEnd
 
@@ -107,11 +109,13 @@ Section "Uninstall"
   locked:
     FindClose $0
     SetErrorLevel 1
-    Abort "请先关闭 AnywhereMesh，然后重试卸载。"
+    Abort "请先关闭 Telra，然后重试卸载。"
   done:
     FindClose $0
     Delete "$DESKTOP\AnywhereMesh.lnk"
     Delete "$SMPROGRAMS\AnywhereMesh.lnk"
+    Delete "$DESKTOP\Telra.lnk"
+    Delete "$SMPROGRAMS\Telra.lnk"
     Delete "$INSTDIR\Uninstall.exe"
     RMDir "$INSTDIR"
     DeleteRegKey HKCU "${REGKEY}"

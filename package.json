@@ -1,7 +1,7 @@
 {
   "name": "anywhere-mesh",
-  "version": "0.5.12",
-  "description": "One AI host, every machine you own — control local codebases across devices over an encrypted EasyTier mesh.",
+  "version": "0.9.0",
+  "description": "Telra — One AI workspace across every machine you own. Control local codebases and tools across all your devices over an encrypted mesh.",
   "private": true,
   "type": "module",
   "repository": {

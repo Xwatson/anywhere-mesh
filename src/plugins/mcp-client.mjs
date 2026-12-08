@@ -1,0 +1,504 @@
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { delimiter, isAbsolute, join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fail } from '../execution/protocol.mjs';
+import { buildEnrichedPath } from './presets.mjs';
+
+const MAX_LOG_LINES = 100;
+const STARTUP_TIMEOUT_MS = 90000;
+
+function findExecutableOnPath(cmd, pathStr, platform = process.platform) {
+  if (!cmd) return null;
+  if (isAbsolute(cmd) || cmd.includes('/') || cmd.includes('\\')) {
+    return existsSync(cmd) ? cmd : null;
+  }
+  const dirs = String(pathStr || '').split(delimiter).filter(Boolean);
+  const exts = platform === 'win32'
+    ? (/\.(?:exe|cmd|bat|com)$/i.test(cmd) ? [''] : ['.exe', '.cmd', '.bat', ''])
+    : [''];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const full = join(dir, cmd + ext);
+      if (existsSync(full)) return full;
+    }
+  }
+  return null;
+}
+
+function quoteWinCmdArg(arg) {
+  const s = String(arg);
+  if (!s.length) return '""';
+  if (!/[\s"&|<>^()%!]/.test(s)) return s;
+  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
+export function resolveStdioSpawn(config, { toolsDir = null, platform = process.platform } = {}) {
+  const basePath = config.env?.PATH ?? config.env?.Path ?? process.env.PATH ?? process.env.Path ?? '';
+  const enrichedPath = buildEnrichedPath(basePath, { toolsDir, platform });
+  const env = {
+    ...process.env,
+    ...(config.env || {}),
+    PATH: enrichedPath,
+    ...(platform === 'win32' ? { Path: enrichedPath } : {}),
+  };
+
+  const cmd = String(config.command || '').trim();
+  const args = Array.isArray(config.args) ? config.args.map(String) : [];
+  const lower = cmd.toLowerCase();
+
+  // Prefer bundled Node/npx-cli.js directly on Windows (or when system npx/node is absent)
+  // to avoid shell escaping quirks and allow zero-install JS MCP servers.
+  const bundledNode = toolsDir ? join(toolsDir, platform === 'win32' ? 'node.exe' : 'node') : null;
+  const bundledNpxCli = toolsDir ? join(toolsDir, 'node_modules', 'npm', 'bin', 'npx-cli.js') : null;
+  const bundledNpmCli = toolsDir ? join(toolsDir, 'node_modules', 'npm', 'bin', 'npm-cli.js') : null;
+
+  if ((lower === 'npx' || lower === 'npx.cmd') && bundledNode && existsSync(bundledNode) && bundledNpxCli && existsSync(bundledNpxCli)) {
+    return { command: bundledNode, args: [bundledNpxCli, ...args], env, useShell: false };
+  }
+  if ((lower === 'npm' || lower === 'npm.cmd') && bundledNode && existsSync(bundledNode) && bundledNpmCli && existsSync(bundledNpmCli)) {
+    return { command: bundledNode, args: [bundledNpmCli, ...args], env, useShell: false };
+  }
+
+  const resolved = findExecutableOnPath(cmd, enrichedPath, platform);
+  if (!resolved && (lower === 'node' || lower === 'node.exe')) {
+    const nodeBin = (bundledNode && existsSync(bundledNode)) ? bundledNode : process.execPath;
+    return { command: nodeBin, args, env, useShell: false };
+  }
+
+  const finalCmd = resolved || cmd;
+  if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(finalCmd)) {
+    const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe';
+    const cmdLine = [quoteWinCmdArg(finalCmd), ...args.map(quoteWinCmdArg)].join(' ');
+    return {
+      command: comspec,
+      args: ['/d', '/s', '/c', `"${cmdLine}"`],
+      env,
+      windowsVerbatimArguments: true,
+    };
+  }
+
+  return { command: finalCmd, args, env, windowsVerbatimArguments: false };
+}
+
+class StdioMcpClient {
+  constructor(config, { toolsDir = null, onLog = null, onStateChange = null } = {}) {
+    this.config = config;
+    this.toolsDir = toolsDir;
+    this.onLog = onLog;
+    this.onStateChange = onStateChange;
+    this.child = null;
+    this.rl = null;
+    this.nextId = 0;
+    this.pending = new Map();
+    this.tools = [];
+    this.serverInfo = null;
+    this.instructions = '';
+    this.logs = [];
+    this.status = 'idle'; // 'idle' | 'starting' | 'ready' | 'error'
+    this.lastError = null;
+    this.startPromise = null;
+    this.closing = false;
+  }
+
+  pushLog(line) {
+    const text = String(line || '').replace(/\r+$/, '');
+    if (!text) return;
+    this.logs.push({ ts: Date.now(), text: text.slice(0, 1000) });
+    if (this.logs.length > MAX_LOG_LINES) this.logs.splice(0, this.logs.length - MAX_LOG_LINES);
+    this.onLog?.(text);
+  }
+
+  setStatus(status, error = null) {
+    this.status = status;
+    this.lastError = error ? String(error).slice(0, 600) : null;
+    this.onStateChange?.(this.snapshot());
+  }
+
+  snapshot() {
+    return {
+      status: this.status,
+      lastError: this.lastError,
+      toolCount: this.tools.length,
+      serverInfo: this.serverInfo,
+      instructions: this.instructions,
+      pid: this.child?.pid ?? null,
+    };
+  }
+
+  async ensureStarted() {
+    if (this.status === 'ready' && this.child && !this.child.killed) return this.tools;
+    if (this.startPromise) return this.startPromise;
+    this.closing = false;
+    this.setStatus('starting', null);
+
+    this.startPromise = (async () => {
+      const spec = resolveStdioSpawn(this.config, { toolsDir: this.toolsDir });
+      const spawnOpts = {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: spec.env,
+        ...(this.config.cwd ? { cwd: this.config.cwd } : {}),
+        ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      };
+
+      const child = spawn(spec.command, spec.args, spawnOpts);
+      this.child = child;
+
+      let stderrBuf = '';
+      child.stderr.on('data', chunk => {
+        stderrBuf += chunk.toString('utf8');
+        const lines = stderrBuf.split(/\n/);
+        stderrBuf = lines.pop() ?? '';
+        for (const l of lines) this.pushLog(l);
+      });
+
+      this.rl = createInterface({ input: child.stdout });
+      this.rl.on('line', line => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let msg;
+        try { msg = JSON.parse(trimmed); } catch {
+          this.pushLog(`[stdout] ${trimmed}`);
+          return;
+        }
+        if (msg.id === undefined || msg.id === null) return;
+        const entry = this.pending.get(msg.id);
+        if (!entry) return;
+        this.pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.error) {
+          const err = Error(msg.error.message || `MCP error ${msg.error.code ?? ''}`.trim());
+          err.code = 'PLUGIN_RPC_ERROR';
+          entry.reject(err);
+        } else {
+          entry.resolve(msg.result);
+        }
+      });
+
+      const failAll = reason => {
+        if (stderrBuf.trim()) {
+          this.pushLog(stderrBuf.trim());
+          stderrBuf = '';
+        }
+        for (const entry of this.pending.values()) {
+          clearTimeout(entry.timer);
+          entry.reject(Error(reason));
+        }
+        this.pending.clear();
+        if (this.child === child) {
+          this.child = null;
+          this.startPromise = null;
+        }
+        if (!this.closing) {
+          this.setStatus('error', reason);
+        }
+      };
+
+      child.once('error', err => {
+        const msg = err?.code === 'ENOENT'
+          ? `未找到可执行命令 "${this.config.command}"，请确认对应运行时（Node/npx 或 uv/uvx）已安装。`
+          : (err?.message || 'PLUGIN_SPAWN_ERROR');
+        this.pushLog(`[spawn error] ${msg}`);
+        failAll(msg);
+      });
+
+      child.once('exit', (code, signal) => {
+        const tail = this.logs.slice(-3).map(l => l.text).join(' | ');
+        const reason = `插件进程已退出 (code=${code ?? 'null'}${signal ? `, signal=${signal}` : ''})${tail ? ': ' + tail.slice(-260) : ''}`;
+        failAll(reason);
+      });
+
+      const init = await this.request('initialize', {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'telra-plugins', version: '0.9.0' },
+      }, { timeoutMs: STARTUP_TIMEOUT_MS });
+
+      this.serverInfo = init?.serverInfo ?? null;
+      this.instructions = typeof init?.instructions === 'string' ? init.instructions.slice(0, 1200) : '';
+      this.notify('notifications/initialized', {});
+      await this.refreshTools();
+      this.setStatus('ready', null);
+      return this.tools;
+    })().catch(err => {
+      const message = err?.message || 'PLUGIN_START_FAILED';
+      this.close(false);
+      this.setStatus('error', message);
+      throw err;
+    });
+
+    return this.startPromise;
+  }
+
+  async refreshTools() {
+    const allTools = [];
+    let cursor;
+    for (let page = 0; page < 8; page++) {
+      const res = await this.request('tools/list', cursor ? { cursor } : {}, { timeoutMs: 25000 });
+      if (Array.isArray(res?.tools)) allTools.push(...res.tools);
+      cursor = typeof res?.nextCursor === 'string' && res.nextCursor ? res.nextCursor : null;
+      if (!cursor) break;
+    }
+    this.tools = allTools;
+    return this.tools;
+  }
+
+  notify(method, params) {
+    if (this.child && !this.child.killed && this.child.stdin?.writable) {
+      try {
+        this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, ...(params !== undefined ? { params } : {}) }) + '\n');
+      } catch {}
+    }
+  }
+
+  request(method, params = {}, { timeoutMs = this.config.timeoutMs || 60000, signal = null } = {}) {
+    if (!this.child || this.child.killed || !this.child.stdin?.writable) {
+      return Promise.reject(Error('PLUGIN_NOT_RUNNING'));
+    }
+    const id = ++this.nextId;
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        if (!this.pending.has(id)) return;
+        this.pending.delete(id);
+        clearTimeout(timer);
+        this.notify('notifications/cancelled', { requestId: id, reason: 'Cancelled by client' });
+        reject(Error('PLUGIN_CALL_CANCELLED'));
+      };
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        signal?.removeEventListener?.('abort', onAbort);
+        reject(Error(`PLUGIN_TIMEOUT:${method}`));
+      }, timeoutMs);
+      if (signal?.aborted) {
+        clearTimeout(timer);
+        reject(Error('PLUGIN_CALL_CANCELLED'));
+        return;
+      }
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+      this.pending.set(id, {
+        resolve: val => { signal?.removeEventListener?.('abort', onAbort); resolve(val); },
+        reject: err => { signal?.removeEventListener?.('abort', onAbort); reject(err); },
+        timer,
+      });
+      try {
+        this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        signal?.removeEventListener?.('abort', onAbort);
+        reject(err);
+      }
+    });
+  }
+
+  async callTool(name, args = {}, { signal = null } = {}) {
+    await this.ensureStarted();
+    return this.request('tools/call', { name, arguments: args }, { timeoutMs: this.config.timeoutMs || 60000, signal });
+  }
+
+  close(resetStatus = true) {
+    this.closing = true;
+    this.startPromise = null;
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(Error('PLUGIN_CLOSED'));
+    }
+    this.pending.clear();
+    try { this.rl?.close(); } catch {}
+    this.rl = null;
+    const child = this.child;
+    this.child = null;
+    if (child && !child.killed) {
+      try { child.kill('SIGTERM'); } catch {}
+      const killer = setTimeout(() => {
+        try { if (!child.killed) child.kill('SIGKILL'); } catch {}
+      }, 2000);
+      killer.unref?.();
+    }
+    if (resetStatus) {
+      this.tools = [];
+      this.setStatus('idle', null);
+    }
+  }
+}
+
+function parseSseJsonRpc(bodyText, expectedId) {
+  const events = bodyText.split(/\r?\n\r?\n/);
+  let lastValid = null;
+  for (const chunk of events) {
+    const dataLines = chunk
+      .split(/\r?\n/)
+      .filter(l => l.startsWith('data:'))
+      .map(l => l.slice(5).trimStart());
+    if (!dataLines.length) continue;
+    const raw = dataLines.join('\n').trim();
+    if (!raw || raw === '[DONE]') continue;
+    try {
+      const parsed = JSON.parse(raw);
+      if (expectedId !== undefined && parsed?.id === expectedId) return parsed;
+      lastValid = parsed;
+    } catch {}
+  }
+  return lastValid;
+}
+
+class HttpMcpClient {
+  constructor(config, { onLog = null, onStateChange = null } = {}) {
+    this.config = config;
+    this.onLog = onLog;
+    this.onStateChange = onStateChange;
+    this.nextId = 0;
+    this.sessionId = null;
+    this.tools = [];
+    this.serverInfo = null;
+    this.instructions = '';
+    this.logs = [];
+    this.status = 'idle';
+    this.lastError = null;
+    this.startPromise = null;
+  }
+
+  pushLog(line) {
+    const text = String(line || '').trim();
+    if (!text) return;
+    this.logs.push({ ts: Date.now(), text: text.slice(0, 1000) });
+    if (this.logs.length > MAX_LOG_LINES) this.logs.splice(0, this.logs.length - MAX_LOG_LINES);
+    this.onLog?.(text);
+  }
+
+  setStatus(status, error = null) {
+    this.status = status;
+    this.lastError = error ? String(error).slice(0, 600) : null;
+    this.onStateChange?.(this.snapshot());
+  }
+
+  snapshot() {
+    return {
+      status: this.status,
+      lastError: this.lastError,
+      toolCount: this.tools.length,
+      serverInfo: this.serverInfo,
+      instructions: this.instructions,
+      pid: null,
+    };
+  }
+
+  async postJsonRpc(payload, { timeoutMs = this.config.timeoutMs || 60000, signal = null, expectResponse = true } = {}) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    const onExternalAbort = () => ac.abort();
+    signal?.addEventListener?.('abort', onExternalAbort, { once: true });
+
+    try {
+      const headers = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        ...(this.config.headers || {}),
+        ...(this.sessionId ? { 'Mcp-Session-Id': this.sessionId } : {}),
+      };
+      const res = await fetch(this.config.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: ac.signal,
+      });
+      const sid = res.headers.get('mcp-session-id');
+      if (sid) this.sessionId = sid;
+      if (!expectResponse && (res.status === 202 || res.status === 204)) return null;
+      const ctype = (res.headers.get('content-type') || '').toLowerCase();
+      const text = await res.text();
+      if (!res.ok) {
+        this.pushLog(`[HTTP ${res.status}] ${text.slice(0, 300)}`);
+        throw Error(`MCP HTTP ${res.status}${text ? ': ' + text.slice(0, 180) : ''}`);
+      }
+      if (!expectResponse || !text.trim()) return null;
+      const msg = ctype.includes('text/event-stream')
+        ? parseSseJsonRpc(text, payload.id)
+        : JSON.parse(text);
+      if (!msg) throw Error('INVALID_HTTP_MCP_RESPONSE');
+      if (msg.error) {
+        const err = Error(msg.error.message || `MCP error ${msg.error.code ?? ''}`.trim());
+        err.code = 'PLUGIN_RPC_ERROR';
+        throw err;
+      }
+      return msg.result;
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        throw Error(signal?.aborted ? 'PLUGIN_CALL_CANCELLED' : 'PLUGIN_HTTP_TIMEOUT');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onExternalAbort);
+    }
+  }
+
+  async request(method, params = {}, opts = {}) {
+    const id = ++this.nextId;
+    return this.postJsonRpc({ jsonrpc: '2.0', id, method, params }, { ...opts, expectResponse: true });
+  }
+
+  async notify(method, params = {}) {
+    try {
+      await this.postJsonRpc({ jsonrpc: '2.0', method, params }, { timeoutMs: 8000, expectResponse: false });
+    } catch {}
+  }
+
+  async ensureStarted() {
+    if (this.status === 'ready') return this.tools;
+    if (this.startPromise) return this.startPromise;
+    this.setStatus('starting', null);
+    this.startPromise = (async () => {
+      const init = await this.request('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'telra-plugins', version: '0.9.0' },
+      }, { timeoutMs: 25000 });
+      this.serverInfo = init?.serverInfo ?? null;
+      this.instructions = typeof init?.instructions === 'string' ? init.instructions.slice(0, 1200) : '';
+      await this.notify('notifications/initialized', {});
+      await this.refreshTools();
+      this.setStatus('ready', null);
+      return this.tools;
+    })().catch(err => {
+      this.startPromise = null;
+      this.setStatus('error', err?.message || 'PLUGIN_HTTP_CONNECT_FAILED');
+      throw err;
+    });
+    return this.startPromise;
+  }
+
+  async refreshTools() {
+    const allTools = [];
+    let cursor;
+    for (let page = 0; page < 8; page++) {
+      const res = await this.request('tools/list', cursor ? { cursor } : {}, { timeoutMs: 20000 });
+      if (Array.isArray(res?.tools)) allTools.push(...res.tools);
+      cursor = typeof res?.nextCursor === 'string' && res.nextCursor ? res.nextCursor : null;
+      if (!cursor) break;
+    }
+    this.tools = allTools;
+    return this.tools;
+  }
+
+  async callTool(name, args = {}, { signal = null } = {}) {
+    await this.ensureStarted();
+    return this.request('tools/call', { name, arguments: args }, { timeoutMs: this.config.timeoutMs || 60000, signal });
+  }
+
+  close(resetStatus = true) {
+    this.startPromise = null;
+    this.sessionId = null;
+    if (resetStatus) {
+      this.tools = [];
+      this.setStatus('idle', null);
+    }
+  }
+}
+
+export function createMcpPluginClient(config, opts = {}) {
+  if (config.transport === 'http') return new HttpMcpClient(config, opts);
+  if (config.transport === 'stdio') return new StdioMcpClient(config, opts);
+  fail('INVALID_PLUGIN_TRANSPORT');
+}
