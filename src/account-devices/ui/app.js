@@ -1,6 +1,7 @@
 import { element, formatTokenCount, icon, renderLive, renderThread } from './thread.js';
 import {
   createSessionCache,
+  createSidebarStatusTracker,
   decideSyncPlan,
   isValidEventRow,
   mergeIncrementalPage,
@@ -174,10 +175,11 @@ async function action(method, p = {}, opts = {}) {
     }
     case 'history': path = '/api/sessions/' + p.sessionId + '/events?afterSeq=' + p.afterSeq; break;
     case 'historyBefore': path = '/api/sessions/' + p.sessionId + '/events?beforeSeq=' + p.beforeSeq; break;
-    case 'send': path = '/api/sessions/' + p.sessionId + '/messages'; body = { requestId: p.requestId, text: p.text, ...(p.attachments?.length ? { attachments: p.attachments } : {}), ...(p.localFiles?.length ? { localFiles: p.localFiles } : {}) }; httpMethod = 'POST'; break;
+    case 'send': path = '/api/sessions/' + p.sessionId + '/messages'; body = { requestId: p.requestId, text: p.text, ...(p.attachments?.length ? { attachments: p.attachments } : {}), ...(p.localFiles?.length ? { localFiles: p.localFiles } : {}), ...(p.mode ? { mode: p.mode } : {}) }; httpMethod = 'POST'; break;
     case 'stop': path = '/api/sessions/' + p.sessionId + '/stop'; body = { requestId: p.requestId, turnId: p.turnId }; httpMethod = 'POST'; break;
     case 'removeQueuedMessage': path = '/api/sessions/' + p.sessionId + '/queue/' + p.queueId; httpMethod = 'DELETE'; break;
     case 'flushQueuedMessages': path = '/api/sessions/' + p.sessionId + '/queue/flush'; body = {}; httpMethod = 'POST'; break;
+    case 'steerQueuedMessage': path = '/api/sessions/' + p.sessionId + '/queue/' + p.queueId + '/steer'; body = {}; httpMethod = 'POST'; break;
     case 'answerQuestion': path = '/api/sessions/' + p.sessionId + '/answer'; body = { requestId: p.requestId, questionId: p.questionId, ...(p.answers !== undefined ? { answers: p.answers } : {}), ...(p.skipped !== undefined ? { skipped: p.skipped } : {}) }; httpMethod = 'POST'; break;
     case 'compactSession': path = '/api/sessions/' + p.sessionId + '/compact'; body = {}; httpMethod = 'POST'; break;
     case 'uploadAttachment': path = '/api/sessions/' + p.sessionId + '/attachments'; body = { name: p.name, mime: p.mime, dataBase64: p.dataBase64 }; httpMethod = 'POST'; break;
@@ -231,6 +233,7 @@ const ADMIN_POLL_MS = 15000;
 let pollTimer = null, lastAdminUsersSyncAt = 0, lastAdminDevicesSyncAt = 0, lastUsageSyncAt = 0;
 let knownUiVersion = null;
 const sessionCache = createSessionCache();
+const sidebarStatus = createSidebarStatusTracker();
 const CONNECT_STEPS = [
   ['authentication', '验证账号'],
   ['network_enrollment', '领取网络配置'],
@@ -982,7 +985,7 @@ function applyEventPage(page, target) {
     return;
   }
   const nextState = merged.state;
-  if (page.events?.some(r => r.event?.type === 'assistant_text' || r.event?.type === 'turn_end' || r.event?.type === 'question_prompt' || r.event?.type === 'question_answer')) {
+  if (page.events?.some(r => r.event?.type === 'assistant_text' || r.event?.type === 'turn_end' || r.event?.type === 'question_prompt' || r.event?.type === 'question_answer' || (r.event?.type === 'user_message' && r.event.steered))) {
     live.text = '';
     live.thinking = '';
   }
@@ -1014,6 +1017,9 @@ function applyEventPage(page, target) {
   renderQueuedMessages();
   historyProblem = false;
   const turnEnded = Boolean(page.events?.some(r => r.event?.type === 'turn_end'));
+  if (turnEnded && tab === 'chat' && selected === target.id && state?.user?.id != null) {
+    sidebarStatus.markEndedAndRead(state.user.id, target.id, seq);
+  }
   for (const r of page.events ?? []) {
     if (r.event?.type === 'turn_end' && r.event.context && typeof r.event.context.used === 'number') {
       liveContextBySession.set(target.id, {
@@ -1253,7 +1259,11 @@ function applyStreamMessage(msg) {
     if (!d) return;
     const view = $('timeline');
     const pinned = view.scrollHeight - view.clientHeight - view.scrollTop < 72;
-    if (d.kind === 'text' && typeof d.text === 'string') {
+    if (d.kind === 'live_reset') {
+      live.text = '';
+      live.thinking = '';
+      renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId: target.id, isWeb: !native });
+    } else if (d.kind === 'text' && typeof d.text === 'string') {
       live.text += d.text;
       renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId: target.id, isWeb: !native });
       hydrateDeferredMedia($('live'));
@@ -1459,6 +1469,7 @@ function effectiveRows(sessionId = selected, baseRows = rows) {
       type: 'user_message',
       text: item.text,
       requestId: item.requestId,
+      ...(item.steered ? { steered: true, steerMode: item.steerMode || 'native' } : {}),
       ...(item.attachments?.length ? { attachments: item.attachments } : {}),
       ...(item.localFiles?.length ? { localFiles: item.localFiles } : {}),
       _optimistic: {
@@ -1510,9 +1521,15 @@ function renderQueuedMessages() {
     return;
   }
   const paused = !s.activeTurn && serverList.length > 0;
+  const hasSteeringItem = Boolean(s.activeTurn) && (serverList.some(m => m.steered) || optList.some(m => m.steered));
   const head = element('div', undefined, 'queue-head');
   const title = element('span');
-  title.append(element('strong', `待发送指令（${total}）`), paused ? ' · 已暂停（手动停止后保留）' : ' · 当前回复完成后自动依次执行');
+  const headSubtitle = paused
+    ? ' · 已暂停（手动停止后保留）'
+    : hasSteeringItem
+      ? ' · 正在中断当前回复并切换至插队指令…'
+      : ' · 当前回复完成后自动依次执行';
+  title.append(element('strong', `待发送指令（${total}）`), headSubtitle);
   const headActions = element('div', undefined, 'queue-head-actions');
   if (paused && online) {
     const resumeBtn = element('button', '继续发送', 'queue-btn primary');
@@ -1527,6 +1544,7 @@ function renderQueuedMessages() {
     const row = element('div', undefined, 'queue-item' + (kind === 'opt' ? (item.status === 'failed' ? ' failed' : ' sending') : ''));
     row.append(element('span', `#${idx + 1}`, 'queue-idx'));
     const body = element('div', undefined, 'queue-body');
+    if (item.steered) body.append(element('span', '插队', 'queue-steer-badge'));
     const preview = String(item.text || '').replace(/\s+/g, ' ').trim();
     const txt = element('span', preview || '(仅附件)', 'queue-text');
     txt.title = item.text || '';
@@ -1535,10 +1553,22 @@ function renderQueuedMessages() {
     if (attCount > 0) body.append(element('span', `+${attCount} 文件`, 'queue-meta'));
     if (kind === 'opt') {
       body.append(element('span', item.status === 'failed' ? (item.error || '加入队列失败') : (item.label || '正在加入…'), 'queue-meta'));
+    } else if (item.steered && s.activeTurn) {
+      body.append(element('span', '即将插队执行…', 'queue-meta'));
     }
     row.append(body);
     const acts = element('div', undefined, 'queue-actions');
     if (kind === 'server') {
+      if (online && !item.steered) {
+        const isNative = s.activeTurn?.steerMode === 'native';
+        const steerBtn = element('button', s.activeTurn ? (isNative ? '引导' : '插队') : '发送', 'queue-btn steer');
+        steerBtn.type = 'button';
+        steerBtn.title = s.activeTurn
+          ? (isNative ? '立即注入当前回复进行引导' : '中断当前回复并立即插队发送')
+          : '立即发送此条指令';
+        steerBtn.onclick = () => void steerQueuedItem(s.id, item.id);
+        acts.append(steerBtn);
+      }
       const editBtn = element('button', '编辑', 'queue-btn');
       editBtn.type = 'button';
       editBtn.title = '撤回至输入框编辑';
@@ -1565,6 +1595,35 @@ function renderQueuedMessages() {
   serverList.forEach((item, i) => listEl.append(makeRow(i, item, 'server')));
   optList.forEach((item, i) => listEl.append(makeRow(serverList.length + i, item, 'opt')));
   box.replaceChildren(head, listEl);
+}
+
+async function steerQueuedItem(sessionId, queueId) {
+  try {
+    const res = await action('steerQueuedMessage', { sessionId, queueId });
+    const target = state?.sessions?.find(x => x.id === sessionId);
+    if (target) {
+      if (Array.isArray(res?.pendingMessages)) target.pendingMessages = res.pendingMessages;
+      if (res?.activeTurn !== undefined) {
+        target.activeTurn = res.activeTurn;
+        if (res.activeTurn) sidebarStatus.markRunning(state?.user?.id, sessionId);
+        syncQueueDeadlines(state.sessions);
+      }
+    }
+    if (res?.userEvent && selected === sessionId) {
+      if (res.steered && res.steerMode === 'native') {
+        live.text = '';
+        live.thinking = '';
+        renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId, isWeb: !native });
+      }
+      applyDirectUserEvent(sessionId, res.userEvent);
+      $('timeline').scrollTop = $('timeline').scrollHeight;
+    }
+    render();
+    ensureStream({ immediate: true });
+    void refresh(false);
+  } catch (err) {
+    notify(message(err));
+  }
 }
 
 async function removeQueuedItem(sessionId, queueId) {
@@ -1604,7 +1663,10 @@ async function flushQueuedForSession(sessionId) {
     const target = state?.sessions?.find(x => x.id === sessionId);
     if (target) {
       if (Array.isArray(res?.pendingMessages)) target.pendingMessages = res.pendingMessages;
-      if (res?.activeTurn) target.activeTurn = res.activeTurn;
+      if (res?.activeTurn) {
+        target.activeTurn = res.activeTurn;
+        sidebarStatus.markRunning(state?.user?.id, sessionId);
+      }
     }
     if (res?.userEvent && selected === sessionId) {
       applyDirectUserEvent(sessionId, res.userEvent);
@@ -2000,6 +2062,9 @@ function select(id, { forceReload = false, resetPending = false } = {}) {
   selected = id;
   const s = thread();
   if (s && id) {
+    if (tab === 'chat' && state?.user?.id != null) {
+      sidebarStatus.markRead(state.user.id, id, s.lastSeq);
+    }
     groups.set(s.workspaceId, true);
     const index = state.sessions.filter(t => t.workspaceId === s.workspaceId).findIndex(t => t.id === id);
     if (index >= 4) unfolded.add(s.workspaceId);
@@ -2091,6 +2156,7 @@ function loginView(localName, restore = false, detail, serverUrl) {
     browserDockLastSyncKey = '';
     resetHistory();
     sessionCache.clearMemory();
+    sidebarStatus.resetMemory();
     prunedSessionsKey = null;
     selected = projectId = consent = null;
     clearPendingAttachments();
@@ -2146,9 +2212,21 @@ function loginView(localName, restore = false, detail, serverUrl) {
   renderUpdateUI();
 }
 
+function isSessionOptimisticSending(sessionId) {
+  return getOptimisticMessages(sessionId).some(m => m.status === 'sending');
+}
+function sessionSidebarIndicator(s) {
+  return sidebarStatus.getIndicator(s, {
+    compactingSessionId,
+    optimisticSending: isSessionOptimisticSending(s.id),
+  });
+}
 function sidebar() {
   const fingerprint = JSON.stringify([selected, projectId, tab, busy, online,
-    state.sessions.map(s => [s.id, s.title, s.workspaceId, s.activeTurn ? (s.activeTurn.queued ? 'queued:' + s.activeTurn.id : 'run:' + s.activeTurn.id) : '']),
+    state.sessions.map(s => {
+      const ind = sessionSidebarIndicator(s);
+      return [s.id, s.title, s.workspaceId, ind === 'queued' && s.activeTurn ? 'queued:' + s.activeTurn.id : ind];
+    }),
     state.projects.map(p => [p.id, p.label, p.deviceId, canUseProject(p) || isRemoteAuthorized(p)]),
     state.devices.map(d => [d.id, d.name, d.online]), [...groups], [...unfolded]]);
   if (fingerprint === sidebarKey) return;
@@ -2195,17 +2273,22 @@ function sidebar() {
         const b = element('button', undefined, 'thread-row');
         b.dataset.session = s.id; b.title = s.title;
         b.append(element('span', s.title));
-        if (s.activeTurn) {
-          if (s.activeTurn.queued) {
-            const sec = queuedSecondsLeft(s.activeTurn);
-            const badge = element('span', sec > 0 ? `排队 ${sec}s` : '即将开始', 'thread-queue-badge');
-            badge.dataset.queueTurn = s.activeTurn.id;
-            b.append(badge);
-          } else {
-            const dot = element('i');
-            dot.setAttribute('aria-label', '处理中');
-            b.append(dot);
-          }
+        const indicator = sessionSidebarIndicator(s);
+        if (indicator === 'queued' && s.activeTurn) {
+          const sec = queuedSecondsLeft(s.activeTurn);
+          const badge = element('span', sec > 0 ? `排队 ${sec}s` : '即将开始', 'thread-queue-badge');
+          badge.dataset.queueTurn = s.activeTurn.id;
+          b.append(badge);
+        } else if (indicator === 'loading') {
+          const spinner = element('i', undefined, 'thread-status-loading');
+          spinner.setAttribute('aria-label', '进行中');
+          spinner.title = '进行中';
+          b.append(spinner);
+        } else if (indicator === 'done') {
+          const dot = element('i', undefined, 'thread-status-done');
+          dot.setAttribute('aria-label', '已完成');
+          dot.title = '已完成';
+          b.append(dot);
         }
         if (selected === s.id && tab === 'chat') b.setAttribute('aria-current', 'page');
         b.onclick = () => openThread(s.id);
@@ -3042,11 +3125,13 @@ async function triggerCompactContext() {
   const s = thread();
   if (!s || compactingSessionId || busy || !online || s.activeTurn) return;
   compactingSessionId = s.id;
+  sidebarStatus.markRunning(state?.user?.id, s.id);
   compactStatusSessionId = s.id;
   compactStatusKind = '';
   compactStatusText = '正在总结历史并压缩…';
   ctxPopoverPinned = true;
   renderContextMeter();
+  if (state?.user) sidebar();
   try {
     const res = await action('compactSession', { sessionId: s.id });
     if (res?.after && typeof res.after.used === 'number') {
@@ -3075,6 +3160,7 @@ async function triggerCompactContext() {
   } finally {
     compactingSessionId = null;
     renderContextMeter();
+    if (state?.user) sidebar();
   }
 }
 
@@ -3083,26 +3169,62 @@ function controls() {
   const localRevoked = isLocal(p) && (p.localMode ?? p.mode) === 'revoked';
   const failedAtt = pendingAttachments.some(a => a.status === 'error');
   const missingSelection = pendingSelectionMissing();
-  const inQueueMode = Boolean(t);
+  const inActiveTurn = Boolean(t);
+  const isNativeSteer = Boolean(t && t.steerMode === 'native');
+  const sendDisabled = busy || failedAtt || !online || !d?.online || d.disabled || !p?.ready ||
+    Boolean(missingSelection) || (!localRevoked && p.mode === 'revoked') || (!$('draft').value.trim() && !pendingAttachments.length);
+
   $('send').hidden = false;
-  $('send').classList.toggle('queue-mode', inQueueMode);
+  $('send').classList.toggle('steer-mode', inActiveTurn);
+  const sendIconUse = $('send').querySelector('use');
+  if (sendIconUse) sendIconUse.setAttribute('href', inActiveTurn ? '#i-steer' : '#i-up');
+  $('send').disabled = sendDisabled;
+  const sendLabel = missingSelection
+    ? missingSelection.message
+    : failedAtt
+      ? '有附件上传失败，请重试或改为仅传路径'
+      : inActiveTurn
+        ? (isNativeSteer ? '实时引导当前回复 (Enter)' : '中断并插队发送 (Enter)')
+        : '发送消息 (Enter)';
+  $('send').title = sendLabel;
+  $('send').setAttribute('aria-label', inActiveTurn ? (isNativeSteer ? '实时引导当前回复' : '中断并插队发送') : (missingSelection ? missingSelection.message : '发送消息'));
+
+  const queueBtn = $('queue-send');
+  if (queueBtn) {
+    queueBtn.hidden = !inActiveTurn;
+    queueBtn.disabled = sendDisabled;
+    queueBtn.title = missingSelection
+      ? missingSelection.message
+      : failedAtt
+        ? '有附件上传失败，请重试或改为仅传路径'
+        : '加入待发队列，等当前回复完成后发送 (Alt + Enter)';
+  }
+
   $('stop').hidden = !t;
   $('stop').disabled = busy || !online || Boolean(t?.cancelRequested);
   const stopLabel = t?.queued ? '取消排队' : '停止生成';
   $('stop').title = stopLabel;
   $('stop').setAttribute('aria-label', stopLabel);
   $('draft').readOnly = busy;
-  $('send').disabled = busy || failedAtt || !online || !d?.online || d.disabled || !p?.ready ||
-    Boolean(missingSelection) || (!localRevoked && p.mode === 'revoked') || (!$('draft').value.trim() && !pendingAttachments.length);
-  const sendLabel = missingSelection
-    ? missingSelection.message
-    : failedAtt
-      ? '有附件上传失败，请重试或改为仅传路径'
-      : inQueueMode
-        ? '加入待发队列 (Enter)'
-        : '发送消息 (Enter)';
-  $('send').title = sendLabel;
-  $('send').setAttribute('aria-label', inQueueMode ? '加入待发队列' : (missingSelection ? missingSelection.message : '发送消息'));
+
+  const hintEl = $('input-hint');
+  if (hintEl) {
+    const hintKey = inActiveTurn ? (isNativeSteer ? 'steer-native' : 'steer-interrupt') : 'idle';
+    if (hintEl.dataset.mode !== hintKey) {
+      hintEl.dataset.mode = hintKey;
+      const parts = hintKey === 'steer-native'
+        ? ['Enter 实时引导', 'Alt + Enter 排队', 'Shift + Enter 换行']
+        : hintKey === 'steer-interrupt'
+          ? ['Enter 中断并插队', 'Alt + Enter 排队', 'Shift + Enter 换行']
+          : ['Enter 发送', 'Shift + Enter 换行', '支持粘贴或拖入文件/图片'];
+      const nodes = [];
+      parts.forEach((part, idx) => {
+        if (idx > 0) nodes.push(element('span', '·'));
+        nodes.push(document.createTextNode(part));
+      });
+      hintEl.replaceChildren(...nodes);
+    }
+  }
   $('attach-file').disabled = busy || !online || pendingAttachments.length >= 16;
   $('context').disabled = busy || (!p && !(state.workspacePicker && !selected) && !selectableProjects().length);
   $('choose-workspace').disabled = busy || !online;
@@ -3654,9 +3776,13 @@ async function sync({ forceAdmin = false } = {}) {
     if (!selected) select(null);
   }
   if (first || (selected && !thread())) {
-    select(!native ? state.sessions[0]?.id ?? null : null, { resetPending: first });
     if (first && !native && state.user.isAdmin && new URLSearchParams(location.search).get('view') === 'devices') tab = 'admin';
+    select(!native ? state.sessions[0]?.id ?? null : null, { resetPending: first });
   }
+  sidebarStatus.syncSessions(state.user.id, state.sessions, {
+    viewingSessionId: tab === 'chat' ? selected : null,
+    compactingSessionId,
+  });
   render();
   if (first && native && !narrow.matches) $('draft').focus({ preventScroll: true });
   if (tab === 'chat') void syncHistory();
@@ -4380,6 +4506,7 @@ function enqueueSessionSend(sessionId, task) {
   return next;
 }
 function renderOptimisticView(sessionId) {
+  if (state?.user) sidebar();
   if (selected !== sessionId || tab !== 'chat') return;
   renderQueuedMessages();
   historyDirty = !drawHistory(effectiveRows(sessionId, rows), false, { force: true });
@@ -4424,7 +4551,9 @@ async function deliverOptimisticItem(sessionId, optItem, isQueuedTarget) {
         if (meta) meta.id = uploaded.id;
       }
     }
-    optItem.label = isQueuedTarget ? '正在加入队列…' : '发送中…';
+    optItem.label = optItem.sendMode === 'steer'
+      ? (isQueuedTarget ? '正在中断并插队…' : '正在发送引导…')
+      : (isQueuedTarget ? '正在加入队列…' : '发送中…');
     renderOptimisticView(sessionId);
     const sent = await action('send', {
       sessionId,
@@ -4432,6 +4561,7 @@ async function deliverOptimisticItem(sessionId, optItem, isQueuedTarget) {
       text: optItem.text,
       ...(attIds.length ? { attachments: attIds } : {}),
       ...(optItem.localFiles?.length ? { localFiles: optItem.localFiles } : {}),
+      ...(optItem.sendMode ? { mode: optItem.sendMode } : {}),
     });
     const target = state?.sessions?.find(item => item.id === sessionId) ?? null;
     if (sent?.queued) {
@@ -4440,23 +4570,34 @@ async function deliverOptimisticItem(sessionId, optItem, isQueuedTarget) {
       releaseOptimisticUploadPreviews(optItem);
       if (target) {
         if (Array.isArray(sent.pendingMessages)) target.pendingMessages = sent.pendingMessages;
-        if (sent.activeTurn) {
+        if (sent.activeTurn !== undefined) {
           target.activeTurn = sent.activeTurn;
+          if (sent.activeTurn) sidebarStatus.markRunning(state?.user?.id, sessionId);
           syncQueueDeadlines(state.sessions);
         }
       }
       renderOptimisticView(sessionId);
       if (selected === sessionId) render();
       ensureStream({ immediate: true });
+      if (sent.steered) void refresh(false);
       return;
     }
     removeFromOptimisticBucket(optimisticQueuedBySession, sessionId, optItem.requestId);
     if (sent?.userEvent?.seq) optItem.acceptedSeq = sent.userEvent.seq;
-    if (target && sent?.activeTurn) {
-      target.activeTurn = sent.activeTurn;
-      syncQueueDeadlines(state.sessions);
+    if (target) {
+      if (Array.isArray(sent?.pendingMessages)) target.pendingMessages = sent.pendingMessages;
+      if (sent?.activeTurn !== undefined) {
+        target.activeTurn = sent.activeTurn;
+        if (sent.activeTurn) sidebarStatus.markRunning(state?.user?.id, sessionId);
+        syncQueueDeadlines(state.sessions);
+      }
     }
     if (sent?.userEvent && selected === sessionId) {
+      if (sent.steered && sent.steerMode === 'native') {
+        live.text = '';
+        live.thinking = '';
+        renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId, isWeb: !native });
+      }
       applyDirectUserEvent(sessionId, sent.userEvent);
       releaseOptimisticUploadPreviews(optItem);
     } else {
@@ -4486,7 +4627,9 @@ function retryOptimisticItem(sessionId, requestId, isQueued = false) {
   if (!item || item.status === 'sending') return;
   item.status = 'sending';
   item.error = '';
-  item.label = isQueued ? '重新加入队列…' : '重新发送中…';
+  item.label = item.sendMode === 'steer'
+    ? (isQueued ? '重新插队中…' : '重新引导中…')
+    : (isQueued ? '重新加入队列…' : '重新发送中…');
   for (const att of item.uploadAtts ?? []) {
     if (att.status === 'error') { att.aborted = false; att.error = ''; }
   }
@@ -4519,7 +4662,7 @@ function dismissOptimisticItem(sessionId, requestId, isQueued = false) {
   if (removed) releaseOptimisticUploadPreviews(removed);
   renderOptimisticView(sessionId);
 }
-async function sendMessage() {
+async function sendMessage(requestedMode = null) {
   const p = project(), originalKey = keyFor();
   const rawText = $('draft').value;
   const stagedAtts = [...pendingAttachments];
@@ -4574,6 +4717,7 @@ async function sendMessage() {
       state.sessions = [s, ...state.sessions.filter(t => t.id !== s.id)];
       sessionId = s.id;
       selected = sessionId;
+      sidebarStatus.markRead(state?.user?.id, s.id, s.lastSeq ?? 0);
       if (resolvedAgent) saveLastChatSelection({ agent: resolvedAgent, model: pendingModel, effort: pendingEffort });
       resetPendingSelection();
       rows = [];
@@ -4597,11 +4741,14 @@ async function sendMessage() {
   }
 
   const targetSession = state?.sessions?.find(item => item.id === sessionId) ?? null;
+  const activeTurn = targetSession?.activeTurn ?? null;
   const hasInFlightDirect = getOptimisticMessages(sessionId).some(m => m.status === 'sending');
-  const isQueuedTarget = Boolean(targetSession?.activeTurn)
-    || hasInFlightDirect
-    || getOptimisticQueue(sessionId).length > 0
-    || (targetSession?.pendingMessages?.length ?? 0) > 0;
+  const hasActiveOrSending = Boolean(activeTurn) || hasInFlightDirect;
+  const sendMode = hasActiveOrSending
+    ? (requestedMode === 'queue' ? 'queue' : 'steer')
+    : (requestedMode === 'queue' ? 'queue' : null);
+  const isNativeSteer = Boolean(sendMode === 'steer' && activeTurn?.steerMode === 'native' && !hasInFlightDirect);
+  const isQueuedTarget = sendMode === 'queue' || (sendMode === 'steer' && !isNativeSteer);
 
   const optItem = {
     requestId,
@@ -4609,9 +4756,14 @@ async function sendMessage() {
     rawText,
     createdAt: Date.now(),
     status: 'sending',
-    label: isQueuedTarget
-      ? '正在加入队列…'
-      : (uploadAtts.some(a => !a.id) ? '正在上传附件并发送…' : '发送中…'),
+    sendMode,
+    steered: sendMode === 'steer',
+    steerMode: isNativeSteer ? 'native' : (sendMode === 'steer' ? 'interrupt' : null),
+    label: sendMode === 'steer'
+      ? (isNativeSteer ? '正在发送引导…' : '正在中断并插队…')
+      : isQueuedTarget
+        ? '正在加入队列…'
+        : (uploadAtts.some(a => !a.id) ? '正在上传附件并发送…' : '发送中…'),
     error: '',
     uploadAtts,
     attachments: uploadAtts.map(a => ({
@@ -4637,7 +4789,7 @@ async function sendMessage() {
   }
   void enqueueSessionSend(sessionId, () => deliverOptimisticItem(sessionId, optItem, isQueuedTarget));
 }
-function requestSend() {
+function requestSend(sendMode = null) {
   if (busy || $('send').hidden) return;
   const missing = pendingSelectionMissing();
   if (missing) {
@@ -4653,13 +4805,13 @@ function requestSend() {
   if ($('send').disabled) return;
   const p = project();
   if (isLocal(p) && (p.localMode ?? p.mode) === 'revoked') {
-    consent = { key: keyFor(), project: p.id, user: state.user.id };
+    consent = { key: keyFor(), project: p.id, user: state.user.id, sendMode };
     const allowed = (p.localModes ?? Object.keys(modes)).filter(mode => mode !== 'revoked');
     $('consent-mode').replaceChildren(...allowed.map(mode => new Option(modes[mode][0], mode)));
     $('consent-mode').value = 'read';
     updateConsent();
     showDialog('consent-dialog');
-  } else void sendMessage();
+  } else void sendMessage(sendMode);
 }
 function updateConsent() {
   const mode = $('consent-mode').value;
@@ -4681,7 +4833,7 @@ async function allowAndSend() {
     if (scope?.ready && scope.mode === requested && scope.localMode === requested) {
       state = next;
       $('consent-dialog').close();
-      void sendMessage();
+      void sendMessage(approved.sendMode);
       return;
     }
     await new Promise(resolve => setTimeout(resolve, 350));
@@ -4969,6 +5121,7 @@ $('delete-session').onclick = () => {
     const id = s.id;
     await action('deleteSession', { sessionId: id });
     if (state?.user?.id != null) void sessionCache.delete(state.user.id, id);
+    sidebarStatus.removeSession(state?.user?.id, id);
     select(null);
   });
 };
@@ -5329,6 +5482,7 @@ async function sendQuickContinue(promptText) {
     if (target) {
       target.activeTurn = sent.activeTurn;
       if (Array.isArray(sent.pendingMessages)) target.pendingMessages = sent.pendingMessages;
+      sidebarStatus.markRunning(state?.user?.id, s.id);
       syncQueueDeadlines(state.sessions);
     }
   }
@@ -5441,6 +5595,7 @@ async function submitQuestionCard(card, { skipped = false } = {}) {
       const target = state.sessions.find(item => item.id === s.id);
       if (target) {
         target.activeTurn = res.activeTurn;
+        sidebarStatus.markRunning(state?.user?.id, s.id);
         syncQueueDeadlines(state.sessions);
       }
       render();
@@ -6770,10 +6925,13 @@ if (!native) {
 }
 
 $('compose').onsubmit = e => { e.preventDefault(); requestSend(); };
+if ($('queue-send')) $('queue-send').onclick = () => requestSend('queue');
 $('draft').oninput = rememberInput;
 $('draft').onkeydown = e => {
-  if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.isComposing && e.keyCode !== 229) {
-    e.preventDefault(); requestSend();
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    if (e.altKey) requestSend('queue');
+    else requestSend();
   }
 };
 $('consent-mode').onchange = updateConsent;

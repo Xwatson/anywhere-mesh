@@ -832,10 +832,12 @@ export class DeviceClient {
       requestId: p.requestId, text: p.text,
       ...(p.attachments?.length ? { attachments: p.attachments } : {}),
       ...(p.localFiles?.length ? { localFiles: p.localFiles } : {}),
+      ...(p.mode ? { mode: p.mode } : {}),
     });
     if (method === 'stop') return this.api('POST', base + '/stop', { requestId: p.requestId, turnId: p.turnId });
     if (method === 'removeQueuedMessage') return this.api('DELETE', base + '/queue/' + p.queueId);
     if (method === 'flushQueuedMessages') return this.api('POST', base + '/queue/flush', {});
+    if (method === 'steerQueuedMessage') return this.api('POST', base + '/queue/' + p.queueId + '/steer', {});
     if (method === 'answerQuestion') {
       return this.api('POST', base + '/answer', {
         requestId: p.requestId,

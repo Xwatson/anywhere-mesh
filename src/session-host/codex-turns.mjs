@@ -441,11 +441,8 @@ export class CodexTurns {
     assertIdentity(remote.grant, t.binding);
     if (!remote.confirmed || remote.grant.grantVersion !== t.binding.grantVersion || remote.grant.revoked) throw Error('LOCAL_PERMISSION_CHANGED');
     const tools = listTools(remote.grant, true, remote.sandbox?.supportedTools, remote.sandbox).filter(tool => workspaceNames.has(tool.name) || isPluginToolName(tool.name));
-    const sessionAtts = this.db.attachments(t.sessionId);
-    if (sessionAtts.length) {
-      tools.push(SESSION_TOOLS[0]);
-      if (tools.some(x => x.name === 'workspace_write_file')) tools.push(SESSION_TOOLS[1]);
-    }
+    tools.push(SESSION_TOOLS[0]);
+    if (tools.some(x => x.name === 'workspace_write_file')) tools.push(SESSION_TOOLS[1]);
     if (tools.some(x => x.name === 'workspace_read_file')) tools.push(SESSION_TOOLS[2]);
     tools.push(...MEMORY_TOOLS);
     tools.sandbox = remote.sandbox;
@@ -816,7 +813,14 @@ export class CodexTurns {
     const socket = createConnection(this.socketPath);
     const connected = once(socket, 'connect');
     socket.on('error', () => {});
-    const run = { socket, ready: Promise.withResolvers(), end: Promise.withResolvers(), queue: Promise.resolve(), messages: [], thoughts: [], deltaByItem: new Map(), timeoutCode: null, usage: null, context: null, model: null, tools: new Set(), pendingQuestionId: null, guard: new TurnToolGuard(this.toolBudget, this.db.listTurnCalls(t.id)) };
+    const run = {
+      socket, ready: Promise.withResolvers(), end: Promise.withResolvers(), queue: Promise.resolve(),
+      messages: [], thoughts: [], deltaByItem: new Map(),
+      persistedMessageIds: new Set(), persistedThoughtIds: new Set(),
+      flushedDeltaPrefix: new Map(), flushedPartialCount: 0, steerSeq: 0,
+      timeoutCode: null, usage: null, context: null, model: null, tools: new Set(), pendingQuestionId: null,
+      guard: new TurnToolGuard(this.toolBudget, this.db.listTurnCalls(t.id)),
+    };
     run.end.promise.catch(() => {});
     this.active.set(t.id, run);
     const initialModel = (() => { try { return this.host.session(t.sessionId)?.options?.model ?? null; } catch { return null; } })();
@@ -973,27 +977,21 @@ export class CodexTurns {
       run.turnId = turn.id;
       this.save(t.id, { modelTurnId: turn.id, binding: { ...t.binding, turnId: turn.id } });
       run.ready.resolve(turn.id);
+      this.host.emit('state');
       if (this.turn(t.id).cancelRequested) await this.interrupt(t.id);
       const ended = await run.end.promise;
       if (run.timeoutCode) throw Error(run.timeoutCode);
       if (ended.id !== turn.id || ended.status !== 'completed') throw Error('CODEX_TURN_INCOMPLETE');
       await run.queue;
       if (this.turn(t.id).cancelRequested) throw Error('TURN_STOPPED');
-      const messages = run.messages.filter(m => m.turnId === turn.id && typeof m.text === 'string' && m.text.length);
-      if (!messages.length) throw Error('CODEX_EMPTY_RESPONSE');
-      const thoughts = run.thoughts.filter(m => m.turnId === turn.id && m.text);
+      const hasAnyMessage = run.messages.some(m => m.turnId === turn.id && typeof m.text === 'string' && m.text.length)
+        || run.persistedMessageIds.size > 0
+        || run.flushedPartialCount > 0;
+      if (!hasAnyMessage) throw Error('CODEX_EMPTY_RESPONSE');
       const durationMs = ended.durationMs ?? (Date.now() - startedAt);
       const usage = run.usage ? { inputTokens: run.usage.inputTokens, outputTokens: run.usage.outputTokens, cachedInputTokens: run.usage.cachedInputTokens } : undefined;
       this.db.tx(() => {
-        for (const th of thoughts) {
-          this.db.append(t.sessionId, { type: 'thinking', id: th.id, text: th.text, engine: 'codex' });
-        }
-        for (const m of messages) {
-          const cleanText = sanitizeHostPlaceholderLinks(m.text, this.cwd);
-          for (let pos = 0; pos < cleanText.length; pos += 16000) {
-            this.db.append(t.sessionId, { type: 'assistant_text', id: m.id + '-' + pos, text: cleanText.slice(pos, pos + 16000), engine: 'codex' });
-          }
-        }
+        this.flushLiveOutputInTx(t, run, { includePartial: false, final: true });
         this.save(t.id, { modelFinished: true, durationMs, usage, ...(run.context ? { context: run.context } : {}), model: run.model });
         persistedOutput = true;
       });
@@ -1004,24 +1002,7 @@ export class CodexTurns {
       const usage = run.usage ? { inputTokens: run.usage.inputTokens, outputTokens: run.usage.outputTokens, cachedInputTokens: run.usage.cachedInputTokens } : undefined;
       this.db.tx(() => {
         if (!persistedOutput) {
-          const partialThoughts = run.thoughts.filter(th => (!run.turnId || th.turnId === run.turnId) && th.text);
-          for (const th of partialThoughts) {
-            this.db.append(t.sessionId, { type: 'thinking', id: th.id, text: th.text, engine: 'codex' });
-          }
-          const completedMsgs = run.messages.filter(m => (!run.turnId || m.turnId === run.turnId) && typeof m.text === 'string' && m.text.trim());
-          for (const m of completedMsgs) {
-            const cleanText = sanitizeHostPlaceholderLinks(m.text, this.cwd);
-            for (let pos = 0; pos < cleanText.length; pos += 16000) {
-              this.db.append(t.sessionId, { type: 'assistant_text', id: m.id + '-partial-' + pos, text: cleanText.slice(pos, pos + 16000), engine: 'codex' });
-            }
-          }
-          for (const [itemId, txt] of run.deltaByItem.entries()) {
-            if (!txt || !txt.trim()) continue;
-            const cleanText = sanitizeHostPlaceholderLinks(txt, this.cwd);
-            for (let pos = 0; pos < cleanText.length; pos += 16000) {
-              this.db.append(t.sessionId, { type: 'assistant_text', id: itemId + '-partial-' + pos, text: cleanText.slice(pos, pos + 16000), engine: 'codex' });
-            }
-          }
+          this.flushLiveOutputInTx(t, run, { includePartial: true, final: true });
           persistedOutput = true;
         }
         this.save(t.id, {
@@ -1047,6 +1028,109 @@ export class CodexTurns {
       try { await this.reconcile(this.turn(t.id)); }
       finally { this.active.delete(t.id); }
     }
+  }
+
+  flushLiveOutputInTx(t, run, { includePartial = false, final = false } = {}) {
+    const eligibleThoughts = run.thoughts.filter(th => (!run.turnId || th.turnId === run.turnId) && th.text && !run.persistedThoughtIds.has(th.id));
+    for (const th of eligibleThoughts) {
+      run.persistedThoughtIds.add(th.id);
+      this.db.append(t.sessionId, { type: 'thinking', id: th.id, text: th.text, engine: 'codex' });
+    }
+    const eligibleMsgs = run.messages.filter(m => (!run.turnId || m.turnId === run.turnId) && typeof m.text === 'string' && m.text.length && !run.persistedMessageIds.has(m.id));
+    for (const m of eligibleMsgs) {
+      run.persistedMessageIds.add(m.id);
+      const key = String(m.id ?? '');
+      const flushedPrefix = key ? (run.flushedDeltaPrefix.get(key) ?? '') : '';
+      let remaining = m.text;
+      if (flushedPrefix) {
+        run.flushedDeltaPrefix.delete(key);
+        if (remaining.startsWith(flushedPrefix)) remaining = remaining.slice(flushedPrefix.length);
+        else if (remaining === flushedPrefix) remaining = '';
+      }
+      const cleanText = sanitizeHostPlaceholderLinks(remaining, this.cwd);
+      if (!cleanText.trim()) continue;
+      const idBase = flushedPrefix ? `${m.id}-cont` : String(m.id);
+      for (let pos = 0; pos < cleanText.length; pos += 16000) {
+        this.db.append(t.sessionId, { type: 'assistant_text', id: `${idBase}-${pos}`, text: cleanText.slice(pos, pos + 16000), engine: 'codex' });
+      }
+    }
+    if (includePartial) {
+      for (const [itemId, txt] of run.deltaByItem.entries()) {
+        if (!txt || !txt.trim()) continue;
+        const prevFlushed = run.flushedDeltaPrefix.get(itemId) ?? '';
+        let chunk = txt;
+        if (prevFlushed) {
+          if (chunk.startsWith(prevFlushed)) chunk = chunk.slice(prevFlushed.length);
+          else if (chunk === prevFlushed) chunk = '';
+        }
+        if (!chunk || !chunk.trim()) continue;
+        const cleanText = sanitizeHostPlaceholderLinks(chunk, this.cwd);
+        const tag = final ? 'partial' : `steer${run.steerSeq}`;
+        for (let pos = 0; pos < cleanText.length; pos += 16000) {
+          this.db.append(t.sessionId, { type: 'assistant_text', id: `${itemId}-${tag}-${pos}`, text: cleanText.slice(pos, pos + 16000), engine: 'codex' });
+        }
+        run.flushedDeltaPrefix.set(itemId, txt);
+        run.flushedPartialCount++;
+      }
+    }
+  }
+
+  canNativeSteer(id) {
+    const run = this.active.get(id);
+    const t = this.turn(id);
+    return Boolean(run && run.app && run.threadId && run.turnId && !run.ending && t && !t.done && !t.cancelRequested);
+  }
+
+  async steer(id, { requestId, text, attachments = [], publicAttachments = [], localFiles = [] }) {
+    const run = this.active.get(id);
+    const t = this.turn(id);
+    if (!run || !run.app || !run.threadId || !run.turnId || run.ending || !t || t.done || t.cancelRequested) {
+      return { ok: false, reason: 'NOT_STEERABLE' };
+    }
+    if (run.pendingQuestionId) {
+      this.cancelPendingQuestion(id, { cancelled: false });
+    }
+    const images = attachments.filter(a => IMAGE_MIMES.has(a.mime) && a.size <= 10 * 1024 * 1024);
+    const promptText = describeAttachments(text, attachments, localFiles);
+    const input = [
+      { type: 'text', text: promptText },
+      ...images.map(a => ({ type: 'localImage', path: a.path })),
+    ];
+    run.touch?.();
+    try {
+      await run.app.call('turn/steer', {
+        threadId: run.threadId,
+        expectedTurnId: run.turnId,
+        input,
+      });
+    } catch (error) {
+      return { ok: false, reason: 'RPC_FAILED', error: String(error?.message || 'STEER_FAILED') };
+    }
+    run.touch?.();
+    let userEvent = null;
+    this.db.tx(() => {
+      run.steerSeq = (run.steerSeq ?? 0) + 1;
+      this.flushLiveOutputInTx(t, run, { includePartial: true, final: false });
+      userEvent = this.db.append(t.sessionId, {
+        type: 'user_message',
+        text,
+        requestId,
+        steered: true,
+        steerMode: 'native',
+        ...(publicAttachments.length ? { attachments: publicAttachments } : {}),
+        ...(localFiles.length ? { localFiles } : {}),
+      });
+    });
+    this.host.delta(t.sessionId, { kind: 'live_reset', turnId: t.id });
+    this.host.emit('events', t.sessionId);
+    this.host.emit('state');
+    return {
+      ok: true,
+      turnId: t.id,
+      userEvent,
+      acceptedSeq: userEvent?.seq ?? this.host.session(t.sessionId).lastSeq,
+      steerMode: 'native',
+    };
   }
 
   async interrupt(id) {
@@ -1120,9 +1204,15 @@ export class CodexTurns {
     this.db.tx(() => {
       if (this.turn(t.id).consumed) return;
       finalized = true;
-      const label = state === 'cancelled' ? '已停止生成。' : formatCodexInterruptLabel(latest.error);
+      const steeredCancel = state === 'cancelled' && latest.cancelReason === 'steer';
+      const label = steeredCancel
+        ? '已转向处理新引导。'
+        : state === 'cancelled'
+          ? '已停止生成。'
+          : formatCodexInterruptLabel(latest.error);
       const endRow = this.db.append(t.sessionId, {
         type: 'turn_end', turnId: t.id, ok: state === 'succeeded', engine: 'codex',
+        ...(steeredCancel ? { steered: true } : {}),
         ...(state === 'succeeded' ? {} : { error: label }),
         ...(latest.durationMs ? { durationMs: latest.durationMs } : {}),
         ...(latest.model ? { model: latest.model } : {}),

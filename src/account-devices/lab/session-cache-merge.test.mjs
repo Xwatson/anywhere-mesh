@@ -7,6 +7,7 @@ import test from 'node:test';
 import { SessionStore } from '../../session-host/store.mjs';
 import {
   createSessionCache,
+  createSidebarStatusTracker,
   decideSyncPlan,
   mergeIncrementalPage,
   mergeOlderPage,
@@ -270,3 +271,99 @@ test('createSessionCache persists to IndexedDB backend and hydrates cold memory 
   assert.deepEqual(restored?.events.map(r => r.seq), [1, 2]);
   assert.ok(cache2.getSync(7, 's-persist'), 'IndexedDB read should warm in-memory cache');
 });
+
+function createMemoryStorage() {
+  const map = new Map();
+  return {
+    getItem(k) { return map.has(k) ? map.get(k) : null; },
+    setItem(k, v) { map.set(k, String(v)); },
+    removeItem(k) { map.delete(k); },
+  };
+}
+
+test('createSidebarStatusTracker shows loading while running, green dot only on unread completion, and clears when opened', () => {
+  const storage = createMemoryStorage();
+  const tracker = createSidebarStatusTracker({ storage });
+
+  const idleOld = { id: 's-old', lastSeq: 12, activeTurn: null, compacting: false };
+  const runningBg = { id: 's-run', lastSeq: 4, activeTurn: { id: 't1', state: 'running', queued: false }, compacting: false };
+  const queuedBg = { id: 's-q', lastSeq: 2, activeTurn: { id: 't2', state: 'queued', queued: true }, compacting: false };
+  const viewingActive = { id: 's-cur', lastSeq: 6, activeTurn: { id: 't3', state: 'running', queued: false }, compacting: false };
+
+  // Initial sync: existing idle history must NOT show green dot; running -> loading; queued -> queued
+  tracker.syncSessions(1, [idleOld, runningBg, queuedBg, viewingActive], { viewingSessionId: 's-cur' });
+  assert.equal(tracker.getIndicator(idleOld), 'idle');
+  assert.equal(tracker.getIndicator(runningBg), 'loading');
+  assert.equal(tracker.getIndicator(queuedBg), 'queued');
+  assert.equal(tracker.getIndicator(viewingActive), 'loading');
+
+  // Optimistic sending or local compacting also displays loading immediately
+  assert.equal(tracker.getIndicator(idleOld, { optimisticSending: true }), 'loading');
+  assert.equal(tracker.getIndicator(idleOld, { compactingSessionId: 's-old' }), 'loading');
+
+  // Background sessions finish while user is still viewing s-cur, and s-cur also finishes
+  const runningBgDone = { id: 's-run', lastSeq: 8, activeTurn: null, compacting: false };
+  const queuedBgDone = { id: 's-q', lastSeq: 5, activeTurn: null, compacting: false };
+  const viewingDone = { id: 's-cur', lastSeq: 10, activeTurn: null, compacting: false };
+  tracker.syncSessions(1, [idleOld, runningBgDone, queuedBgDone, viewingDone], { viewingSessionId: 's-cur' });
+
+  assert.equal(tracker.getIndicator(idleOld), 'idle');
+  assert.equal(tracker.getIndicator(runningBgDone), 'done', 'background finished session should show green dot');
+  assert.equal(tracker.getIndicator(queuedBgDone), 'done', 'queued-then-finished background session should show green dot');
+  assert.equal(tracker.getIndicator(viewingDone), 'idle', 'currently viewed session should NOT show unread green dot');
+
+  // Opening a done session clears its green dot immediately
+  tracker.markRead(1, 's-run', runningBgDone.lastSeq);
+  assert.equal(tracker.getIndicator(runningBgDone), 'idle');
+  assert.equal(tracker.getIndicator(queuedBgDone), 'done');
+
+  // Starting a new turn on a done session replaces green dot with loading
+  const queuedRestarted = { id: 's-q', lastSeq: 6, activeTurn: { id: 't4', state: 'running', queued: false }, compacting: false };
+  tracker.syncSessions(1, [idleOld, runningBgDone, queuedRestarted, viewingDone], { viewingSessionId: 's-run' });
+  assert.equal(tracker.getIndicator(queuedRestarted), 'loading');
+  assert.equal(tracker.hasUnreadDone('s-q'), false);
+
+  // Fast background completion between idle polls (detected via lastSeq increase)
+  const fastFinished = { id: 's-old', lastSeq: 15, activeTurn: null, compacting: false };
+  tracker.syncSessions(1, [fastFinished, runningBgDone, queuedRestarted, viewingDone], { viewingSessionId: 's-run' });
+  assert.equal(tracker.getIndicator(fastFinished), 'done');
+});
+
+test('createSidebarStatusTracker persists unread/running state across reload and handles viewed SSE turn_end & user isolation', () => {
+  const storage = createMemoryStorage();
+  const t1 = createSidebarStatusTracker({ storage });
+
+  // User starts a turn in s-a, switches away before first poll, and s-b is viewed when turn_end arrives via SSE
+  t1.syncSessions('u1', [
+    { id: 's-a', lastSeq: 1, activeTurn: null },
+    { id: 's-b', lastSeq: 2, activeTurn: { id: 'tb', queued: false } },
+  ], { viewingSessionId: 's-b' });
+  t1.markRunning('u1', 's-a');
+  // User saw turn_end on s-b via SSE, then navigated away before next state poll
+  t1.markEndedAndRead('u1', 's-b', 4);
+
+  // Simulate app reload with a fresh tracker instance backed by same storage
+  const t2 = createSidebarStatusTracker({ storage });
+  const aDone = { id: 's-a', lastSeq: 3, activeTurn: null };
+  const bDone = { id: 's-b', lastSeq: 4, activeTurn: null };
+  t2.syncSessions('u1', [aDone, bDone], { viewingSessionId: null });
+
+  assert.equal(t2.getIndicator(aDone), 'done', 'session marked running before reload should show green dot once finished');
+  assert.equal(t2.getIndicator(bDone), 'idle', 'session already seen at turn_end should stay read after switching away');
+
+  // Reload again: unread green dot for s-a persists until opened
+  const t3 = createSidebarStatusTracker({ storage });
+  t3.syncSessions('u1', [aDone, bDone], { viewingSessionId: 's-b' });
+  assert.equal(t3.getIndicator(aDone), 'done');
+
+  // Different user has isolated state
+  t3.syncSessions('u2', [{ id: 's-a', lastSeq: 3, activeTurn: null }], { viewingSessionId: null });
+  assert.equal(t3.getIndicator(aDone), 'idle');
+
+  // Deleting a session cleans up its unread dot
+  t3.syncSessions('u1', [aDone, bDone], { viewingSessionId: 's-b' });
+  assert.equal(t3.getIndicator(aDone), 'done');
+  t3.removeSession('u1', 's-a');
+  assert.equal(t3.hasUnreadDone('s-a'), false);
+});
+

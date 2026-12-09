@@ -137,8 +137,17 @@ function publicPendingMessages(session) {
     text: m.text,
     ...(m.attachments?.length ? { attachments: m.attachments } : {}),
     ...(m.localFiles?.length ? { localFiles: m.localFiles } : {}),
+    ...(m.steered ? { steered: true } : {}),
     createdAt: m.createdAt,
   }));
+}
+
+function insertSteerPendingItem(list, item) {
+  const next = Array.isArray(list) ? [...list] : [];
+  let insertAt = 0;
+  while (insertAt < next.length && next[insertAt]?.steered) insertAt++;
+  next.splice(insertAt, 0, item);
+  return next;
 }
 
 const AUTO_RESUME_ERRORS = new Set([
@@ -364,10 +373,15 @@ export class SessionHost extends EventEmitter {
     if (!t) return null;
     const q = !t.done ? this.launchLimiter?.status(t.id) : null;
     const pendingQ = !t.done && t.engine === 'codex' ? this.codex?.pendingQuestionForTurn?.(t.id) : null;
+    const steerMode = !t.done && !q && t.engine === 'codex' && this.codex?.canNativeSteer?.(t.id) ? 'native' : 'interrupt';
     return {
       id: t.id, sessionId: t.sessionId, workspaceId: t.workspaceId, operationId: t.operationId ?? null,
+      engine: t.engine ?? null,
       state: q ? 'queued' : (pendingQ ? 'waiting_input' : t.state), done: Boolean(t.done), consumed: Boolean(t.consumed),
-      cancelRequested: Boolean(t.cancelRequested), outcome: t.outcome ?? null,
+      cancelRequested: Boolean(t.cancelRequested),
+      ...(t.cancelReason ? { cancelReason: t.cancelReason } : {}),
+      outcome: t.outcome ?? null,
+      steerMode,
       ...(pendingQ ? { waitingForInput: true, pendingQuestionId: pendingQ.id } : {}),
       ...(q ? { queued: true, queuePosition: q.position, queueRemainingMs: q.remainingMs, queueDelayMs: q.delayMs } : {}),
     };
@@ -723,8 +737,21 @@ export class SessionHost extends EventEmitter {
       text: `Displayed ${images.length} image(s) inline in chat:\n${lines.join('\n')}`,
     };
   }
+  async triggerInterruptForTurn(t) {
+    if (!t || t.done) return;
+    if (this.launchLimiter?.cancel(t.id)) {
+      this.queued.delete(t.id);
+      this.finishQueuedTurn(t.id);
+      return;
+    }
+    if (t.engine === 'codex') await this.codex?.interrupt(t.id);
+    else if (t.engine === 'antigravity') await this.antigravity?.interrupt(t.id);
+    else await this.broker(this.workspace(t.workspaceId), 'stopTurn', { sessionId: t.sessionId, turnId: t.id, turnEpoch: 1 });
+  }
   async send(sessionId, body) {
-    fields(body,['requestId','text'],['attachments','localFiles']); uuid(body.requestId); text(body.text);
+    fields(body,['requestId','text'],['attachments','localFiles','mode']); uuid(body.requestId); text(body.text);
+    const mode = body.mode ?? 'queue';
+    if (mode !== 'queue' && mode !== 'steer') throw Error('INVALID_FIELDS');
     const attIds = body.attachments ?? [];
     if (!Array.isArray(attIds) || attIds.length > 8) throw Error('INVALID_FIELDS');
     const localFiles = normalizeLocalFiles(body.localFiles);
@@ -739,11 +766,13 @@ export class SessionHost extends EventEmitter {
       kind: 'send', sessionId, text: body.text,
       ...(attIds.length ? { attachments: attIds } : {}),
       ...(localFiles.length ? { localFiles } : {}),
+      ...(body.mode ? { mode: body.mode } : {}),
     };
     const prior = this.store.request(body.requestId,payload);
     if (prior) return prior;
 
-    const enqueueWhileActive = () => {
+    const enqueueWhileActive = (asSteer = false) => {
+      let turnToInterrupt = null;
       const queuedResult = this.store.tx(() => {
         const existing = this.store.request(body.requestId, payload);
         if (existing) return existing;
@@ -758,18 +787,28 @@ export class SessionHost extends EventEmitter {
           attachmentIds: attIds,
           attachments: publicAtts,
           localFiles,
+          ...(asSteer ? { steered: true } : {}),
           createdAt: Date.now(),
         };
-        list.push(item);
-        const updatedSession = { ...cur, pendingMessages: list, updatedAt: Date.now() };
+        const nextList = asSteer ? insertSteerPendingItem(list, item) : [...list, item];
+        if (asSteer) {
+          const curTurn = this.store.get('turns', cur.activeTurnId);
+          if (curTurn && !curTurn.done) {
+            const nextTurn = { ...curTurn, cancelRequested: true, cancelReason: 'steer' };
+            this.store.put('turns', curTurn.id, nextTurn);
+            turnToInterrupt = nextTurn;
+          }
+        }
+        const updatedSession = { ...cur, pendingMessages: nextList, updatedAt: Date.now() };
         this.store.put('sessions', cur.id, updatedSession);
         const pendingMessages = publicPendingMessages(updatedSession);
-        const queuedMessage = pendingMessages[pendingMessages.length - 1];
+        const queuedMessage = pendingMessages.find(m => m.id === item.id) ?? pendingMessages[pendingMessages.length - 1];
         const reply = {
           sessionId: cur.id,
           workspaceId: w.id,
           historyEpoch: cur.historyEpoch,
           queued: true,
+          ...(asSteer ? { steered: true, steerMode: 'interrupt' } : {}),
           queuedMessage,
           pendingMessages,
         };
@@ -777,20 +816,78 @@ export class SessionHost extends EventEmitter {
         return reply;
       });
       if (!queuedResult) return null;
-      const latestSession = this.session(s.id);
-      const pendingMessages = publicPendingMessages(latestSession);
-      this.delta(s.id, { kind: 'pending_queue', sessionId: s.id, pendingMessages });
-      this.emit('state');
-      return {
-        ...queuedResult,
-        pendingMessages,
-        activeTurn: latestSession.activeTurnId ? this.publicTurn(this.store.get('turns', latestSession.activeTurnId)) : null,
-      };
+      return { queuedResult, turnToInterrupt };
     };
 
     if (s.activeTurnId) {
-      const queued = enqueueWhileActive();
-      if (queued) return queued;
+      if (mode === 'steer') {
+        const activeTurn = this.store.get('turns', s.activeTurnId);
+        if (
+          activeTurn && !activeTurn.done && !activeTurn.cancelRequested &&
+          activeTurn.engine === 'codex' && this.codex?.canNativeSteer?.(activeTurn.id)
+        ) {
+          const steered = await this.codex.steer(activeTurn.id, {
+            requestId: body.requestId,
+            text: body.text,
+            attachments: resolvedAtts,
+            publicAttachments: publicAtts,
+            localFiles,
+          });
+          if (steered?.ok) {
+            const latestSession = this.session(s.id);
+            const pendingMessages = publicPendingMessages(latestSession);
+            const reply = {
+              sessionId: latestSession.id,
+              workspaceId: w.id,
+              historyEpoch: latestSession.historyEpoch,
+              turnId: activeTurn.id,
+              acceptedSeq: steered.acceptedSeq,
+              userEvent: steered.userEvent,
+              steered: true,
+              steerMode: 'native',
+              pendingMessages,
+            };
+            this.store.tx(() => {
+              const existing = this.store.request(body.requestId, payload);
+              if (!existing) this.store.receipt(body.requestId, payload, reply);
+            });
+            return {
+              ...reply,
+              activeTurn: latestSession.activeTurnId ? this.publicTurn(this.store.get('turns', latestSession.activeTurnId)) : null,
+            };
+          }
+        }
+        // Fallback: if turn is still active (e.g. Antigravity, preparing/queued, or native steer failed),
+        // interrupt the active turn with cancelReason='steer' and place this message at head of queue.
+        const interrupted = enqueueWhileActive(true);
+        if (interrupted) {
+          const { queuedResult, turnToInterrupt } = interrupted;
+          const latestSession = this.session(s.id);
+          const pendingMessages = publicPendingMessages(latestSession);
+          this.delta(s.id, { kind: 'pending_queue', sessionId: s.id, pendingMessages });
+          this.emit('state');
+          if (turnToInterrupt) await this.triggerInterruptForTurn(turnToInterrupt);
+          const refreshedSession = this.session(s.id);
+          return {
+            ...queuedResult,
+            pendingMessages: publicPendingMessages(refreshedSession),
+            activeTurn: refreshedSession.activeTurnId ? this.publicTurn(this.store.get('turns', refreshedSession.activeTurnId)) : null,
+          };
+        }
+      } else {
+        const queued = enqueueWhileActive(false);
+        if (queued) {
+          const latestSession = this.session(s.id);
+          const pendingMessages = publicPendingMessages(latestSession);
+          this.delta(s.id, { kind: 'pending_queue', sessionId: s.id, pendingMessages });
+          this.emit('state');
+          return {
+            ...queued.queuedResult,
+            pendingMessages,
+            activeTurn: latestSession.activeTurnId ? this.publicTurn(this.store.get('turns', latestSession.activeTurnId)) : null,
+          };
+        }
+      }
     }
 
     const diagnostic = /^\s*\/(?:read|list|search|append|build|long|run|help)(?:\s|$)/.test(body.text);
@@ -819,10 +916,12 @@ export class SessionHost extends EventEmitter {
     this.store.ensureCapacity(1024*1024);
     if (this.store.all('turns').length >= 2000) throw Error('TURN_LIMIT');
     let queuedFallback = false;
+    let fallbackTurnToInterrupt = null;
     const result = this.store.tx(()=>{
       const existing = this.store.request(body.requestId,payload); if(existing)return existing;
       const curSession = this.session(s.id);
       if (curSession.activeTurnId) {
+        const asSteer = mode === 'steer';
         const list = Array.isArray(curSession.pendingMessages) ? [...curSession.pendingMessages] : [];
         if (list.length >= MAX_PENDING_MESSAGES) throw Error('QUEUE_LIMIT');
         const item = {
@@ -832,18 +931,28 @@ export class SessionHost extends EventEmitter {
           attachmentIds: attIds,
           attachments: publicAtts,
           localFiles,
+          ...(asSteer ? { steered: true } : {}),
           createdAt: Date.now(),
         };
-        list.push(item);
-        const updatedSession = { ...curSession, pendingMessages: list, updatedAt: Date.now() };
+        const nextList = asSteer ? insertSteerPendingItem(list, item) : [...list, item];
+        if (asSteer) {
+          const curTurn = this.store.get('turns', curSession.activeTurnId);
+          if (curTurn && !curTurn.done) {
+            const nextTurn = { ...curTurn, cancelRequested: true, cancelReason: 'steer' };
+            this.store.put('turns', curTurn.id, nextTurn);
+            fallbackTurnToInterrupt = nextTurn;
+          }
+        }
+        const updatedSession = { ...curSession, pendingMessages: nextList, updatedAt: Date.now() };
         this.store.put('sessions', curSession.id, updatedSession);
         const pendingMessages = publicPendingMessages(updatedSession);
-        const queuedMessage = pendingMessages[pendingMessages.length - 1];
+        const queuedMessage = pendingMessages.find(m => m.id === item.id) ?? pendingMessages[pendingMessages.length - 1];
         const reply = {
           sessionId: curSession.id,
           workspaceId: w.id,
           historyEpoch: curSession.historyEpoch,
           queued: true,
+          ...(asSteer ? { steered: true, steerMode: 'interrupt' } : {}),
           queuedMessage,
           pendingMessages,
         };
@@ -881,10 +990,12 @@ export class SessionHost extends EventEmitter {
       const pendingMessages = publicPendingMessages(latestSession);
       this.delta(s.id, { kind: 'pending_queue', sessionId: s.id, pendingMessages });
       this.emit('state');
+      if (fallbackTurnToInterrupt) await this.triggerInterruptForTurn(fallbackTurnToInterrupt);
+      const refreshedSession = this.session(s.id);
       return {
         ...result,
-        pendingMessages,
-        activeTurn: latestSession.activeTurnId ? this.publicTurn(this.store.get('turns', latestSession.activeTurnId)) : null,
+        pendingMessages: publicPendingMessages(refreshedSession),
+        activeTurn: refreshedSession.activeTurnId ? this.publicTurn(this.store.get('turns', refreshedSession.activeTurnId)) : null,
       };
     }
     this.emit('events',s.id);
@@ -895,6 +1006,109 @@ export class SessionHost extends EventEmitter {
       else this.track(this.dispatch(turn));
     }
     return { ...result, activeTurn: this.publicTurn(this.store.get('turns', result.turnId)) };
+  }
+  async steerPendingMessage(sessionId, queueId) {
+    uuid(queueId);
+    const s = this.session(sessionId);
+    const list = Array.isArray(s.pendingMessages) ? s.pendingMessages : [];
+    const item = list.find(m => m.id === queueId);
+    if (!item) throw Error('QUEUE_ITEM_NOT_FOUND');
+
+    if (s.activeTurnId) {
+      const activeTurn = this.store.get('turns', s.activeTurnId);
+      if (
+        activeTurn && !activeTurn.done && !activeTurn.cancelRequested &&
+        activeTurn.engine === 'codex' && this.codex?.canNativeSteer?.(activeTurn.id)
+      ) {
+        const attIds = Array.isArray(item.attachmentIds) ? item.attachmentIds : [];
+        const resolvedAtts = [];
+        for (const id of attIds) {
+          try {
+            const { att, path } = this.attachmentPath(sessionId, id);
+            resolvedAtts.push({ id: att.id, name: att.name, mime: att.mime, size: att.size, path });
+          } catch {}
+        }
+        const publicAtts = resolvedAtts.map(({ id, name, mime, size }) => ({ id, name, mime, size }));
+        const steered = await this.codex.steer(activeTurn.id, {
+          requestId: item.requestId,
+          text: item.text,
+          attachments: resolvedAtts,
+          publicAttachments: publicAtts,
+          localFiles: Array.isArray(item.localFiles) ? item.localFiles : [],
+        });
+        if (steered?.ok) {
+          const updatedPending = this.store.tx(() => {
+            const cur = this.session(sessionId);
+            const curList = Array.isArray(cur.pendingMessages) ? cur.pendingMessages : [];
+            const next = curList.filter(m => m.id !== queueId);
+            const nextSession = { ...cur, pendingMessages: next, updatedAt: Date.now() };
+            this.store.put('sessions', cur.id, nextSession);
+            return publicPendingMessages(nextSession);
+          });
+          this.delta(sessionId, { kind: 'pending_queue', sessionId, pendingMessages: updatedPending });
+          this.emit('state');
+          const latest = this.session(sessionId);
+          return {
+            ok: true,
+            steered: true,
+            steerMode: 'native',
+            turnId: activeTurn.id,
+            acceptedSeq: steered.acceptedSeq,
+            userEvent: steered.userEvent,
+            pendingMessages: updatedPending,
+            activeTurn: latest.activeTurnId ? this.publicTurn(this.store.get('turns', latest.activeTurnId)) : null,
+          };
+        }
+      }
+    }
+
+    let turnToInterrupt = null;
+    let shouldStartNow = false;
+    const pendingAfter = this.store.tx(() => {
+      const cur = this.session(sessionId);
+      const curList = Array.isArray(cur.pendingMessages) ? [...cur.pendingMessages] : [];
+      const idx = curList.findIndex(m => m.id === queueId);
+      if (idx < 0) throw Error('QUEUE_ITEM_NOT_FOUND');
+      const [picked] = curList.splice(idx, 1);
+      const promoted = { ...picked, steered: true };
+      const nextList = insertSteerPendingItem(curList, promoted);
+      const nextSession = { ...cur, pendingMessages: nextList, updatedAt: Date.now() };
+      this.store.put('sessions', cur.id, nextSession);
+      if (cur.activeTurnId) {
+        const curTurn = this.store.get('turns', cur.activeTurnId);
+        if (curTurn && !curTurn.done) {
+          const nextTurn = { ...curTurn, cancelRequested: true, cancelReason: 'steer' };
+          this.store.put('turns', curTurn.id, nextTurn);
+          turnToInterrupt = nextTurn;
+        }
+      } else {
+        shouldStartNow = true;
+      }
+      return publicPendingMessages(nextSession);
+    });
+
+    this.delta(sessionId, { kind: 'pending_queue', sessionId, pendingMessages: pendingAfter });
+    this.emit('state');
+    if (shouldStartNow) {
+      const res = await this.startNextPendingMessage(sessionId);
+      return {
+        ok: true,
+        steered: true,
+        steerMode: 'interrupt',
+        started: Boolean(res?.turnId),
+        ...(res ?? {}),
+        pendingMessages: publicPendingMessages(this.session(sessionId)),
+      };
+    }
+    if (turnToInterrupt) await this.triggerInterruptForTurn(turnToInterrupt);
+    const refreshed = this.session(sessionId);
+    return {
+      ok: true,
+      steered: true,
+      steerMode: 'interrupt',
+      pendingMessages: publicPendingMessages(refreshed),
+      activeTurn: refreshed.activeTurnId ? this.publicTurn(this.store.get('turns', refreshed.activeTurnId)) : null,
+    };
   }
   removePendingMessage(sessionId, queueId) {
     uuid(queueId);
@@ -929,7 +1143,7 @@ export class SessionHost extends EventEmitter {
   }
   drainPendingMessages(sessionId, finishedTurn = null) {
     if (this.closing) return;
-    if (finishedTurn?.cancelRequested) return;
+    if (finishedTurn?.cancelRequested && finishedTurn.cancelReason !== 'steer') return;
     if (finishedTurn && this.autoResuming.has(finishedTurn.id)) return;
     let s;
     try { s = this.session(sessionId); } catch { return; }
@@ -1001,6 +1215,7 @@ export class SessionHost extends EventEmitter {
       };
       const userEvent = this.store.append(cur.id, {
         type: 'user_message', text: item.text, requestId: item.requestId,
+        ...(item.steered ? { steered: true, steerMode: 'interrupt' } : {}),
         ...(publicAtts.length ? { attachments: publicAtts } : {}),
         ...(localFiles.length ? { localFiles } : {}),
       });
@@ -1082,15 +1297,22 @@ export class SessionHost extends EventEmitter {
   }
   finishQueuedTurn(turnId, reason = null) {
     let sessionId = null;
+    let finishedTurn = null;
     this.store.tx(() => {
       const t = this.store.get('turns', turnId);
       if (!t || t.consumed) return;
       sessionId = t.sessionId;
       const cancelled = Boolean(t.cancelRequested);
+      const steeredCancel = cancelled && t.cancelReason === 'steer';
       const state = cancelled ? 'cancelled' : 'interrupted';
-      const error = reason ?? (cancelled ? '已取消排队。' : '排队中断，请重新发送。');
-      this.store.append(t.sessionId, { type: 'turn_end', ok: false, engine: t.engine, error });
-      this.store.put('turns', t.id, { ...t, state, done: true, consumed: true });
+      const error = reason ?? (steeredCancel ? '已切换至新指令。' : (cancelled ? '已取消排队。' : '排队中断，请重新发送。'));
+      this.store.append(t.sessionId, {
+        type: 'turn_end', turnId: t.id, ok: false, engine: t.engine,
+        ...(steeredCancel ? { steered: true } : {}),
+        error,
+      });
+      finishedTurn = { ...t, state, done: true, consumed: true };
+      this.store.put('turns', t.id, finishedTurn);
       const s = this.session(t.sessionId);
       if (s.activeTurnId === t.id) this.store.put('sessions', s.id, { ...s, activeTurnId: null });
     });
@@ -1098,6 +1320,7 @@ export class SessionHost extends EventEmitter {
       this.delta(sessionId, { kind: 'queue', turnId, queued: false, remainingMs: 0 });
       this.emit('events', sessionId);
       this.emit('state');
+      if (finishedTurn) this.drainPendingMessages(sessionId, finishedTurn);
     }
   }
   track(p) { this.work.add(p);p.catch(e=>console.error('host background:',e.message)).finally(()=>this.work.delete(p));return p; }
@@ -1333,17 +1556,17 @@ export class SessionHost extends EventEmitter {
     this.session(sessionId);const payload={kind:'stop',sessionId,turnId:body.turnId},prior=this.store.request(body.requestId,payload);if(prior)return prior;
     const t=this.store.get('turns',body.turnId);if(!t||t.sessionId!==sessionId)throw Error('TURN_NOT_BOUND');
     const result={requested:true,turnId:t.id};
-    this.store.tx(()=>{if(!t.done)t.cancelRequested=true;this.store.put('turns',t.id,t);this.store.receipt(body.requestId,payload,result);});
-    if(!t.done) {
-      if (this.launchLimiter?.cancel(t.id)) {
-        this.queued.delete(t.id);
-        this.finishQueuedTurn(t.id);
-        return result;
+    this.store.tx(()=>{
+      const cur = this.store.get('turns', t.id);
+      if (cur && !cur.done) {
+        cur.cancelRequested = true;
+        cur.cancelReason = 'manual';
+        this.store.put('turns', cur.id, cur);
       }
-      if (t.engine==='codex') await this.codex?.interrupt(t.id);
-      else if (t.engine==='antigravity') await this.antigravity?.interrupt(t.id);
-      else await this.broker(this.workspace(t.workspaceId),'stopTurn',{sessionId,turnId:t.id,turnEpoch:1});
-    }
+      this.store.receipt(body.requestId,payload,result);
+    });
+    const latest = this.store.get('turns', t.id);
+    if (latest && !latest.done) await this.triggerInterruptForTurn(latest);
     return result;
   }
   scheduleAutoResume(turn) {

@@ -14,6 +14,7 @@ const routes = {
   stop: ['sessionId','requestId','turnId'],
   removeQueuedMessage: ['sessionId','queueId'],
   flushQueuedMessages: ['sessionId'],
+  steerQueuedMessage: ['sessionId','queueId'],
   answerQuestion: ['sessionId','requestId','questionId'],
   subscribe: ['sessionId','afterSeq'], unsubscribe: [],
   reviewList: ['workspaceId'], reviewSubmit: ['workspaceId','requestId','operationId','expectedDigest','note'],
@@ -37,7 +38,7 @@ const optional = {
   quota: ['refresh'],
   adminUsage: ['range','refreshQuota'],
   create: ['options'],
-  send: ['attachments','localFiles'],
+  send: ['attachments','localFiles','mode'],
   answerQuestion: ['answers','skipped'],
   setSessionOptions: ['agent','model','effort'],
   memoriesList: ['workspaceId'],
@@ -130,7 +131,8 @@ function validate(method, p = {}) {
       throw Error('INVALID_SERVER_URL');
     }
   }
-  if ('mode' in p && !['revoked','read','edit','execute'].includes(p.mode)) throw Error('INVALID_PERMISSION');
+  if (method === 'permission' && 'mode' in p && !['revoked','read','edit','execute'].includes(p.mode)) throw Error('INVALID_PERMISSION');
+  if (method === 'send' && 'mode' in p && !['steer','queue'].includes(p.mode)) throw Error('INVALID_FIELDS');
   if ('builtin' in p) {
     const b = p.builtin;
     if (!b || typeof b !== 'object' || Array.isArray(b)) throw Error('INVALID_FIELDS');

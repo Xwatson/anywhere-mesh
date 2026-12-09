@@ -501,3 +501,220 @@ export function createSessionCache({
     },
   };
 }
+
+const DEFAULT_SIDEBAR_STATUS_PREFIX = 'anywhere-session-indicators';
+
+function resolveDefaultStorage() {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeSeq(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+export function createSidebarStatusTracker({
+  storage = undefined,
+  storageKeyPrefix = DEFAULT_SIDEBAR_STATUS_PREFIX,
+} = {}) {
+  let currentUserId = null;
+  let activeIds = new Set();
+  let unreadDoneIds = new Set();
+  let seenSeq = new Map();
+
+  function getStorage() {
+    return storage === undefined ? resolveDefaultStorage() : storage;
+  }
+
+  function storageKey(userId) {
+    return `${storageKeyPrefix}:${userId}`;
+  }
+
+  function ensureUser(userId) {
+    if (userId == null) return false;
+    const key = String(userId);
+    if (currentUserId === key) return true;
+    currentUserId = key;
+    activeIds = new Set();
+    unreadDoneIds = new Set();
+    seenSeq = new Map();
+    const store = getStorage();
+    if (!store) return true;
+    try {
+      const raw = store.getItem(storageKey(key));
+      if (!raw) return true;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed?.activeIds)) {
+        for (const id of parsed.activeIds) {
+          if (typeof id === 'string' && id) activeIds.add(id);
+        }
+      }
+      if (Array.isArray(parsed?.unreadDoneIds)) {
+        for (const id of parsed.unreadDoneIds) {
+          if (typeof id === 'string' && id && !activeIds.has(id)) unreadDoneIds.add(id);
+        }
+      }
+      if (parsed?.seenSeq && typeof parsed.seenSeq === 'object' && !Array.isArray(parsed.seenSeq)) {
+        for (const [id, seq] of Object.entries(parsed.seenSeq)) {
+          if (typeof id === 'string' && id && Number.isSafeInteger(seq) && seq >= 0) {
+            seenSeq.set(id, seq);
+          }
+        }
+      }
+    } catch {
+      activeIds = new Set();
+      unreadDoneIds = new Set();
+      seenSeq = new Map();
+    }
+    return true;
+  }
+
+  function persist() {
+    if (currentUserId == null) return;
+    const store = getStorage();
+    if (!store) return;
+    try {
+      const payload = {
+        v: 1,
+        activeIds: [...activeIds],
+        unreadDoneIds: [...unreadDoneIds],
+        seenSeq: Object.fromEntries(seenSeq),
+      };
+      store.setItem(storageKey(currentUserId), JSON.stringify(payload));
+    } catch {}
+  }
+
+  return {
+    syncSessions(userId, sessions, { viewingSessionId = null, compactingSessionId = null } = {}) {
+      if (!ensureUser(userId) || !Array.isArray(sessions)) return;
+      let dirty = false;
+      const validIds = new Set();
+      for (const s of sessions) {
+        if (!s || typeof s.id !== 'string' || !s.id) continue;
+        validIds.add(s.id);
+        const inProgress = Boolean(s.activeTurn || s.compacting || (compactingSessionId && s.id === compactingSessionId));
+        const lastSeq = normalizeSeq(s.lastSeq);
+        const isViewing = Boolean(viewingSessionId && viewingSessionId === s.id);
+        const wasActive = activeIds.has(s.id);
+        const hasSeen = seenSeq.has(s.id);
+        const prevSeq = hasSeen ? seenSeq.get(s.id) : null;
+
+        if (inProgress) {
+          if (!wasActive) { activeIds.add(s.id); dirty = true; }
+          if (unreadDoneIds.delete(s.id)) dirty = true;
+          if (!hasSeen) {
+            seenSeq.set(s.id, lastSeq);
+            dirty = true;
+          } else if (isViewing && lastSeq > prevSeq) {
+            seenSeq.set(s.id, lastSeq);
+            dirty = true;
+          }
+        } else {
+          if (wasActive) { activeIds.delete(s.id); dirty = true; }
+          if (isViewing) {
+            if (unreadDoneIds.delete(s.id)) dirty = true;
+          } else if (wasActive || (hasSeen && lastSeq > prevSeq)) {
+            if (!unreadDoneIds.has(s.id)) {
+              unreadDoneIds.add(s.id);
+              dirty = true;
+            }
+          }
+          if (!hasSeen || prevSeq !== lastSeq) {
+            seenSeq.set(s.id, lastSeq);
+            dirty = true;
+          }
+        }
+      }
+
+      for (const id of [...activeIds]) {
+        if (!validIds.has(id)) { activeIds.delete(id); dirty = true; }
+      }
+      for (const id of [...unreadDoneIds]) {
+        if (!validIds.has(id)) { unreadDoneIds.delete(id); dirty = true; }
+      }
+      for (const id of [...seenSeq.keys()]) {
+        if (!validIds.has(id)) { seenSeq.delete(id); dirty = true; }
+      }
+
+      if (dirty) persist();
+    },
+
+    markRunning(userId, sessionId) {
+      if (!sessionId || !ensureUser(userId)) return;
+      let dirty = false;
+      if (!activeIds.has(sessionId)) { activeIds.add(sessionId); dirty = true; }
+      if (unreadDoneIds.delete(sessionId)) dirty = true;
+      if (dirty) persist();
+    },
+
+    markRead(userId, sessionId, lastSeq = null) {
+      if (!sessionId || !ensureUser(userId)) return;
+      let dirty = false;
+      if (unreadDoneIds.delete(sessionId)) dirty = true;
+      if (Number.isSafeInteger(lastSeq) && lastSeq >= 0) {
+        const prev = seenSeq.get(sessionId);
+        const next = prev == null ? lastSeq : Math.max(prev, lastSeq);
+        if (prev !== next) {
+          seenSeq.set(sessionId, next);
+          dirty = true;
+        }
+      }
+      if (dirty) persist();
+    },
+
+    markEndedAndRead(userId, sessionId, lastSeq = null) {
+      if (!sessionId || !ensureUser(userId)) return;
+      let dirty = false;
+      if (activeIds.delete(sessionId)) dirty = true;
+      if (unreadDoneIds.delete(sessionId)) dirty = true;
+      if (Number.isSafeInteger(lastSeq) && lastSeq >= 0) {
+        const prev = seenSeq.get(sessionId);
+        const next = prev == null ? lastSeq : Math.max(prev, lastSeq);
+        if (prev !== next) {
+          seenSeq.set(sessionId, next);
+          dirty = true;
+        }
+      }
+      if (dirty) persist();
+    },
+
+    removeSession(userId, sessionId) {
+      if (!sessionId || !ensureUser(userId)) return;
+      let dirty = false;
+      if (activeIds.delete(sessionId)) dirty = true;
+      if (unreadDoneIds.delete(sessionId)) dirty = true;
+      if (seenSeq.delete(sessionId)) dirty = true;
+      if (dirty) persist();
+    },
+
+    getIndicator(session, { compactingSessionId = null, optimisticSending = false } = {}) {
+      if (!session || typeof session.id !== 'string') return 'idle';
+      if (session.activeTurn?.queued) return 'queued';
+      if (
+        session.activeTurn ||
+        session.compacting ||
+        (compactingSessionId && session.id === compactingSessionId) ||
+        optimisticSending
+      ) {
+        return 'loading';
+      }
+      if (unreadDoneIds.has(session.id)) return 'done';
+      return 'idle';
+    },
+
+    hasUnreadDone(sessionId) {
+      return unreadDoneIds.has(sessionId);
+    },
+
+    resetMemory() {
+      currentUserId = null;
+      activeIds = new Set();
+      unreadDoneIds = new Set();
+      seenSeq = new Map();
+    },
+  };
+}
+

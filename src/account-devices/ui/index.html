@@ -66,6 +66,8 @@
   <symbol id="i-wrap" viewBox="0 0 24 24"><path d="M4 6h16M4 12h12a3 3 0 0 1 0 6h-3m2-2-2 2 2 2M4 18h5"/></symbol>
   <symbol id="i-zoom-in" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5M10.5 7.5v6M7.5 10.5h6"/></symbol>
   <symbol id="i-zoom-out" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5M7.5 10.5h6"/></symbol>
+  <symbol id="i-steer" viewBox="0 0 24 24"><path d="M13 3 4.5 14h6.5l-1 7L19.5 10H13z"/></symbol>
+  <symbol id="i-queue" viewBox="0 0 24 24"><path d="M4 7h12M4 12h12M4 17h7m5-1h5m-2.5-2.5v5"/></symbol>
 </defs></svg>
 <main id="signin">
   <div class="wordmark login-brand"><span class="brand-mark" aria-hidden="true"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-brand"></use></svg></span><span>Telra</span></div>
@@ -219,12 +221,13 @@
               </button>
             </div>
             <div class="composer-submit">
+              <button type="button" id="queue-send" class="queue-send-btn" aria-label="加入待发队列" title="加入待发队列 (Alt + Enter)" hidden disabled><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-queue"></use></svg><span>排队</span></button>
               <button type="submit" id="send" class="send" aria-label="发送消息" title="发送消息 (Enter)" disabled><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-up"></use></svg></button>
               <button type="button" id="stop" class="send" aria-label="停止生成" title="停止生成" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-stop"></use></svg></button>
             </div>
           </div>
         </form>
-        <p id="input-hint" class="input-hint" hidden>Enter 发送/排队<span>·</span>Shift + Enter 换行<span>·</span>支持粘贴或拖入文件/图片</p>
+        <p id="input-hint" class="input-hint" hidden>Enter 发送<span>·</span>Shift + Enter 换行<span>·</span>支持粘贴或拖入文件/图片</p>
         <div id="web-empty" hidden><p>在桌面客户端发起对话后，可以在这里继续。</p><button id="web-devices" class="secondary">查看设备</button></div>
       </section>
     </section>

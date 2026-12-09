@@ -1319,9 +1319,15 @@ export class AntigravityTurns {
     this.db.tx(() => {
       if (this.turn(t.id).consumed) return;
       finalized = true;
-      const label = state === 'cancelled' ? '已停止生成。' : formatAntigravityInterruptLabel(latest.error);
+      const steeredCancel = state === 'cancelled' && latest.cancelReason === 'steer';
+      const label = steeredCancel
+        ? '已转向处理新指令。'
+        : state === 'cancelled'
+          ? '已停止生成。'
+          : formatAntigravityInterruptLabel(latest.error);
       const endRow = this.db.append(t.sessionId, {
         type: 'turn_end', turnId: t.id, ok: state === 'succeeded', engine: 'antigravity',
+        ...(steeredCancel ? { steered: true } : {}),
         ...(state === 'succeeded' ? {} : { error: label }),
         ...(latest.durationMs ? { durationMs: latest.durationMs } : {}),
         ...(latest.model ? { model: latest.model } : {}),

@@ -2292,10 +2292,17 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
     const { event, seq, ts } = rows[i];
     if (event.type === 'user_message') {
       const optStatus = event._optimistic?.status || '';
-      const cls = 'user-message' + (optStatus === 'sending' ? ' optimistic' : optStatus === 'failed' ? ' optimistic-failed' : '');
+      const cls = 'user-message'
+        + (event.steered ? ' steered' : '')
+        + (optStatus === 'sending' ? ' optimistic' : optStatus === 'failed' ? ' optimistic-failed' : '');
       const bubble = element('article', undefined, cls);
-      bubble.setAttribute('aria-label', '你的消息');
+      bubble.setAttribute('aria-label', event.steered ? '你的引导消息' : '你的消息');
       if (event.requestId) bubble.dataset.requestId = event.requestId;
+      if (event.steered) {
+        const badge = element('span', event.steerMode === 'native' ? '引导' : '插队', 'steer-badge');
+        badge.title = event.steerMode === 'native' ? '在回复过程中实时注入的引导指令' : '中断上一条回复并插队发送的指令';
+        bubble.append(badge);
+      }
       bubble.append(element('div', event.text));
       if (event.text && !optStatus) {
         const uCopy = element('button', undefined, 'user-copy-btn');
@@ -2458,7 +2465,11 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
       output.append(div);
     } else if (event.type === 'turn_end') {
       if (!event.ok) {
-        output.append(element('p', event.error || '本次回复中断。', 'turn-error'));
+        if (event.steered) {
+          output.append(element('p', `↳ ${event.error || '已转向处理新指令。'}`, 'turn-steered'));
+        } else {
+          output.append(element('p', event.error || '本次回复中断。', 'turn-error'));
+        }
       }
       const parts = [];
       if (event.model) parts.push(event.model);

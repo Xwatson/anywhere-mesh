@@ -672,6 +672,12 @@ export async function startServer(config) {
       if (!online.has(s.deviceId)) throw Error('DEVICE_OFFLINE');
       json(res, 200, await host.flushPendingMessages(s.id)); return;
     }
+    const queueSteer = path.match(/^\/api\/sessions\/([a-f0-9-]{36})\/queue\/([a-f0-9-]{36})\/steer$/);
+    if (req.method === 'POST' && queueSteer) {
+      const s = host.session(queueSteer[1]);
+      if (!online.has(s.deviceId)) throw Error('DEVICE_OFFLINE');
+      json(res, 200, await host.steerPendingMessage(s.id, queueSteer[2])); return;
+    }
     const match = path.match(/^\/api\/sessions\/([a-f0-9-]{36})\/(events|messages|stop|stream|attachments|compact|answer)$/);
     if (!match) throw Error('NOT_FOUND');
     const s = host.session(match[1]);
@@ -750,11 +756,12 @@ export async function startServer(config) {
       json(res, 200, await host.saveAttachment(s.id, { name, mime, bytes })); return;
     }
     if (req.method === 'POST' && match[2] === 'messages') {
-      const b = await body(req); fields(b, ['requestId', 'text'], ['attachments', 'localFiles']);
+      const b = await body(req); fields(b, ['requestId', 'text'], ['attachments', 'localFiles', 'mode']);
       const prior = host.store.request(b.requestId, {
         kind: 'send', sessionId: s.id, text: b.text,
         ...(b.attachments?.length ? { attachments: b.attachments } : {}),
         ...(b.localFiles?.length ? { localFiles: b.localFiles } : {}),
+        ...(b.mode ? { mode: b.mode } : {}),
       });
       if (!prior && !online.has(s.deviceId)) throw Error('DEVICE_OFFLINE');
       json(res, 200, prior ?? await host.send(s.id, b)); return;
