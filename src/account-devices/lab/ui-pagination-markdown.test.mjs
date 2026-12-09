@@ -692,6 +692,15 @@ test('new chat requires explicit engine, model, and effort selection while prese
       Option: function (text, value) { return { textContent: String(text), value: String(value) }; },
       EFFORT_LABELS: { minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大' },
       ENGINE_LABELS: { codex: 'Codex', antigravity: 'Antigravity', mock: '项目助手' },
+      SELECTED_ENGINE_KEY: 'anywhere-selected-engine',
+      CHAT_DEFAULTS_PREF_KEY: 'anywhere-new-chat-defaults',
+      LAST_CHAT_SELECTION_KEY: 'anywhere-last-chat-selection',
+      localStorage: {
+        _map: new Map(),
+        getItem(k) { return this._map.has(k) ? this._map.get(k) : null; },
+        setItem(k, v) { this._map.set(k, String(v)); },
+        removeItem(k) { this._map.delete(k); },
+      },
       state,
       pendingAgent: null,
       pendingModel: null,
@@ -1005,5 +1014,329 @@ test('renderLive keeps thinking-body pinned to bottom during streaming while res
   } finally {
     globalThis.document = prevDoc;
   }
+});
+
+test('new chat default preference supports last selection, fixed model/engine, and none with dialog controls', async () => {
+  const html = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
+  const appSrc = readFileSync(new URL('../ui/app.js', import.meta.url), 'utf8');
+  assert.ok(html.includes('id="default-model-dialog"'), 'index.html must include default-model-dialog');
+  assert.ok(html.includes('id="default-model-menu"'), 'index.html must include account menu item');
+  assert.ok(html.includes('id="default-model-btn"'), 'index.html must include composer quick preference button');
+  assert.match(appSrc, /const eng = activeEngine\(\);\s*\n\s*const resolvedAgent = eng && eng !== 'mock' \? eng : null;/);
+  assert.match(appSrc, /select\(!native \? state\.sessions\[0\]\?\.id \?\? null : null, \{ resetPending: first \}\);/);
+
+  const helperStart = appSrc.indexOf('function availableEngines()');
+  const helperEnd = appSrc.indexOf('function notify(text = \'\')');
+  const renderStart = appSrc.indexOf('function renderModelControls()');
+  const renderEnd = appSrc.indexOf('const CTX_RING_CIRCUMFERENCE');
+  const dialogStart = appSrc.indexOf('function selectedDefaultModelMode()');
+  const dialogEnd = appSrc.indexOf('function updateMode()');
+  const onchangeStart = appSrc.indexOf('$(\'engine-select\').onchange = () => {');
+  const onchangeEnd = appSrc.indexOf('$(\'ctx-meter-btn\').onclick = e => {');
+  assert.ok(helperStart > 0 && helperEnd > helperStart);
+  assert.ok(renderStart > 0 && renderEnd > renderStart);
+  assert.ok(dialogStart > 0 && dialogEnd > dialogStart);
+  assert.ok(onchangeStart > 0 && onchangeEnd > onchangeStart);
+
+  const snippet = appSrc.slice(helperStart, helperEnd) + '\n' +
+    appSrc.slice(renderStart, renderEnd) + '\n' +
+    appSrc.slice(dialogStart, dialogEnd) + '\n' +
+    appSrc.slice(onchangeStart, onchangeEnd) +
+    '\n;({ availableEngines, loadChatDefaultsPref, saveChatDefaultsPref, loadLastChatSelection, saveLastChatSelection, resolveDefaultPendingSelection, resetPendingSelection, activeEngine, engineLabel, modelsForEngine, pendingSelectionMissing, renderModelControls, formatChatDefaultsSummary, renderDefaultModelSummary, openDefaultModelDialog, renderDefaultModelDialogMode, syncDefaultModelDialogFields, saveDefaultModelDialog });';
+
+  const makeSelect = () => {
+    const classes = new Set();
+    return {
+      hidden: true,
+      disabled: false,
+      value: '',
+      options: [],
+      onchange: null,
+      focus() {},
+      replaceChildren(...opts) { this.options = opts; },
+      classList: {
+        toggle(name, force) {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name);
+            else classes.add(name);
+          } else if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        remove(name) { classes.delete(name); },
+        contains(name) { return classes.has(name); },
+      },
+    };
+  };
+
+  const makeEl = (extra = {}) => {
+    const classes = new Set();
+    return {
+      hidden: false, disabled: false, textContent: '', title: '', value: '', open: false,
+      focus() {},
+      close() { this.open = false; },
+      showModal() { this.open = true; },
+      classList: {
+        toggle(name, force) { if (force) classes.add(name); else classes.delete(name); },
+        remove(name) { classes.delete(name); },
+        contains(name) { return classes.has(name); },
+      },
+      ...extra,
+    };
+  };
+
+  const storageMap = new Map();
+  const storage = {
+    getItem(k) { return storageMap.has(k) ? storageMap.get(k) : null; },
+    setItem(k, v) { storageMap.set(k, String(v)); },
+    removeItem(k) { storageMap.delete(k); },
+  };
+
+  const multiState = {
+    chatEngine: 'codex',
+    engines: ['codex', 'antigravity'],
+    engineModels: {
+      codex: [{ id: 'gpt-5.4', name: 'GPT-5.4', efforts: ['low', 'medium', 'high', 'xhigh'], isDefault: true }],
+      antigravity: [
+        { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'], isDefault: true },
+        { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', efforts: [] },
+      ],
+    },
+  };
+
+  const makeHarness = ({ state = multiState, currentThread = null } = {}) => {
+    const els = {
+      engine: makeEl({ hidden: true }),
+      'engine-select': makeSelect(),
+      'model-select': makeSelect(),
+      'effort-select': makeSelect(),
+      'default-model-btn': makeEl({ hidden: true }),
+      'default-model-menu': makeEl({ hidden: true }),
+      'account-default-model-badge': makeEl(),
+      'default-model-dialog': makeEl(),
+      'pref-last-preview': makeEl(),
+      'pref-fixed-fields': makeEl({ hidden: true }),
+      'pref-default-engine-field': makeEl(),
+      'pref-default-engine': makeSelect(),
+      'pref-default-model-field': makeEl(),
+      'pref-default-model': makeSelect(),
+      'pref-default-effort-field': makeEl({ hidden: true }),
+      'pref-default-effort': makeSelect(),
+      'default-model-error': makeEl(),
+    };
+    const radios = ['last', 'fixed', 'none'].map(value => ({ value, checked: value === 'last' }));
+    const cards = ['last', 'fixed', 'none'].map(mode => makeEl({ dataset: { mode } }));
+    const doc = {
+      querySelector(sel) {
+        if (sel === 'input[name="default-model-mode"]:checked') return radios.find(r => r.checked) ?? null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === 'input[name="default-model-mode"]') return radios;
+        if (sel === '#default-model-dialog .pref-option') return cards;
+        return [];
+      },
+    };
+    let activeThread = currentThread;
+    const actionCalls = [];
+    const performTasks = [];
+    const ctx = vm.createContext({
+      $: id => els[id],
+      document: doc,
+      Option: function (text, value) { return { textContent: String(text), value: String(value) }; },
+      EFFORT_LABELS: { minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大' },
+      ENGINE_LABELS: { codex: 'Codex', antigravity: 'Antigravity', mock: '项目助手' },
+      SELECTED_ENGINE_KEY: 'anywhere-selected-engine',
+      CHAT_DEFAULTS_PREF_KEY: 'anywhere-new-chat-defaults',
+      LAST_CHAT_SELECTION_KEY: 'anywhere-last-chat-selection',
+      localStorage: storage,
+      state,
+      selected: currentThread?.id ?? null,
+      pendingAgent: null,
+      pendingModel: null,
+      pendingEffort: null,
+      busy: false,
+      online: true,
+      thread: () => activeThread,
+      fitSelectWidth: () => {},
+      fitAllModelSelects: () => {},
+      renderContextMeter: () => {},
+      controls: () => {},
+      notify: () => {},
+      render: () => { fns.renderModelControls(); fns.renderDefaultModelSummary(); },
+      showDialog: id => { els[id].open = true; },
+      action: async (method, payload) => { actionCalls.push({ method, payload }); },
+      perform: fn => {
+        const p = Promise.resolve().then(fn);
+        performTasks.push(p);
+        return p;
+      },
+    });
+    const fns = vm.runInContext(snippet, ctx);
+    return {
+      els, radios, cards, ctx, fns, actionCalls, performTasks,
+      setRadio(mode) { for (const r of radios) r.checked = r.value === mode; },
+      setThread(next) { activeThread = next; ctx.selected = next?.id ?? null; },
+    };
+  };
+
+  // 1. Default mode is 'last'; picking engine + model + effort persists all three
+  const h = makeHarness();
+  h.ctx.render();
+  assert.equal(h.fns.loadChatDefaultsPref().mode, 'last');
+  assert.equal(h.els['account-default-model-badge'].textContent, '沿用上次');
+  assert.equal(h.els['default-model-btn'].hidden, false);
+  assert.equal(h.fns.activeEngine(), null);
+
+  h.els['engine-select'].value = 'antigravity';
+  h.els['engine-select'].onchange();
+  h.els['model-select'].value = 'gemini-4-neon';
+  h.els['model-select'].onchange();
+  h.els['effort-select'].value = 'high';
+  h.els['effort-select'].onchange();
+  assert.deepEqual({ ...h.fns.loadLastChatSelection() }, { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' });
+
+  // 2. Starting a new chat or reloading restores full last selection (engine + model + effort)
+  h.ctx.pendingAgent = null;
+  h.ctx.pendingModel = null;
+  h.ctx.pendingEffort = null;
+  h.fns.resetPendingSelection();
+  assert.equal(h.ctx.pendingAgent, 'antigravity');
+  assert.equal(h.ctx.pendingModel, 'gemini-4-neon');
+  assert.equal(h.ctx.pendingEffort, 'high');
+  h.ctx.render();
+  assert.equal(h.els['engine-select'].value, 'antigravity');
+  assert.equal(h.els['model-select'].value, 'gemini-4-neon');
+  assert.equal(h.els['effort-select'].value, 'high');
+  assert.equal(h.fns.pendingSelectionMissing(), null);
+
+  // Reloaded instance with same storage preselects cached combo immediately
+  const reloaded = makeHarness();
+  reloaded.ctx.render();
+  assert.equal(reloaded.fns.activeEngine(), 'antigravity');
+  assert.equal(reloaded.ctx.pendingModel, 'gemini-4-neon');
+  assert.equal(reloaded.ctx.pendingEffort, 'high');
+  assert.equal(reloaded.fns.pendingSelectionMissing(), null);
+
+  // 3. Switching engine/model/effort in an existing session updates 'last' cache after server succeeds
+  reloaded.setThread({ id: 'sess-1', options: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' } });
+  reloaded.ctx.render();
+  assert.equal(reloaded.els['default-model-btn'].hidden, true);
+  reloaded.els['engine-select'].value = 'codex';
+  reloaded.els['engine-select'].onchange();
+  await Promise.all(reloaded.performTasks);
+  assert.equal(reloaded.actionCalls[0].method, 'setSessionOptions');
+  assert.deepEqual({ ...reloaded.fns.loadLastChatSelection() }, { agent: 'codex', model: null, effort: null });
+
+  // Returning to new chat restores engine 'codex' and prompts for model
+  reloaded.setThread(null);
+  reloaded.fns.resetPendingSelection();
+  reloaded.ctx.render();
+  assert.equal(reloaded.fns.activeEngine(), 'codex');
+  assert.equal(reloaded.ctx.pendingModel, null);
+  assert.equal(reloaded.fns.pendingSelectionMissing()?.field, 'model');
+
+  // 4. Configuring 'fixed' mode via dialog applies immediately to current new chat and ignores later ad-hoc changes
+  reloaded.fns.openDefaultModelDialog();
+  assert.equal(reloaded.els['default-model-dialog'].open, true);
+  assert.match(reloaded.els['pref-last-preview'].textContent, /Codex/);
+  reloaded.setRadio('fixed');
+  reloaded.fns.renderDefaultModelDialogMode();
+  assert.equal(reloaded.els['pref-fixed-fields'].hidden, false);
+  reloaded.els['pref-default-engine'].value = 'antigravity';
+  reloaded.fns.syncDefaultModelDialogFields();
+  reloaded.els['pref-default-model'].value = 'gemini-4-neon';
+  reloaded.fns.syncDefaultModelDialogFields();
+  assert.equal(reloaded.els['pref-default-effort-field'].hidden, false);
+  reloaded.els['pref-default-effort'].value = 'xhigh';
+  reloaded.fns.saveDefaultModelDialog();
+  assert.equal(reloaded.els['default-model-dialog'].open, false);
+  assert.deepEqual({ ...reloaded.fns.loadChatDefaultsPref() }, {
+    mode: 'fixed', agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh',
+  });
+  assert.equal(reloaded.ctx.pendingAgent, 'antigravity');
+  assert.equal(reloaded.ctx.pendingModel, 'gemini-4-neon');
+  assert.equal(reloaded.ctx.pendingEffort, 'xhigh');
+  assert.equal(reloaded.els['account-default-model-badge'].textContent, 'Gemini 4 Neon');
+  assert.equal(reloaded.fns.pendingSelectionMissing(), null);
+
+  // Temporarily switching to codex in a new chat does NOT overwrite the fixed default for the next new chat
+  reloaded.els['engine-select'].value = 'codex';
+  reloaded.els['engine-select'].onchange();
+  assert.equal(reloaded.ctx.pendingAgent, 'codex');
+  reloaded.fns.resetPendingSelection();
+  assert.equal(reloaded.ctx.pendingAgent, 'antigravity');
+  assert.equal(reloaded.ctx.pendingModel, 'gemini-4-neon');
+  assert.equal(reloaded.ctx.pendingEffort, 'xhigh');
+
+  // Fixed mode also supports pinning engine only (model = '' -> manual pick each time)
+  reloaded.fns.openDefaultModelDialog();
+  reloaded.setRadio('fixed');
+  reloaded.fns.renderDefaultModelDialogMode();
+  reloaded.els['pref-default-engine'].value = 'codex';
+  reloaded.fns.syncDefaultModelDialogFields();
+  reloaded.els['pref-default-model'].value = '';
+  reloaded.fns.syncDefaultModelDialogFields();
+  assert.equal(reloaded.els['pref-default-effort-field'].hidden, true);
+  reloaded.fns.saveDefaultModelDialog();
+  assert.equal(reloaded.ctx.pendingAgent, 'codex');
+  assert.equal(reloaded.ctx.pendingModel, null);
+  assert.equal(reloaded.els['account-default-model-badge'].textContent, 'Codex');
+  assert.equal(reloaded.fns.pendingSelectionMissing()?.field, 'model');
+
+  // 5. Configuring 'none' mode via dialog clears pending selection and enforces manual pick on every new chat
+  reloaded.fns.openDefaultModelDialog();
+  reloaded.setRadio('none');
+  reloaded.fns.renderDefaultModelDialogMode();
+  assert.equal(reloaded.els['pref-fixed-fields'].hidden, true);
+  reloaded.fns.saveDefaultModelDialog();
+  assert.equal(reloaded.fns.loadChatDefaultsPref().mode, 'none');
+  assert.equal(reloaded.els['account-default-model-badge'].textContent, '不默认选择');
+  assert.equal(reloaded.ctx.pendingAgent, null);
+  assert.equal(reloaded.ctx.pendingModel, null);
+  assert.equal(reloaded.ctx.pendingEffort, null);
+  assert.equal(reloaded.fns.pendingSelectionMissing()?.field, 'engine');
+  // Even after picking an engine/model once, next new chat still resets to empty in 'none' mode
+  reloaded.els['engine-select'].value = 'antigravity';
+  reloaded.els['engine-select'].onchange();
+  reloaded.fns.resetPendingSelection();
+  assert.equal(reloaded.fns.activeEngine(), null);
+  assert.equal(reloaded.fns.pendingSelectionMissing()?.field, 'engine');
+
+  // 6. Legacy single-engine storage key migrates cleanly when LAST_CHAT_SELECTION_KEY is absent
+  storageMap.clear();
+  storage.setItem('anywhere-selected-engine', 'antigravity');
+  const migrated = makeHarness();
+  assert.equal(migrated.fns.activeEngine(), 'antigravity');
+  assert.equal(migrated.ctx.pendingModel, null);
+  assert.equal(migrated.fns.pendingSelectionMissing()?.field, 'model');
+
+  // 7. Unavailable cached/fixed engine degrades gracefully on both multi-engine and single-engine servers
+  storageMap.clear();
+  storage.setItem('anywhere-selected-engine', 'removed-engine');
+  const unavailableMulti = makeHarness();
+  unavailableMulti.ctx.render();
+  assert.equal(unavailableMulti.fns.activeEngine(), null);
+  assert.equal(unavailableMulti.fns.pendingSelectionMissing()?.field, 'engine');
+
+  const unavailableSingle = makeHarness({
+    state: {
+      chatEngine: 'codex',
+      engines: ['codex'],
+      engineModels: { codex: multiState.engineModels.codex },
+    },
+  });
+  unavailableSingle.ctx.render();
+  assert.equal(unavailableSingle.fns.activeEngine(), 'codex');
+  assert.equal(unavailableSingle.ctx.pendingModel, null);
+  assert.equal(unavailableSingle.fns.pendingSelectionMissing()?.field, 'model');
+
+  // Single-engine fixed mode rejects empty model selection with a clear error
+  unavailableSingle.fns.openDefaultModelDialog();
+  unavailableSingle.setRadio('fixed');
+  unavailableSingle.fns.renderDefaultModelDialogMode();
+  unavailableSingle.els['pref-default-model'].value = '';
+  unavailableSingle.fns.saveDefaultModelDialog();
+  assert.equal(unavailableSingle.els['default-model-dialog'].open, true);
+  assert.match(unavailableSingle.els['default-model-error'].textContent, /请指定默认模型/);
 });
 

@@ -19,6 +19,9 @@ const modes = {
 };
 const EFFORT_LABELS = { minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大' };
 const ENGINE_LABELS = { codex: 'Codex', antigravity: 'Antigravity', mock: '项目助手' };
+const SELECTED_ENGINE_KEY = 'anywhere-selected-engine';
+const CHAT_DEFAULTS_PREF_KEY = 'anywhere-new-chat-defaults';
+const LAST_CHAT_SELECTION_KEY = 'anywhere-last-chat-selection';
 const errors = {
   LOGIN_STORAGE_UNAVAILABLE: '暂时无法读取或保存本机登录凭据。请稍后重试。',
   DEVICE_OFFLINE: '执行设备已离线，草稿已保留。', LOGIN_REQUIRED: '请重新登录。',
@@ -741,10 +744,117 @@ function availableEngines() {
   if (Array.isArray(state?.engines) && state.engines.length) return state.engines;
   return state?.chatEngine && state.chatEngine !== 'mock' ? [state.chatEngine] : [];
 }
+function cleanEngineValue(eng) {
+  const trimmed = typeof eng === 'string' ? eng.trim() : '';
+  return trimmed && trimmed !== 'mock' ? trimmed : null;
+}
+function cleanTextOption(val) {
+  const trimmed = typeof val === 'string' ? val.trim() : '';
+  return trimmed || null;
+}
+function loadChatDefaultsPref() {
+  const fallback = { mode: 'last', agent: null, model: null, effort: null };
+  try {
+    if (typeof localStorage === 'undefined') return fallback;
+    const raw = localStorage.getItem(CHAT_DEFAULTS_PREF_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    const mode = parsed?.mode === 'fixed' || parsed?.mode === 'none' || parsed?.mode === 'last' ? parsed.mode : 'last';
+    const agent = cleanEngineValue(parsed?.agent);
+    const model = agent ? cleanTextOption(parsed?.model) : null;
+    const effort = model ? cleanTextOption(parsed?.effort) : null;
+    return { mode, agent, model, effort };
+  } catch {
+    return fallback;
+  }
+}
+function saveChatDefaultsPref(pref) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const mode = pref?.mode === 'fixed' || pref?.mode === 'none' || pref?.mode === 'last' ? pref.mode : 'last';
+    const agent = cleanEngineValue(pref?.agent);
+    const model = agent ? cleanTextOption(pref?.model) : null;
+    const effort = model ? cleanTextOption(pref?.effort) : null;
+    localStorage.setItem(CHAT_DEFAULTS_PREF_KEY, JSON.stringify({ mode, agent, model, effort }));
+  } catch {}
+}
+function loadLastChatSelection() {
+  try {
+    if (typeof localStorage === 'undefined') return { agent: null, model: null, effort: null };
+    const raw = localStorage.getItem(LAST_CHAT_SELECTION_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const agent = cleanEngineValue(parsed?.agent);
+      const model = agent ? cleanTextOption(parsed?.model) : null;
+      const effort = model ? cleanTextOption(parsed?.effort) : null;
+      return { agent, model, effort };
+    }
+    // 向后兼容旧版单引擎缓存 key
+    const legacyAgent = cleanEngineValue(localStorage.getItem(SELECTED_ENGINE_KEY));
+    if (legacyAgent) return { agent: legacyAgent, model: null, effort: null };
+  } catch {}
+  return { agent: null, model: null, effort: null };
+}
+function saveLastChatSelection(sel) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const agent = cleanEngineValue(sel?.agent);
+    const model = agent ? cleanTextOption(sel?.model) : null;
+    const effort = model ? cleanTextOption(sel?.effort) : null;
+    if (agent) {
+      localStorage.setItem(LAST_CHAT_SELECTION_KEY, JSON.stringify({ agent, model, effort }));
+      localStorage.setItem(SELECTED_ENGINE_KEY, agent);
+    } else {
+      localStorage.removeItem(LAST_CHAT_SELECTION_KEY);
+      localStorage.removeItem(SELECTED_ENGINE_KEY);
+    }
+  } catch {}
+}
+function loadCachedEngine() {
+  return loadLastChatSelection().agent;
+}
+function saveCachedEngine(eng) {
+  const prev = loadLastChatSelection();
+  const agent = cleanEngineValue(eng);
+  if (!agent) saveLastChatSelection({ agent: null, model: null, effort: null });
+  else if (prev.agent === agent) saveLastChatSelection(prev);
+  else saveLastChatSelection({ agent, model: null, effort: null });
+}
+function normalizeSelectionForState(raw) {
+  const engines = availableEngines();
+  if (!engines.length) return { agent: null, model: null, effort: null };
+  const rawAgent = cleanEngineValue(raw?.agent);
+  const rawModel = cleanTextOption(raw?.model);
+  const rawEffort = cleanTextOption(raw?.effort);
+  let agent = null;
+  if (engines.length === 1) {
+    agent = engines[0];
+    if (rawAgent && rawAgent !== agent) return { agent: null, model: null, effort: null };
+  } else {
+    if (!rawAgent || !engines.includes(rawAgent)) return { agent: null, model: null, effort: null };
+    agent = rawAgent;
+  }
+  const models = modelsForEngine(agent);
+  const chosenModel = rawModel ? models.find(m => m.id === rawModel) : null;
+  if (!chosenModel) return { agent, model: null, effort: null };
+  const efforts = Array.isArray(chosenModel.efforts) ? chosenModel.efforts : [];
+  const validEffort = rawEffort && efforts.includes(rawEffort) ? rawEffort : null;
+  return { agent, model: chosenModel.id, effort: validEffort };
+}
+function resolveDefaultPendingSelection() {
+  const pref = loadChatDefaultsPref();
+  if (pref.mode === 'none') return { agent: null, model: null, effort: null };
+  const source = pref.mode === 'fixed' ? pref : loadLastChatSelection();
+  if (!state) {
+    return { agent: source.agent, model: source.model, effort: source.effort };
+  }
+  return normalizeSelectionForState(source);
+}
 function resetPendingSelection() {
-  pendingAgent = null;
-  pendingModel = null;
-  pendingEffort = null;
+  const next = resolveDefaultPendingSelection();
+  pendingAgent = next.agent;
+  pendingModel = next.model;
+  pendingEffort = next.effort;
 }
 function activeEngine() {
   const list = availableEngines();
@@ -1879,12 +1989,12 @@ function updateScrollBottomBtn({ hasNew = false } = {}) {
     $('scroll-bottom-label').textContent = '有新内容';
   }
 }
-function select(id, { forceReload = false } = {}) {
+function select(id, { forceReload = false, resetPending = false } = {}) {
   const changed = id !== selected;
-  if (changed || forceReload) {
+  if (changed || forceReload || (resetPending && id === null)) {
     resetHistory();
     if (changed) clearPendingAttachments();
-    if (changed && id === null) resetPendingSelection();
+    if ((changed || resetPending) && id === null) resetPendingSelection();
     if (changed) closeCtxPopover(true);
   }
   selected = id;
@@ -2721,10 +2831,63 @@ function renderModelControls() {
   $('engine-select').disabled = locked;
   $('model-select').disabled = locked;
   $('effort-select').disabled = locked;
+  const prefBtn = $('default-model-btn');
+  if (prefBtn) {
+    prefBtn.hidden = !isNew || !hasEngines;
+    prefBtn.disabled = busy;
+  }
   fitAllModelSelects();
   renderContextMeter();
 }
 
+function formatSelectionSummary(sel, { includeEngine = true } = {}) {
+  if (!sel?.agent) return '';
+  const parts = [];
+  if (includeEngine) parts.push(engineLabel(sel.agent));
+  if (sel.model) {
+    const found = modelsForEngine(sel.agent).find(m => m.id === sel.model);
+    parts.push(found?.name || sel.model);
+    if (sel.effort) parts.push('推理: ' + (EFFORT_LABELS[sel.effort] ?? sel.effort));
+  }
+  return parts.join(' · ');
+}
+function formatChatDefaultsSummary(pref = loadChatDefaultsPref()) {
+  const engines = availableEngines();
+  if (!engines.length) return { badge: '', accent: false, title: '配置新会话默认模型' };
+  if (pref.mode === 'none') {
+    return { badge: '不默认选择', accent: false, title: '新会话默认：默认不选择（点击配置）' };
+  }
+  if (pref.mode === 'fixed') {
+    const resolved = normalizeSelectionForState(pref);
+    if (!resolved.agent || (engines.length === 1 && !resolved.model)) {
+      return { badge: '待更新', accent: false, title: '新会话默认：已配置的模型当前不可用（点击重新配置）' };
+    }
+    const modelObj = resolved.model ? modelsForEngine(resolved.agent).find(m => m.id === resolved.model) : null;
+    const badge = modelObj?.name || resolved.model || engineLabel(resolved.agent);
+    const detail = formatSelectionSummary(resolved, { includeEngine: engines.length > 1 || !resolved.model });
+    return { badge, accent: true, title: `新会话默认：固定 ${detail}（点击配置）` };
+  }
+  const lastResolved = normalizeSelectionForState(loadLastChatSelection());
+  const lastDetail = formatSelectionSummary(lastResolved, { includeEngine: engines.length > 1 || !lastResolved.model });
+  return {
+    badge: '沿用上次',
+    accent: true,
+    title: lastDetail ? `新会话默认：沿用上次（${lastDetail}，点击配置）` : '新会话默认：沿用上次选择（点击配置）',
+  };
+}
+function renderDefaultModelSummary() {
+  const hasEngines = availableEngines().length > 0;
+  const info = formatChatDefaultsSummary();
+  const menu = $('default-model-menu');
+  if (menu) menu.hidden = !hasEngines;
+  const badge = $('account-default-model-badge');
+  if (badge) {
+    badge.textContent = info.badge;
+    badge.classList.toggle('accent', info.accent);
+  }
+  const btn = $('default-model-btn');
+  if (btn) btn.title = info.title;
+}
 const CTX_RING_CIRCUMFERENCE = 2 * Math.PI * 8.5;
 function defaultContextWindow(eng, model) {
   if (eng === 'antigravity') return /claude/i.test(model || '') ? 200000 : 1048576;
@@ -3096,6 +3259,7 @@ function render() {
   renderUpdateUI();
   renderBrowserSummary();
   renderPluginsSummary();
+  renderDefaultModelSummary();
   renderBrowserDockUI();
   if ($('devices-dialog').open) renderDevices();
   if ($('search-dialog').open) searchResults();
@@ -3490,7 +3654,7 @@ async function sync({ forceAdmin = false } = {}) {
     if (!selected) select(null);
   }
   if (first || (selected && !thread())) {
-    select(!native ? state.sessions[0]?.id ?? null : null);
+    select(!native ? state.sessions[0]?.id ?? null : null, { resetPending: first });
     if (first && !native && state.user.isAdmin && new URLSearchParams(location.search).get('view') === 'devices') tab = 'admin';
   }
   render();
@@ -3728,6 +3892,126 @@ function openUserMemoryDialog() {
   showDialog('user-memory-dialog');
   void loadMemoryPanel('user', null);
 }
+function selectedDefaultModelMode() {
+  const checked = document.querySelector('input[name="default-model-mode"]:checked');
+  return checked?.value === 'fixed' || checked?.value === 'none' || checked?.value === 'last' ? checked.value : 'last';
+}
+function renderDefaultModelDialogMode() {
+  const mode = selectedDefaultModelMode();
+  for (const card of document.querySelectorAll('#default-model-dialog .pref-option')) {
+    card.classList.toggle('selected', card.dataset.mode === mode);
+  }
+  $('pref-fixed-fields').hidden = mode !== 'fixed';
+  $('default-model-error').textContent = '';
+}
+function syncDefaultModelDialogFields(preferred = null) {
+  const engines = availableEngines();
+  const multiEngine = engines.length > 1;
+  const engField = $('pref-default-engine-field');
+  const engSel = $('pref-default-engine');
+  const modField = $('pref-default-model-field');
+  const modSel = $('pref-default-model');
+  const effField = $('pref-default-effort-field');
+  const effSel = $('pref-default-effort');
+
+  engField.hidden = !multiEngine;
+  let eng = multiEngine ? (preferred ? preferred.agent : engSel.value || null) : (engines[0] ?? null);
+  if (multiEngine) {
+    engSel.replaceChildren(...engines.map(e => new Option(engineLabel(e), e)));
+    if (!eng || !engines.includes(eng)) eng = engines[0] ?? null;
+    engSel.value = eng ?? '';
+  }
+
+  const models = eng ? modelsForEngine(eng) : [];
+  modField.hidden = !models.length;
+  let modelId = preferred ? preferred.model : (modSel.value || null);
+  if (models.length) {
+    modSel.replaceChildren(new Option('每次手动选择', ''), ...models.map(m => new Option(m.name || m.id, m.id)));
+    if (!modelId || !models.some(m => m.id === modelId)) modelId = '';
+    modSel.value = modelId;
+  } else {
+    modSel.replaceChildren();
+    modelId = '';
+  }
+
+  const chosenModel = modelId ? models.find(m => m.id === modelId) : null;
+  const efforts = Array.isArray(chosenModel?.efforts) ? chosenModel.efforts : [];
+  effField.hidden = !efforts.length;
+  if (efforts.length) {
+    let effortVal = preferred ? preferred.effort : (effSel.value || null);
+    effSel.replaceChildren(new Option('每次手动选择', ''), ...efforts.map(e => new Option('推理: ' + (EFFORT_LABELS[e] ?? e), e)));
+    if (!effortVal || !efforts.includes(effortVal)) effortVal = '';
+    effSel.value = effortVal;
+  } else {
+    effSel.replaceChildren();
+  }
+}
+function openDefaultModelDialog() {
+  if (busy || !state || !availableEngines().length) return;
+  const pref = loadChatDefaultsPref();
+  const lastRaw = loadLastChatSelection();
+  const lastNormalized = normalizeSelectionForState(lastRaw);
+  const engines = availableEngines();
+
+  for (const input of document.querySelectorAll('input[name="default-model-mode"]')) {
+    input.checked = input.value === pref.mode;
+  }
+  const lastText = formatSelectionSummary(lastNormalized, { includeEngine: engines.length > 1 || !lastNormalized.model });
+  $('pref-last-preview').textContent = lastText
+    ? `当前记忆：${lastText}`
+    : (lastRaw.agent ? '上次记忆的选项当前不可用，重新选择后会自动更新' : '暂无历史选择，下次选择后会自动记住');
+
+  const curActive = activeEngine();
+  const curThread = thread();
+  const fallbackAgent = pref.agent && engines.includes(pref.agent)
+    ? pref.agent
+    : (curActive && curActive !== 'mock' && engines.includes(curActive) ? curActive : (lastNormalized.agent || engines[0]));
+  const fallbackModel = pref.agent === fallbackAgent && pref.model
+    ? pref.model
+    : (!pref.agent ? ((curThread ? curThread.options?.model : pendingModel) || lastNormalized.model || (engines.length === 1 ? (modelsForEngine(fallbackAgent).find(m => m.isDefault)?.id ?? modelsForEngine(fallbackAgent)[0]?.id ?? null) : null)) : null);
+  const fallbackEffort = pref.agent === fallbackAgent && pref.model === fallbackModel
+    ? pref.effort
+    : (!pref.agent ? ((curThread ? curThread.options?.effort : pendingEffort) || lastNormalized.effort || null) : null);
+
+  syncDefaultModelDialogFields({ agent: fallbackAgent, model: fallbackModel, effort: fallbackEffort });
+  renderDefaultModelDialogMode();
+  showDialog('default-model-dialog');
+}
+function saveDefaultModelDialog(e) {
+  if (e) e.preventDefault();
+  const mode = selectedDefaultModelMode();
+  const prev = loadChatDefaultsPref();
+  if (mode === 'fixed') {
+    const engines = availableEngines();
+    const eng = engines.length === 1 ? engines[0] : cleanEngineValue($('pref-default-engine').value);
+    if (!eng || !engines.includes(eng)) {
+      $('default-model-error').textContent = '请先选择默认 AI 引擎。';
+      return;
+    }
+    const models = modelsForEngine(eng);
+    const rawModel = cleanTextOption($('pref-default-model').value);
+    const chosen = rawModel ? models.find(m => m.id === rawModel) : null;
+    if (engines.length === 1 && models.length && !chosen) {
+      $('default-model-error').textContent = '当前仅有一个可用引擎，请指定默认模型，或选择“默认不选择”。';
+      $('pref-default-model').focus();
+      return;
+    }
+    const efforts = Array.isArray(chosen?.efforts) ? chosen.efforts : [];
+    const rawEffort = chosen && efforts.length ? cleanTextOption($('pref-default-effort').value) : null;
+    const validEffort = rawEffort && efforts.includes(rawEffort) ? rawEffort : null;
+    saveChatDefaultsPref({ mode: 'fixed', agent: eng, model: chosen?.id ?? null, effort: validEffort });
+  } else {
+    saveChatDefaultsPref({ ...prev, mode });
+  }
+  $('default-model-dialog').close();
+  if (!selected) {
+    resetPendingSelection();
+    notify();
+  }
+  render();
+}
+resetPendingSelection();
+
 function updateMode() {
   $('mode-description').textContent = modes[$('mode').value]?.[1] || '';
   const p = projectById($('project').value);
@@ -4272,7 +4556,8 @@ async function sendMessage() {
   if (!sessionId) {
     const title = entry.title || newTitle(text), createId = entry.createId || crypto.randomUUID();
     const options = {};
-    const resolvedAgent = pendingAgent || (availableEngines().length === 1 ? availableEngines()[0] : null);
+    const eng = activeEngine();
+    const resolvedAgent = eng && eng !== 'mock' ? eng : null;
     if (resolvedAgent) options.agent = resolvedAgent;
     if (pendingModel) options.model = pendingModel;
     if (pendingEffort) options.effort = pendingEffort;
@@ -4289,6 +4574,7 @@ async function sendMessage() {
       state.sessions = [s, ...state.sessions.filter(t => t.id !== s.id)];
       sessionId = s.id;
       selected = sessionId;
+      if (resolvedAgent) saveLastChatSelection({ agent: resolvedAgent, model: pendingModel, effort: pendingEffort });
       resetPendingSelection();
       rows = [];
       epoch = s.historyEpoch;
@@ -4610,6 +4896,16 @@ $('search-dialog').onkeydown = e => {
 $('context').onclick = () => openProject(false);
 $('settings-project').onclick = () => openProject(true);
 $('global-memory-menu').onclick = () => openUserMemoryDialog();
+$('default-model-menu').onclick = () => openDefaultModelDialog();
+$('default-model-btn').onclick = () => openDefaultModelDialog();
+$('cancel-default-model').onclick = () => $('default-model-dialog').close();
+$('default-model-form').onsubmit = saveDefaultModelDialog;
+for (const input of document.querySelectorAll('input[name="default-model-mode"]')) {
+  input.onchange = () => renderDefaultModelDialogMode();
+}
+$('pref-default-engine').onchange = () => { $('default-model-error').textContent = ''; syncDefaultModelDialogFields(); };
+$('pref-default-model').onchange = () => { $('default-model-error').textContent = ''; syncDefaultModelDialogFields(); };
+$('pref-default-effort').onchange = () => { $('default-model-error').textContent = ''; };
 $('close-user-memory').onclick = () => $('user-memory-dialog').close();
 $('project-memory-save').onclick = () => void perform(() => saveMemoryFromPanel('workspace'), { refreshState: false });
 $('project-memory-cancel').onclick = () => resetMemoryEditor('project');
@@ -4680,8 +4976,20 @@ $('delete-session').onclick = () => {
 $('engine-select').onchange = () => {
   fitSelectWidth($('engine-select'));
   const val = $('engine-select').value || null;
-  if (selected) void perform(() => action('setSessionOptions', { sessionId: selected, agent: val, model: null, effort: null }));
-  else { pendingAgent = val; pendingModel = null; pendingEffort = null; notify(); render(); }
+  if (selected) {
+    void perform(async () => {
+      await action('setSessionOptions', { sessionId: selected, agent: val, model: null, effort: null });
+      if (val) saveLastChatSelection({ agent: val, model: null, effort: null });
+    });
+  } else {
+    if (val) saveLastChatSelection({ agent: val, model: null, effort: null });
+    else if (loadChatDefaultsPref().mode === 'last') saveLastChatSelection({ agent: null, model: null, effort: null });
+    pendingAgent = val;
+    pendingModel = null;
+    pendingEffort = null;
+    notify();
+    render();
+  }
 };
 $('model-select').onchange = () => {
   fitSelectWidth($('model-select'));
@@ -4692,14 +5000,43 @@ $('model-select').onchange = () => {
     const efforts = Array.isArray(chosen?.efforts) ? chosen.efforts : [];
     const curEffort = s?.options?.effort ?? null;
     const keepEffort = Boolean(curEffort && efforts.includes(curEffort));
-    void perform(() => action('setSessionOptions', { sessionId: selected, model: val, ...(keepEffort ? {} : { effort: null }) }));
-  } else { pendingModel = val; pendingEffort = null; notify(); renderModelControls(); controls(); }
+    const eng = activeEngine();
+    void perform(async () => {
+      await action('setSessionOptions', { sessionId: selected, model: val, ...(keepEffort ? {} : { effort: null }) });
+      if (eng && eng !== 'mock' && val) saveLastChatSelection({ agent: eng, model: val, effort: keepEffort ? curEffort : null });
+    });
+  } else {
+    pendingModel = val;
+    pendingEffort = null;
+    const eng = activeEngine();
+    if (eng && eng !== 'mock') {
+      if (val) saveLastChatSelection({ agent: eng, model: val, effort: null });
+      else if (loadChatDefaultsPref().mode === 'last') saveLastChatSelection({ agent: eng, model: null, effort: null });
+    }
+    notify(); renderModelControls(); renderDefaultModelSummary(); controls();
+  }
 };
 $('effort-select').onchange = () => {
   fitSelectWidth($('effort-select'));
   const val = $('effort-select').value || null;
-  if (selected) void perform(() => action('setSessionOptions', { sessionId: selected, effort: val }));
-  else { pendingEffort = val; notify(); renderModelControls(); controls(); }
+  if (selected) {
+    const eng = activeEngine();
+    const s = thread();
+    const models = modelsForEngine(eng);
+    const curModel = s?.options?.model || models.find(m => m.isDefault)?.id || models[0]?.id || null;
+    void perform(async () => {
+      await action('setSessionOptions', { sessionId: selected, effort: val });
+      if (eng && eng !== 'mock' && val) saveLastChatSelection({ agent: eng, model: curModel, effort: val });
+    });
+  } else {
+    pendingEffort = val;
+    const eng = activeEngine();
+    if (eng && eng !== 'mock' && pendingModel) {
+      if (val) saveLastChatSelection({ agent: eng, model: pendingModel, effort: val });
+      else if (loadChatDefaultsPref().mode === 'last') saveLastChatSelection({ agent: eng, model: pendingModel, effort: null });
+    }
+    notify(); renderModelControls(); renderDefaultModelSummary(); controls();
+  }
 };
 $('ctx-meter-btn').onclick = e => {
   e.stopPropagation();

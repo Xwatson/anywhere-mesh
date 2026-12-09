@@ -210,6 +210,7 @@
               <select id="engine-select" class="pill-select" aria-label="AI 引擎" title="选择 AI 引擎" hidden></select>
               <select id="model-select" class="pill-select" aria-label="模型" title="选择模型" hidden></select>
               <select id="effort-select" class="pill-select" aria-label="推理强度" title="选择推理强度" hidden></select>
+              <button id="default-model-btn" type="button" class="icon-button model-pref-btn" aria-haspopup="dialog" aria-label="配置新会话默认模型" title="配置新会话默认模型" hidden><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-sliders"></use></svg></button>
               <button id="ctx-meter-btn" type="button" class="ctx-ring-btn" aria-haspopup="dialog" aria-expanded="false" aria-label="查看上下文用量" title="上下文用量" hidden>
                 <svg class="ctx-ring-svg" viewBox="0 0 24 24" aria-hidden="true">
                   <circle class="ctx-ring-track" cx="12" cy="12" r="8.5"></circle>
@@ -318,6 +319,7 @@
   <button class="menu-row" id="browser-control-menu" aria-haspopup="dialog" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-globe"></use></svg><span>内置浏览器</span><span id="account-browser-badge" class="menu-badge">未开启</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="plugins-menu" aria-haspopup="dialog" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-plug"></use></svg><span>插件管理 (MCP)</span><span id="account-plugins-badge" class="menu-badge">未开启</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="global-memory-menu" aria-haspopup="dialog"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-spark"></use></svg><span>全局偏好记忆</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
+  <button class="menu-row" id="default-model-menu" aria-haspopup="dialog" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-sliders"></use></svg><span>新会话默认模型</span><span id="account-default-model-badge" class="menu-badge">沿用上次</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="change-password" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg><span>更改密码</span><svg class="icon" aria-hidden="true"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="admin-nav" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-sliders"></use></svg><span>系统管理</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="install-pwa-menu" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-download"></use></svg><span id="install-pwa-menu-label">安装到手机桌面</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
@@ -710,6 +712,57 @@
     <button id="update-download-btn" class="primary" type="button" hidden>立即下载</button>
     <button id="update-install-btn" class="primary" type="button" hidden>立即重启并更新</button>
   </div>
+</dialog>
+<dialog id="default-model-dialog" class="default-model-dialog" aria-labelledby="default-model-heading">
+  <div class="dialog-head"><h2 id="default-model-heading">新会话默认模型</h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
+  <form id="default-model-form">
+    <div class="dialog-body default-model-body">
+      <p class="default-model-intro">配置每次新建对话时的默认引擎、模型与推理强度（保存在本机）。</p>
+      <div class="pref-mode-list" role="radiogroup" aria-label="新会话默认选择策略">
+        <label class="pref-option" data-mode="last">
+          <input type="radio" name="default-model-mode" value="last">
+          <span class="pref-option-copy">
+            <strong>沿用上次选择</strong>
+            <small>自动带回上一次使用的引擎、模型与推理强度。</small>
+            <small id="pref-last-preview" class="pref-last-preview"></small>
+          </span>
+        </label>
+        <label class="pref-option" data-mode="fixed">
+          <input type="radio" name="default-model-mode" value="fixed">
+          <span class="pref-option-copy">
+            <strong>指定固定默认</strong>
+            <small>每次新建对话都默认选中下面指定的配置。</small>
+          </span>
+        </label>
+        <div id="pref-fixed-fields" class="pref-fixed-fields" hidden>
+          <div id="pref-default-engine-field" class="pref-field">
+            <label for="pref-default-engine">默认 AI 引擎</label>
+            <select id="pref-default-engine"></select>
+          </div>
+          <div id="pref-default-model-field" class="pref-field">
+            <label for="pref-default-model">默认模型</label>
+            <select id="pref-default-model"></select>
+          </div>
+          <div id="pref-default-effort-field" class="pref-field" hidden>
+            <label for="pref-default-effort">默认推理强度</label>
+            <select id="pref-default-effort"></select>
+          </div>
+        </div>
+        <label class="pref-option" data-mode="none">
+          <input type="radio" name="default-model-mode" value="none">
+          <span class="pref-option-copy">
+            <strong>默认不选择</strong>
+            <small>每次新建对话均留空，发送前手动选择，避免误用高成本模型。</small>
+          </span>
+        </label>
+      </div>
+      <p id="default-model-error" class="dialog-error inline-error" role="alert"></p>
+    </div>
+    <div class="dialog-actions">
+      <button id="cancel-default-model" class="secondary" type="button">取消</button>
+      <button id="save-default-model" class="primary" type="submit">保存配置</button>
+    </div>
+  </form>
 </dialog>
 <div id="link-hover-card" class="link-hover-card" role="tooltip" hidden>
   <code id="link-hover-path" class="link-hover-path"></code>
