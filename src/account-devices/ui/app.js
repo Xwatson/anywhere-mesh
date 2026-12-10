@@ -292,6 +292,20 @@ let browserDockSyncRaf = null;
 let browserDockLastSyncKey = '';
 let browserDockDragging = false;
 const BROWSER_DOCK_WIDTH_KEY = 'anywhere-browser-dock-width';
+const RAIL_WIDTH_KEY = 'anywhere-rail-width';
+const RAIL_DEFAULT_WIDTH = 252;
+const RAIL_MIN_WIDTH = 200;
+const RAIL_MAX_WIDTH = 480;
+let railResizing = false;
+let preferredRailWidth = RAIL_DEFAULT_WIDTH;
+const RENAME_MAX_LENGTH = 80;
+const DBLCLICK_WINDOW_MS = 380;
+const DBLCLICK_MAX_DISTANCE = 8;
+let inlineRename = null;
+let lastThreadClick = { id: null, ts: 0, x: 0, y: 0 };
+let renameRequestSeq = 0;
+const pendingRenameTitles = new Map();
+let suppressNextRenameButtonClick = false;
 
 const MIME_EXT = {
   'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp',
@@ -732,6 +746,7 @@ const canUseProject = p => isLocal(p) && (!state.workspacePicker || (p.localMode
 const mine = () => state.projects.filter(canUseProject);
 const projectById = id => state.projects.find(p => p.id === id);
 const deviceById = id => state.devices.find(d => d.id === id);
+const sessionById = id => state?.sessions?.find(s => s.id === id);
 const thread = () => state?.sessions.find(s => s.id === selected);
 const project = () => projectById(thread()?.workspaceId ?? projectId);
 const currentWorkspaceRoot = () => project()?.localPath || '';
@@ -2094,6 +2109,7 @@ function select(id, { forceReload = false, resetPending = false } = {}) {
 
 function drawer(open) {
   const isOpen = Boolean(open && narrow.matches);
+  if (!isOpen && inlineRename?.source === 'sidebar') finishInlineRename({ commit: true });
   $('app').classList.toggle('drawer', isOpen);
   $('rail-scrim').hidden = !isOpen;
   document.querySelector('.workspace').inert = isOpen;
@@ -2149,6 +2165,9 @@ function showDialog(id) {
 }
 function loginView(localName, restore = false, detail, serverUrl) {
   if (state || !$('app').hidden) {
+    finishInlineRename({ commit: false });
+    pendingRenameTitles.clear();
+    lastThreadClick = { id: null, ts: 0, x: 0, y: 0 };
     activeDialog()?.close();
     drawer(false);
     browserDockOpen = false;
@@ -2221,7 +2240,340 @@ function sessionSidebarIndicator(s) {
     optimisticSending: isSessionOptimisticSending(s.id),
   });
 }
+function maxRailWidthForViewport(viewportWidth = window.innerWidth) {
+  if (!Number.isFinite(viewportWidth) || viewportWidth <= 0) return RAIL_MAX_WIDTH;
+  return Math.max(RAIL_MIN_WIDTH, Math.min(RAIL_MAX_WIDTH, Math.round(viewportWidth * 0.45), Math.round(viewportWidth - 360)));
+}
+function clampRailWidth(width, viewportWidth = window.innerWidth) {
+  const numeric = Number(width);
+  if (!Number.isFinite(numeric)) return RAIL_DEFAULT_WIDTH;
+  const maxW = maxRailWidthForViewport(viewportWidth);
+  return Math.min(maxW, Math.max(RAIL_MIN_WIDTH, Math.round(numeric)));
+}
+function applyRailWidth(width, { persist = false } = {}) {
+  const maxW = maxRailWidthForViewport();
+  const clamped = clampRailWidth(width);
+  document.documentElement.style.setProperty('--rail-width', `${clamped}px`);
+  const resizer = $('rail-resizer');
+  if (resizer) {
+    resizer.setAttribute('aria-valuemax', String(maxW));
+    resizer.setAttribute('aria-valuenow', String(clamped));
+  }
+  if (persist) {
+    preferredRailWidth = clamped;
+    try { localStorage.setItem(RAIL_WIDTH_KEY, String(clamped)); } catch {}
+  }
+  return clamped;
+}
+function loadSavedRailWidth() {
+  try {
+    const saved = Number(localStorage.getItem(RAIL_WIDTH_KEY));
+    if (Number.isFinite(saved) && saved >= RAIL_MIN_WIDTH && saved <= RAIL_MAX_WIDTH) {
+      preferredRailWidth = Math.round(saved);
+    }
+  } catch {}
+  applyRailWidth(preferredRailWidth);
+}
+function syncRailWidthToViewport() {
+  applyRailWidth(preferredRailWidth);
+}
+function initRailResizer() {
+  loadSavedRailWidth();
+  const resizer = $('rail-resizer');
+  if (!resizer) return;
+  resizer.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || narrow.matches || $('app').classList.contains('folded')) return;
+    e.preventDefault();
+    const rail = $('rail');
+    if (!rail) return;
+    const startX = e.clientX;
+    const startWidth = Math.round(rail.getBoundingClientRect().width) || preferredRailWidth;
+    let latestWidth = startWidth;
+    let moved = false;
+    railResizing = true;
+    resizer.classList.add('dragging');
+    document.body.classList.add('resizing-rail');
+    try { resizer.setPointerCapture(e.pointerId); } catch {}
+    scheduleBrowserDockSync(true);
+    const onMove = ev => {
+      const dx = ev.clientX - startX;
+      if (Math.abs(dx) >= 2) moved = true;
+      latestWidth = applyRailWidth(startWidth + dx);
+    };
+    const onEnd = () => {
+      resizer.removeEventListener('pointermove', onMove);
+      resizer.removeEventListener('pointerup', onEnd);
+      resizer.removeEventListener('pointercancel', onEnd);
+      resizer.classList.remove('dragging');
+      document.body.classList.remove('resizing-rail');
+      railResizing = false;
+      if (moved) applyRailWidth(latestWidth, { persist: true });
+      fitAllModelSelects();
+      scheduleBrowserDockSync(true);
+    };
+    resizer.addEventListener('pointermove', onMove);
+    resizer.addEventListener('pointerup', onEnd);
+    resizer.addEventListener('pointercancel', onEnd);
+  });
+  resizer.addEventListener('dblclick', e => {
+    if (narrow.matches || $('app').classList.contains('folded')) return;
+    e.preventDefault();
+    applyRailWidth(RAIL_DEFAULT_WIDTH, { persist: true });
+    fitAllModelSelects();
+    scheduleBrowserDockSync(true);
+  });
+  resizer.addEventListener('keydown', e => {
+    if (narrow.matches || $('app').classList.contains('folded')) return;
+    const step = e.shiftKey ? 48 : 16;
+    let next = null;
+    if (e.key === 'ArrowLeft') next = preferredRailWidth - step;
+    else if (e.key === 'ArrowRight') next = preferredRailWidth + step;
+    else if (e.key === 'Home') next = RAIL_MIN_WIDTH;
+    else if (e.key === 'End') next = maxRailWidthForViewport();
+    else if (e.key === 'Enter' || e.key === '0') next = RAIL_DEFAULT_WIDTH;
+    if (next === null) return;
+    e.preventDefault();
+    applyRailWidth(next, { persist: true });
+    fitAllModelSelects();
+    scheduleBrowserDockSync(true);
+  });
+}
+
+function applyPendingRenameTitles(sessions) {
+  if (!pendingRenameTitles.size || !Array.isArray(sessions)) return;
+  for (const s of sessions) {
+    const pending = pendingRenameTitles.get(s.id);
+    if (pending) s.title = pending.title;
+  }
+}
+function canInlineRenameSession(sessionId) {
+  return Boolean(state && online && !busy && sessionById(sessionId));
+}
+function isDoubleClickOnThread(sessionId, e, now = Date.now()) {
+  if (!e || e.detail < 1) return false;
+  if (e.detail >= 2) return true;
+  if (lastThreadClick.id !== sessionId) return false;
+  if ((now - lastThreadClick.ts) > DBLCLICK_WINDOW_MS) return false;
+  return Math.hypot((e.clientX ?? 0) - lastThreadClick.x, (e.clientY ?? 0) - lastThreadClick.y) <= DBLCLICK_MAX_DISTANCE;
+}
+function openRenameDialog(s) {
+  if (!s || busy || !online) return;
+  $('rename-input').value = s.title;
+  showDialog('rename-dialog');
+  $('rename-input').focus();
+  $('rename-input').select();
+}
+function appendThreadStatusIndicator(container, s) {
+  const indicator = sessionSidebarIndicator(s);
+  if (indicator === 'queued' && s.activeTurn) {
+    const sec = queuedSecondsLeft(s.activeTurn);
+    const badge = element('span', sec > 0 ? `排队 ${sec}s` : '即将开始', 'thread-queue-badge');
+    badge.dataset.queueTurn = s.activeTurn.id;
+    container.append(badge);
+  } else if (indicator === 'loading') {
+    const spinner = element('i', undefined, 'thread-status-loading');
+    spinner.setAttribute('aria-label', '进行中');
+    spinner.title = '进行中';
+    container.append(spinner);
+  } else if (indicator === 'done') {
+    const dot = element('i', undefined, 'thread-status-done');
+    dot.setAttribute('aria-label', '已完成');
+    dot.title = '已完成';
+    container.append(dot);
+  }
+}
+function createThreadRow(s) {
+  const b = element('button', undefined, 'thread-row');
+  b.type = 'button';
+  b.dataset.session = s.id;
+  b.title = online ? `${s.title}（双击重命名）` : s.title;
+  b.append(element('span', s.title));
+  appendThreadStatusIndicator(b, s);
+  if (selected === s.id && tab === 'chat') b.setAttribute('aria-current', 'page');
+  b.onclick = e => {
+    const now = Date.now();
+    if (!narrow.matches && canInlineRenameSession(s.id) && isDoubleClickOnThread(s.id, e, now)) {
+      e.preventDefault();
+      e.stopPropagation();
+      lastThreadClick = { id: null, ts: 0, x: 0, y: 0 };
+      startInlineRename(s.id, 'sidebar');
+      return;
+    }
+    if (e.detail >= 1) lastThreadClick = { id: s.id, ts: now, x: e.clientX ?? 0, y: e.clientY ?? 0 };
+    else lastThreadClick = { id: null, ts: 0, x: 0, y: 0 };
+    openThread(s.id);
+  };
+  b.ondblclick = e => {
+    if (narrow.matches || !canInlineRenameSession(s.id)) return;
+    if (inlineRename?.sessionId === s.id && inlineRename.source === 'sidebar') return;
+    e.preventDefault();
+    e.stopPropagation();
+    lastThreadClick = { id: null, ts: 0, x: 0, y: 0 };
+    startInlineRename(s.id, 'sidebar');
+  };
+  b.onkeydown = e => {
+    if (e.key === 'F2' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && canInlineRenameSession(s.id)) {
+      e.preventDefault();
+      e.stopPropagation();
+      startInlineRename(s.id, 'sidebar');
+    }
+  };
+  return b;
+}
+async function commitSessionRename(sessionId, rawTitle, { deferSidebar = false } = {}) {
+  const s = sessionById(sessionId);
+  const nextTitle = String(rawTitle ?? '').trim().slice(0, RENAME_MAX_LENGTH);
+  if (!s || !nextTitle || nextTitle === s.title) return false;
+  if (!online || busy) return false;
+  const prevTitle = s.title;
+  const seq = ++renameRequestSeq;
+  s.title = nextTitle;
+  pendingRenameTitles.set(sessionId, { title: nextTitle, seq });
+  searchKey = '';
+  sidebarKey = '';
+  if (selected === sessionId && tab === 'chat' && inlineRename?.source !== 'topbar') {
+    $('session-title').textContent = nextTitle;
+    $('session-title').title = `${nextTitle}（双击重命名）`;
+  }
+  if (!deferSidebar) {
+    sidebar();
+    if ($('search-dialog')?.open) searchResults();
+  }
+  try {
+    const updated = await action('renameSession', { sessionId, title: nextTitle });
+    const current = sessionById(sessionId);
+    if (pendingRenameTitles.get(sessionId)?.seq === seq) {
+      pendingRenameTitles.delete(sessionId);
+      if (current && typeof updated?.title === 'string' && updated.title.trim()) {
+        current.title = updated.title.trim();
+      }
+    }
+    searchKey = '';
+    sidebarKey = '';
+    if (state) render();
+    void refresh(false);
+    return true;
+  } catch (error) {
+    if (pendingRenameTitles.get(sessionId)?.seq === seq) {
+      pendingRenameTitles.delete(sessionId);
+      const current = sessionById(sessionId);
+      if (current && current.title === nextTitle) current.title = prevTitle;
+    }
+    searchKey = '';
+    sidebarKey = '';
+    if (state) render();
+    notify(message(error));
+    return false;
+  }
+}
+function finishInlineRename({ commit = false, restoreFocus = false, deferSidebar = false } = {}) {
+  const active = inlineRename;
+  if (!active) return;
+  inlineRename = null;
+  const trimmed = active.input.value.trim().slice(0, RENAME_MAX_LENGTH);
+  const willCommit = Boolean(commit && trimmed && trimmed !== active.originalTitle && canInlineRenameSession(active.sessionId));
+  if (active.source === 'sidebar') {
+    const s = sessionById(active.sessionId);
+    if (active.hostEl?.isConnected) {
+      if (s) {
+        const replacement = createThreadRow(willCommit ? { ...s, title: trimmed } : s);
+        active.hostEl.replaceWith(replacement);
+        if (restoreFocus) replacement.focus({ preventScroll: true });
+      } else {
+        active.hostEl.remove();
+      }
+    }
+    sidebarKey = '';
+  } else if (active.source === 'topbar') {
+    active.input.remove();
+    const titleEl = $('session-title');
+    const s = sessionById(active.sessionId);
+    const displayTitle = willCommit ? trimmed : (s?.title || active.originalTitle);
+    titleEl.hidden = false;
+    if (tab === 'chat' && selected === active.sessionId) {
+      titleEl.textContent = displayTitle;
+      titleEl.title = online && !busy ? `${displayTitle}（双击重命名）` : displayTitle;
+    }
+    if (restoreFocus) $('rename-session')?.focus({ preventScroll: true });
+  }
+  if (willCommit) {
+    void commitSessionRename(active.sessionId, trimmed, { deferSidebar });
+  }
+  if (deferSidebar) {
+    setTimeout(() => { if (!inlineRename && state) sidebar(); }, 0);
+  } else if (!willCommit && state) {
+    sidebar();
+  }
+}
+function startInlineRename(sessionId, source = 'sidebar') {
+  if (!canInlineRenameSession(sessionId)) return false;
+  if (inlineRename?.sessionId === sessionId && inlineRename.source === source) {
+    inlineRename.input.focus({ preventScroll: true });
+    return true;
+  }
+  if (inlineRename) finishInlineRename({ commit: true });
+  const s = sessionById(sessionId);
+  if (!s) return false;
+  const input = element('input', undefined, 'inline-rename-input');
+  input.type = 'text';
+  input.maxLength = RENAME_MAX_LENGTH;
+  input.value = s.title;
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  input.setAttribute('aria-label', '重命名会话');
+  let hostEl = null;
+  if (source === 'sidebar') {
+    const row = $('sessions')?.querySelector('button.thread-row[data-session="' + CSS.escape(sessionId) + '"]');
+    if (!row) return false;
+    hostEl = element('div', undefined, 'thread-row editing');
+    hostEl.dataset.session = sessionId;
+    if (selected === sessionId && tab === 'chat') hostEl.setAttribute('aria-current', 'page');
+    hostEl.append(input);
+    appendThreadStatusIndicator(hostEl, s);
+    row.replaceWith(hostEl);
+  } else if (source === 'topbar') {
+    const titleEl = $('session-title');
+    if (!titleEl || tab !== 'chat' || selected !== sessionId) return false;
+    input.classList.add('topbar-rename-input');
+    titleEl.hidden = true;
+    titleEl.after(input);
+  } else {
+    return false;
+  }
+  inlineRename = { sessionId, source, originalTitle: s.title, input, hostEl };
+  let composing = false;
+  input.addEventListener('compositionstart', () => { composing = true; });
+  input.addEventListener('compositionend', () => { composing = false; });
+  input.addEventListener('keydown', e => {
+    if (composing || e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      finishInlineRename({ commit: true, restoreFocus: source === 'sidebar' });
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      finishInlineRename({ commit: false, restoreFocus: true });
+    }
+  });
+  input.addEventListener('blur', () => {
+    if (inlineRename?.input === input) {
+      finishInlineRename({ commit: true, restoreFocus: false, deferSidebar: true });
+    }
+  });
+  input.focus({ preventScroll: true });
+  input.select();
+  return true;
+}
+
 function sidebar() {
+  if (inlineRename?.source === 'sidebar') {
+    if (!state || !online || !sessionById(inlineRename.sessionId)) {
+      finishInlineRename({ commit: false });
+    } else {
+      return;
+    }
+  }
   const fingerprint = JSON.stringify([selected, projectId, tab, busy, online,
     state.sessions.map(s => {
       const ind = sessionSidebarIndicator(s);
@@ -2270,29 +2622,7 @@ function sidebar() {
       const list = element('div', undefined, 'thread-list');
       const visible = unfolded.has(p.id) ? sessions : sessions.slice(0, 4);
       for (const s of visible) {
-        const b = element('button', undefined, 'thread-row');
-        b.dataset.session = s.id; b.title = s.title;
-        b.append(element('span', s.title));
-        const indicator = sessionSidebarIndicator(s);
-        if (indicator === 'queued' && s.activeTurn) {
-          const sec = queuedSecondsLeft(s.activeTurn);
-          const badge = element('span', sec > 0 ? `排队 ${sec}s` : '即将开始', 'thread-queue-badge');
-          badge.dataset.queueTurn = s.activeTurn.id;
-          b.append(badge);
-        } else if (indicator === 'loading') {
-          const spinner = element('i', undefined, 'thread-status-loading');
-          spinner.setAttribute('aria-label', '进行中');
-          spinner.title = '进行中';
-          b.append(spinner);
-        } else if (indicator === 'done') {
-          const dot = element('i', undefined, 'thread-status-done');
-          dot.setAttribute('aria-label', '已完成');
-          dot.title = '已完成';
-          b.append(dot);
-        }
-        if (selected === s.id && tab === 'chat') b.setAttribute('aria-current', 'page');
-        b.onclick = () => openThread(s.id);
-        list.append(b);
+        list.append(createThreadRow(s));
       }
       if (!sessions.length) list.append(element('p', '还没有会话', 'list-empty'));
       if (sessions.length > 4) {
@@ -3348,8 +3678,18 @@ function render() {
   $('new-chat').hidden = !canStart;
   $('chat').hidden = tab !== 'chat'; $('management').hidden = tab !== 'admin';
   $('crumb-project').textContent = tab === 'chat' && p && !webEmpty ? p.label : '工作区';
-  $('session-title').textContent = tab === 'admin' ? '系统管理' : s?.title || (webEmpty ? '会话' : '新对话');
-  $('session-title').title = $('session-title').textContent;
+  const canEditTopbarTitle = Boolean(tab === 'chat' && s && online && !busy);
+  if (inlineRename?.source === 'topbar' && (tab !== 'chat' || selected !== inlineRename.sessionId || !online)) {
+    finishInlineRename({ commit: false });
+  }
+  const topbarTitleText = tab === 'admin' ? '系统管理' : s?.title || (webEmpty ? '会话' : '新对话');
+  const titleEl = $('session-title');
+  if (inlineRename?.source !== 'topbar') {
+    titleEl.hidden = false;
+    titleEl.textContent = topbarTitleText;
+  }
+  titleEl.classList.toggle('editable', canEditTopbarTitle);
+  titleEl.title = canEditTopbarTitle ? `${topbarTitleText}（双击重命名）` : topbarTitleText;
   $('session-actions').hidden = tab !== 'chat' || !s;
   $('target').textContent = d ? d.id === state.deviceId ? '本机' : d.name : '我的设备';
   $('presence').textContent = d ? status(d) : '';
@@ -3762,6 +4102,7 @@ async function sync({ forceAdmin = false } = {}) {
   const first = !state || state.user.id !== latest.user.id;
   if (first && state) loginView();
   state = latest; online = true;
+  applyPendingRenameTitles(state.sessions);
   syncQueueDeadlines(state.sessions);
   const sessionIdKey = state.user.id + ':' + state.sessions.map(s => s.id).sort().join(',');
   if (sessionIdKey !== prunedSessionsKey) {
@@ -4832,6 +5173,7 @@ async function allowAndSend() {
     const scope = next.projects.find(w => w.id === p.id);
     if (scope?.ready && scope.mode === requested && scope.localMode === requested) {
       state = next;
+      applyPendingRenameTitles(state.sessions);
       $('consent-dialog').close();
       void sendMessage(approved.sendMode);
       return;
@@ -5020,6 +5362,7 @@ $('close-quota').onclick = () => $('quota-dialog').close();
 $('my-devices').onclick = $('device-status').onclick = showDevices;
 $('web-devices').onclick = () => state.user.isAdmin ? showAdmin() : showDevices();
 $('hide-rail').onclick = () => {
+  if (inlineRename?.source === 'sidebar') finishInlineRename({ commit: true });
   if (narrow.matches) drawer(false); else $('app').classList.add('folded');
   $('show-rail').focus();
   scheduleBrowserDockSync();
@@ -5029,8 +5372,8 @@ $('show-rail').onclick = () => {
   scheduleBrowserDockSync();
 };
 $('rail-scrim').onclick = () => { drawer(false); $('show-rail').focus(); };
-narrow.addEventListener('change', () => { if (!narrow.matches) drawer(false); fitAllModelSelects(); scheduleBrowserDockSync(); });
-window.addEventListener('resize', () => { fitAllModelSelects(); scheduleBrowserDockSync(); });
+narrow.addEventListener('change', () => { if (!narrow.matches) drawer(false); syncRailWidthToViewport(); fitAllModelSelects(); scheduleBrowserDockSync(); });
+window.addEventListener('resize', () => { syncRailWidthToViewport(); fitAllModelSelects(); scheduleBrowserDockSync(); });
 document.fonts?.ready.then(fitAllModelSelects);
 $('new-chat').onclick = () => openThread(null);
 $('find-chat').onclick = openSearch;
@@ -5095,19 +5438,36 @@ $('timeline').addEventListener('wheel', e => {
   }
 }, { passive: true });
 
-$('rename-session').onclick = () => {
+$('session-title').addEventListener('dblclick', e => {
   const s = thread();
-  if (!s || busy) return;
-  $('rename-input').value = s.title;
-  showDialog('rename-dialog');
-  $('rename-input').focus();
-  $('rename-input').select();
+  if (!s || tab !== 'chat' || !online || busy) return;
+  e.preventDefault();
+  if (narrow.matches) openRenameDialog(s);
+  else startInlineRename(s.id, 'topbar');
+});
+$('rename-session').addEventListener('mousedown', () => {
+  suppressNextRenameButtonClick = inlineRename?.source === 'topbar';
+});
+$('rename-session').onclick = () => {
+  if (suppressNextRenameButtonClick) {
+    suppressNextRenameButtonClick = false;
+    return;
+  }
+  const s = thread();
+  if (!s || !online || busy) return;
+  if (narrow.matches) openRenameDialog(s);
+  else startInlineRename(s.id, 'topbar');
 };
 $('cancel-rename').onclick = () => $('rename-dialog').close();
 $('rename-form').onsubmit = e => {
   e.preventDefault();
-  const title = $('rename-input').value.trim();
+  const title = $('rename-input').value.trim().slice(0, RENAME_MAX_LENGTH);
   if (!title || !selected) return;
+  const current = thread();
+  if (current && title === current.title) {
+    $('rename-dialog').close();
+    return;
+  }
   void perform(async () => {
     await action('renameSession', { sessionId: selected, title });
     $('rename-dialog').close();
@@ -6691,6 +7051,7 @@ function isBrowserDockCovered() {
   if (ctxPopoverOpen) return true;
   if ($('app').classList.contains('drawer')) return true;
   if (browserDockDragging) return true;
+  if (railResizing) return true;
   return false;
 }
 
@@ -6956,11 +7317,13 @@ for (const dialog of document.querySelectorAll('dialog')) {
 }
 document.addEventListener('keydown', e => {
   if (!state || busy || e.isComposing) return;
+  if (inlineRename && e.target === inlineRename.input) return;
   if (e.key === 'Escape' && $('app').classList.contains('drawer')) { drawer(false); $('show-rail').focus(); return; }
   if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
   if (e.key.toLowerCase() === 'k') { e.preventDefault(); if (!activeDialog()) openSearch(); }
   if (e.key.toLowerCase() === 'n' && (native || selectableProjects().length) && !activeDialog()) { e.preventDefault(); openThread(null); }
 });
+initRailResizer();
 loginView(undefined, Boolean(native)); void refresh(true);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {

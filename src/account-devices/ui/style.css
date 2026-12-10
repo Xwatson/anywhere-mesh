@@ -135,7 +135,11 @@ input:focus-visible, select:focus-visible { border-color: var(--accent); box-sha
 #login-error { margin-bottom: 9px; }
 
 #app { display: grid; grid-template-columns: var(--rail-width) minmax(0, 1fr); height: 100%; height: 100dvh; }
-#rail { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--rail); border-right: 1px solid var(--line); }
+#rail { position: relative; z-index: 2; display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--rail); border-right: 1px solid var(--line); }
+.rail-resizer { position: absolute; top: 0; right: -4px; bottom: 0; width: 8px; cursor: col-resize; touch-action: none; z-index: 4; outline: none; }
+.rail-resizer::after { content: ''; position: absolute; top: 0; bottom: 0; left: 3px; width: 2px; border-radius: 1px; background: transparent; transition: background-color .14s ease; }
+.rail-resizer:hover::after, .rail-resizer:focus-visible::after, .rail-resizer.dragging::after { background: var(--accent); }
+body.resizing-rail, body.resizing-rail * { cursor: col-resize !important; user-select: none !important; -webkit-user-select: none !important; }
 .rail-head { height: 66px; flex: none; padding: 0 15px 0 20px; display: flex; align-items: center; justify-content: space-between; }
 .rail-head .icon-button { color: var(--subtle); }
 .rail-actions { display: grid; gap: 3px; padding: 9px 12px 0; }
@@ -168,6 +172,9 @@ input:focus-visible, select:focus-visible { border-color: var(--accent); box-sha
 .thread-row[aria-current=page] { background: var(--picked); color: var(--ink); font-weight: 580; }
 .thread-row > .thread-status-loading { width: 12px; height: 12px; flex: none; border-radius: 50%; border: 1.5px solid color-mix(in srgb, var(--accent) 26%, transparent); border-top-color: var(--accent); animation: spin .75s linear infinite; }
 .thread-row > .thread-status-done { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--online); box-shadow: 0 0 0 2px color-mix(in srgb, var(--online) 20%, transparent); }
+.thread-row.editing { padding: 3px 5px; background: var(--picked); color: var(--ink); cursor: default; }
+.thread-row.editing:hover { background: var(--picked); }
+.inline-rename-input { flex: 1 1 auto; min-width: 0; width: 100%; height: 24px; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--accent); background: var(--surface); color: var(--ink); font-size: 13px; font-weight: 500; line-height: 1.35; box-shadow: 0 0 0 2px var(--accent-fill); }
 .group-more { padding: 4px 9px; font-size: 12px; color: var(--muted); }
 .list-empty { color: var(--subtle); font-size: 13px; padding: 8px; }
 .rail-foot { padding: 8px 12px 12px; border-top: 1px solid var(--line); }
@@ -333,6 +340,9 @@ input:focus-visible, select:focus-visible { border-color: var(--accent); box-sha
 .crumb span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #crumb-project { flex: 0 1 auto; min-width: 25px; }
 #session-title { flex: 1 1 auto; min-width: 35px; color: var(--text); font-weight: 560; }
+#session-title.editable { padding: 2px 6px; margin: -2px -6px; border-radius: 6px; cursor: text; user-select: none; transition: background-color .14s ease; }
+#session-title.editable:hover { background: var(--hover); }
+.topbar-rename-input { flex: 1 1 200px; width: min(320px, 42vw); min-width: 120px; max-width: 420px; height: 28px; padding: 2px 8px; border-radius: 6px; font-weight: 560; }
 .presence-chip { display: inline-flex; flex: none; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 18px; padding: 3px 9px; min-height: 27px; font-size: 11.5px; color: var(--muted); }
 .presence-chip:hover { background: var(--hover); }
 .presence-chip .icon { width: 13px; height: 13px; }
@@ -856,6 +866,7 @@ td .secondary { min-height: 29px; font-size: 12px; padding: 3px 8px; white-space
   #app { display: flex; }
   .workspace { flex: 1; }
   #app #rail { display: none; position: fixed; inset: 0 auto 0 0; width: min(275px,83vw); z-index: 5; box-shadow: var(--shadow); }
+  #rail-resizer { display: none; }
   #app.drawer #rail { display: flex; }
   #app.drawer #rail-scrim { display: block; position: fixed; inset: 0; z-index: 4; background: #141f1a4a; border-radius: 0; }
   #show-rail { display: inline-grid; }
