@@ -100,6 +100,8 @@
   </div>
   <div id="titlebar-drag" class="titlebar-drag" aria-hidden="true"></div>
   <div class="titlebar-controls">
+    <button id="titlebar-palette-btn" class="titlebar-btn titlebar-util-btn" type="button" title="快速跳转与命令面板" aria-label="快速跳转与命令面板"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-command"></use></svg></button>
+    <button id="titlebar-attention-btn" class="titlebar-btn titlebar-util-btn attention-bell-btn" type="button" aria-haspopup="dialog" aria-expanded="false" title="活动收件箱" aria-label="活动收件箱"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-bell"></use></svg><i id="titlebar-attention-dot" class="attention-dot" hidden></i></button>
     <button id="titlebar-theme-btn" class="titlebar-btn titlebar-util-btn" type="button" title="切换浅色/深色主题" aria-label="切换浅色/深色主题"><svg class="icon" aria-hidden="true" focusable="false"><use id="titlebar-theme-icon" href="#i-moon"></use></svg></button>
     <button id="win-minimize" class="titlebar-btn" type="button" title="最小化" aria-label="最小化"><svg class="icon win-icon" aria-hidden="true" focusable="false"><use href="#i-win-min"></use></svg></button>
     <button id="win-maximize" class="titlebar-btn" type="button" title="最大化" aria-label="最大化"><svg class="icon win-icon" aria-hidden="true" focusable="false"><use id="win-maximize-icon" href="#i-win-max"></use></svg></button>
@@ -153,7 +155,18 @@
       <button id="new-chat" class="nav-action new-action"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-new"></use></svg><span>新对话</span><kbd data-shortcut="Mod+N" aria-hidden="true">Ctrl N</kbd></button>
       <button id="find-chat" class="nav-action"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-command"></use></svg><span>快速跳转 / 命令</span><kbd data-shortcut="Mod+K" aria-hidden="true">Ctrl K</kbd></button>
     </nav>
-    <div class="rail-scroll"><h2 class="rail-label">项目会话</h2><nav id="sessions" aria-label="按项目浏览会话"></nav></div>
+    <div class="rail-scroll">
+      <div class="rail-label-row">
+        <h2 class="rail-label">项目会话</h2>
+      </div>
+      <div id="rail-filter-bar" class="rail-filter-bar" role="tablist" aria-label="会话筛选">
+        <button type="button" class="rail-filter-pill active" data-rail-filter="all" role="tab" aria-selected="true">全部</button>
+        <button type="button" class="rail-filter-pill" data-rail-filter="running" role="tab" aria-selected="false">运行中<span id="filter-count-running" class="filter-count" hidden>0</span></button>
+        <button type="button" class="rail-filter-pill" data-rail-filter="attention" role="tab" aria-selected="false">待关注<span id="filter-count-attention" class="filter-count" hidden>0</span></button>
+        <button type="button" class="rail-filter-pill" data-rail-filter="pinned" role="tab" aria-selected="false">置顶<span id="filter-count-pinned" class="filter-count" hidden>0</span></button>
+      </div>
+      <nav id="sessions" aria-label="按项目浏览会话"></nav>
+    </div>
     <footer class="rail-foot">
       <button id="update-rail-btn" class="nav-action update-rail-btn" type="button" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-update"></use></svg><span id="update-rail-label">发现新版本</span><span id="update-rail-meta" class="foot-state"></span></button>
       <button id="usage-quota" class="nav-action" aria-haspopup="dialog" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-gauge"></use></svg><span>使用额度</span><span id="quota-summary" class="foot-state"></span></button>
@@ -179,6 +192,7 @@
           <span id="browser-dock-label">浏览器</span>
         </button>
         <button id="device-status" class="presence-chip" aria-haspopup="dialog"><i id="status-dot" class="dot"></i><span id="target">本机</span><span id="presence">连接中</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-down"></use></svg></button>
+        <button id="topbar-attention-btn" class="icon-button topbar-dock-btn attention-bell-btn" type="button" aria-haspopup="dialog" aria-expanded="false" title="活动收件箱" aria-label="活动收件箱"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-bell"></use></svg><i id="topbar-attention-dot" class="attention-dot" hidden></i></button>
         <button id="tool-dock-toggle" class="icon-button topbar-dock-btn" type="button" aria-pressed="false" title="打开右侧工具面板（浏览器 / 插件 / 记忆）" aria-label="打开右侧工具面板"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-panel-right"></use></svg></button>
       </div>
     </header>
@@ -417,6 +431,30 @@
     </div>
   </section>
 </main>
+<footer id="status-bar" class="status-bar" aria-label="状态栏" hidden>
+  <div class="sb-left">
+    <button id="sb-presence" class="sb-item" type="button" title="查看我的设备"><i id="sb-dot" class="dot"></i><span id="sb-device-name">本机</span></button>
+    <button id="sb-git-btn" class="sb-item sb-git-btn" type="button" title="查看项目 Git 变更与 Diff" hidden><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-git-branch"></use></svg><span id="sb-git-branch">main</span><span id="sb-git-count" class="sb-badge" hidden>0</span></button>
+  </div>
+  <div class="sb-right">
+    <button id="sb-activity-btn" class="sb-item" type="button" title="打开活动收件箱" hidden><i class="sb-pulse" aria-hidden="true"></i><span id="sb-activity-text">运行中</span></button>
+    <button id="sb-ctx-btn" class="sb-item" type="button" title="查看上下文用量与记忆" hidden><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-brain"></use></svg><span id="sb-ctx-text">—</span></button>
+    <button id="sb-sound-btn" class="sb-item sb-icon-item" type="button" title="任务完成与提问提示音" aria-label="切换提示音"><svg class="icon" aria-hidden="true" focusable="false"><use id="sb-sound-icon" href="#i-volume"></use></svg></button>
+    <button id="sb-shortcuts-btn" class="sb-item sb-icon-item" type="button" title="快捷键速查" aria-label="快捷键速查"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-keyboard"></use></svg></button>
+    <button id="sb-palette-btn" class="sb-item sb-kbd-item" type="button" title="快速跳转与命令面板"><kbd data-shortcut="Mod+K">Ctrl K</kbd></button>
+    <span id="sb-version" class="sb-version" hidden></span>
+  </div>
+</footer>
+<div id="attention-popover" class="attention-popover" role="dialog" aria-label="活动收件箱" hidden>
+  <div class="attention-head">
+    <strong class="attention-title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-bell"></use></svg><span>活动收件箱</span></strong>
+    <div class="attention-head-actions">
+      <button id="attention-sound-toggle" class="icon-button" type="button" title="切换提示音" aria-label="切换提示音"><svg class="icon" aria-hidden="true" focusable="false"><use id="attention-sound-icon" href="#i-volume"></use></svg></button>
+      <button id="attention-read-all" class="dock-link-btn" type="button">全部已读</button>
+    </div>
+  </div>
+  <div id="attention-list" class="attention-list"></div>
+</div>
 
 <dialog id="search-dialog" class="palette-dialog" aria-labelledby="search-heading">
   <div class="dialog-head palette-head">

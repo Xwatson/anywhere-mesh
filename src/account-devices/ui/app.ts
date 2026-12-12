@@ -320,13 +320,25 @@ let toolDockTab: 'browser' | 'plugins' | 'memory' = native ? 'browser' : 'memory
 let dockMemoryScope: 'workspace' | 'user' = 'workspace';
 let dockMemoryToken = 0;
 let dockMemoryLoadedKey = '';
-let windowState: { maximized: boolean; fullscreen: boolean; platform: string; frameless: boolean } = {
+let windowState: { maximized: boolean; fullscreen: boolean; focused: boolean; platform: string; frameless: boolean; appVersion?: string } = {
   maximized: false,
   fullscreen: false,
+  focused: true,
   platform: native?.platform || '',
   frameless: Boolean(native?.frameless),
 };
 const THEME_STORAGE_KEY = 'telra-theme';
+const PINNED_SESSIONS_KEY = 'telra-pinned-sessions';
+const COLLAPSED_GROUPS_KEY = 'telra-group-open-state';
+const SOUND_MUTED_KEY = 'telra-sound-muted';
+type RailFilterMode = 'all' | 'running' | 'attention' | 'pinned';
+let railFilter: RailFilterMode = 'all';
+let attentionPopoverOpen = false;
+let soundMuted = (() => { try { return localStorage.getItem(SOUND_MUTED_KEY) === '1'; } catch { return false; } })();
+let audioCtx: any = null;
+const pinnedSessions = new Set<string>((() => { try { const a = JSON.parse(localStorage.getItem(PINNED_SESSIONS_KEY) || '[]'); return Array.isArray(a) ? a.filter(x => typeof x === 'string') : []; } catch { return []; } })());
+const prevSessionSnap = new Map<string, { running: boolean; questionId: string | null; lastSeq: number }>();
+let sessionTransitionPrimed = false;
 const BROWSER_DOCK_WIDTH_KEY = 'anywhere-browser-dock-width';
 const RAIL_WIDTH_KEY = 'anywhere-rail-width';
 const RAIL_DEFAULT_WIDTH = 252;
@@ -778,6 +790,14 @@ function renderUpdateDialog() {
 }
 
 const groups = new Map(), unfolded = new Set();
+try {
+  const savedGroups = JSON.parse(localStorage.getItem(COLLAPSED_GROUPS_KEY) || '{}');
+  if (savedGroups && typeof savedGroups === 'object') {
+    for (const [k, v] of Object.entries(savedGroups)) {
+      if (typeof v === 'boolean') groups.set(k, v);
+    }
+  }
+} catch {}
 const canUseProject = p => isLocal(p) && (!state.workspacePicker || (p.localMode !== undefined && !p.localUnavailable));
 const mine = () => state.projects.filter(canUseProject);
 const projectById = id => state.projects.find(p => p.id === id);
@@ -1225,6 +1245,11 @@ setInterval(tickQueueCountdowns, 250);
 
 function applyStreamMessage(msg) {
   if (msg?.type === 'window_state') { applyWindowState(msg.payload); return; }
+  if (msg?.type === 'focus_session') {
+    const sid = msg.payload?.sessionId;
+    if (sid && state?.sessions?.some(s => s.id === sid)) openThread(sid);
+    return;
+  }
   if (msg?.type === 'connect_progress') { updateConnectProgress(msg.payload); return; }
   if (msg?.type === 'update_state') { applyUpdateState(msg.payload); return; }
   if (msg?.type === 'browser_state') {
@@ -2315,6 +2340,8 @@ function loginView(localName?: any, restore: any = false, detail?: any, serverUr
     }
   }
   $('app').hidden = true; $('signin').hidden = false;
+  if ($('status-bar')) $('status-bar').hidden = true;
+  closeAttentionPopover();
   $('entry').textContent = localName ? '连接设备 · ' + localName : native ? '填写自建服务器地址并登录，继续本机项目的对话。' : '使用你的 Telra 账号继续。';
   updatePwaInstallUI();
   renderUpdateUI();
@@ -2475,8 +2502,18 @@ function createThreadRow(s) {
   const b = element('button', undefined, 'thread-row');
   b.type = 'button';
   b.dataset.session = s.id;
+  const pinnedSet = typeof pinnedSessions !== 'undefined' ? pinnedSessions : null;
+  const isPinned = Boolean(pinnedSet?.has(s.id));
+  const pinBtn = element('span', undefined, 'thread-pin-btn' + (isPinned ? ' pinned' : ''));
+  pinBtn.setAttribute('role', 'button');
+  pinBtn.tabIndex = -1;
+  pinBtn.title = isPinned ? '取消置顶' : '置顶会话';
+  pinBtn.setAttribute('aria-label', pinBtn.title);
+  pinBtn.append(icon('pin'));
+  pinBtn.onclick = e => { e.stopPropagation(); e.preventDefault(); if (typeof togglePinSession === 'function') togglePinSession(s.id); };
+  pinBtn.ondblclick = e => { e.stopPropagation(); e.preventDefault(); };
   b.title = online ? `${s.title}（双击重命名）` : s.title;
-  b.append(element('span', s.title));
+  b.append(element('span', s.title), pinBtn);
   if (s.options?.autonomous) {
     const autoDot = element('i', undefined, 'thread-auto-dot');
     autoDot.title = '无人值守模式已开启';
@@ -2673,10 +2710,30 @@ function sidebar() {
       return;
     }
   }
-  const fingerprint = JSON.stringify([selected, projectId, tab, busy, online,
+  const activeFilter: RailFilterMode = typeof railFilter !== 'undefined' ? railFilter : 'all';
+  const pinnedSet = typeof pinnedSessions !== 'undefined' ? pinnedSessions : null;
+  const isRun = (s: any) => {
+    const ind = sessionSidebarIndicator(s);
+    return Boolean(s.activeTurn) || ind === 'loading' || ind === 'queued';
+  };
+  const isAttn = (s: any) => Boolean(s.pendingQuestion) || sessionSidebarIndicator(s) === 'done';
+  const runningCnt = state.sessions.filter(isRun).length;
+  const attentionCnt = state.sessions.filter(isAttn).length;
+  const pinnedCnt = state.sessions.filter(s => Boolean(pinnedSet?.has(s.id))).length;
+  const syncFilterCount = (id: string, n: number) => {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = String(n);
+    el.hidden = n <= 0;
+  };
+  syncFilterCount('filter-count-running', runningCnt);
+  syncFilterCount('filter-count-attention', attentionCnt);
+  syncFilterCount('filter-count-pinned', pinnedCnt);
+
+  const fingerprint = JSON.stringify([selected, projectId, tab, busy, online, activeFilter,
     state.sessions.map(s => {
       const ind = sessionSidebarIndicator(s);
-      return [s.id, s.title, s.workspaceId, ind === 'queued' && s.activeTurn ? 'queued:' + s.activeTurn.id : ind];
+      return [s.id, s.title, s.workspaceId, Boolean(pinnedSet?.has(s.id)), Boolean(s.pendingQuestion), ind === 'queued' && s.activeTurn ? 'queued:' + s.activeTurn.id : ind];
     }),
     state.projects.map(p => [p.id, p.label, p.deviceId, canUseProject(p) || isRemoteAuthorized(p)]),
     state.devices.map(d => [d.id, d.name, d.online]), [...groups], [...unfolded]]);
@@ -2687,20 +2744,29 @@ function sidebar() {
   const projects = [...state.projects].sort((a, b) => Number(isLocal(b)) - Number(isLocal(a)));
   const labels = projects.map(p => p.label);
   for (const p of projects) {
-    const sessions = state.sessions.filter(s => s.workspaceId === p.id);
+    const rawSessions = state.sessions.filter(s => s.workspaceId === p.id);
+    const filtered = rawSessions.filter(s => {
+      if (activeFilter === 'running') return isRun(s);
+      if (activeFilter === 'attention') return isAttn(s);
+      if (activeFilter === 'pinned') return Boolean(pinnedSet?.has(s.id));
+      return true;
+    });
+    const sessions = [...filtered].sort((a, b) => Number(Boolean(pinnedSet?.has(b.id))) - Number(Boolean(pinnedSet?.has(a.id))));
     const canCreateHere = canUseProject(p) || isRemoteAuthorized(p);
+    if (activeFilter !== 'all' && !sessions.length) continue;
     if (!sessions.length && !isLocal(p) && !canCreateHere) continue;
     const group = element('section', undefined, 'project-group');
     const head = element('div', undefined, 'group-head' + (!selected && tab === 'chat' && projectId === p.id ? ' target' : ''));
     const toggle = element('button', undefined, 'group-toggle');
-    const open = groups.get(p.id) ?? (isLocal(p) || p.id === thread()?.workspaceId);
+    const open = activeFilter !== 'all' ? true : (groups.get(p.id) ?? (isLocal(p) || p.id === thread()?.workspaceId));
     toggle.dataset.group = p.id;
     toggle.setAttribute('aria-expanded', String(open));
     toggle.title = p.label + ' · ' + deviceName(deviceById(p.deviceId));
-    toggle.append(icon('folder'), element('span', p.label, 'group-title'));
+    const chev = icon('down');
+    chev.classList.add('group-chevron');
+    toggle.append(chev, icon('folder'), element('span', p.label, 'group-title'));
     if (labels.filter(l => l === p.label).length > 1) toggle.append(element('span', deviceById(p.deviceId)?.name, 'group-host'));
-    toggle.append(icon('down'));
-    toggle.onclick = () => { groups.set(p.id, !open); sidebar(); };
+    toggle.onclick = () => { groups.set(p.id, !open); if (typeof persistGroupsState === 'function') persistGroupsState(); sidebar(); };
     const addBtn = element('button', undefined, 'icon-button group-add');
     addBtn.type = 'button';
     addBtn.dataset.newProject = p.id;
@@ -2734,7 +2800,10 @@ function sidebar() {
     }
     parts.append(group);
   }
-  if (!parts.childNodes.length) parts.append(element('p', '暂无项目会话', 'list-empty'));
+  if (!parts.childNodes.length) {
+    const emptyMap: Record<RailFilterMode, string> = { all: '暂无项目会话', running: '当前没有运行中的会话', attention: '暂无待关注或未读会话', pinned: '暂无置顶会话（悬停会话点击图钉即可置顶）' };
+    parts.append(element('p', emptyMap[activeFilter], 'list-empty'));
+  }
   $('sessions').replaceChildren(parts);
   if (focus) for (const [key, attr] of [['group', 'group'], ['newProject', 'new-project'], ['session', 'session'], ['more', 'more']]) {
     if (focus[key]) $('sessions').querySelector('[data-' + attr + '="' + CSS.escape(focus[key]) + '"]')?.focus({ preventScroll: true });
@@ -2792,6 +2861,8 @@ function buildPaletteCommands() {
   }
   cmds.push(
     { id: 'cmd:dock-memory', title: '打开右侧：记忆与上下文', subtitle: '管理项目记忆、全局偏好与上下文用量', keywords: 'memory context 记忆 上下文', iconName: 'brain', run: () => setBrowserDockOpen(true, 'memory') },
+    { id: 'cmd:attention', title: '打开活动收件箱', subtitle: '查看运行中、待确认与刚完成的会话', keywords: 'attention bell inbox activity 活动 通知 铃铛', iconName: 'bell', run: () => toggleAttentionPopover(true) },
+    { id: 'cmd:sound-toggle', title: soundMuted ? '开启任务完成提示音' : '关闭任务完成提示音', subtitle: '任务完成或等待人工提问时播放柔和提示音', keywords: 'sound mute audio notify 提示音 静音 通知', iconName: soundMuted ? 'volume' : 'volume-off', run: () => toggleSoundMuted() },
     { id: 'cmd:devices', title: '我的设备', subtitle: '查看当前账号所有设备的在线状态', keywords: 'devices host 设备', iconName: 'devices', run: () => $('my-devices')?.click() },
     { id: 'cmd:project', title: '项目与权限设置', subtitle: '切换当前项目或调整读写执行授权', keywords: 'project workspace permission 项目 权限', iconName: 'lock', run: () => openProject(false) },
   );
@@ -4053,6 +4124,8 @@ function render() {
   renderPluginsSummary();
   renderDefaultModelSummary();
   renderBrowserDockUI();
+  renderAttentionUI();
+  renderStatusBar();
   if ($('devices-dialog').open) renderDevices();
   if ($('search-dialog').open) searchResults();
   if ($('quota-dialog').open) renderQuotaDialog();
@@ -4460,6 +4533,7 @@ async function sync({ forceAdmin = false } = {}) {
     viewingSessionId: tab === 'chat' ? selected : null,
     compactingSessionId,
   });
+  observeSessionTransitions();
   render();
   if (first && native && !narrow.matches) $('draft').focus({ preventScroll: true });
   if (tab === 'chat') void syncHistory();
@@ -6624,7 +6698,7 @@ document.addEventListener('keydown', e => {
     if (e.key === '-') { e.preventDefault(); previewState.zoom = Math.max(0.25, (previewState.zoom || 1) - 0.25); applyPreviewZoom(); return; }
     if (e.key === '0') { e.preventDefault(); previewState.zoom = 0; applyPreviewZoom(); return; }
   }
-  if (e.key === 'Escape') { hideLinkMenu(); hideLinkHover(); if (ctxPopoverOpen) closeCtxPopover(true); }
+  if (e.key === 'Escape') { hideLinkMenu(); hideLinkHover(); if (ctxPopoverOpen) closeCtxPopover(true); if (attentionPopoverOpen) closeAttentionPopover(); }
 });
 $('img-zoom-in').onclick = () => { previewState.zoom = Math.min(4, (previewState.zoom || 1) + 0.25); applyPreviewZoom(); };
 $('img-zoom-out').onclick = () => { previewState.zoom = Math.max(0.25, (previewState.zoom || 1) - 0.25); applyPreviewZoom(); };
@@ -7847,8 +7921,10 @@ function applyWindowState(snap: any) {
     windowState = {
       maximized: Boolean(snap.maximized),
       fullscreen: Boolean(snap.fullscreen),
+      focused: typeof snap.focused === 'boolean' ? snap.focused : windowState.focused,
       platform: typeof snap.platform === 'string' ? snap.platform : windowState.platform,
       frameless: typeof snap.frameless === 'boolean' ? snap.frameless : windowState.frameless,
+      appVersion: typeof snap.appVersion === 'string' ? snap.appVersion : windowState.appVersion,
     };
   }
   const previewFrameless = (() => {
@@ -7860,6 +7936,7 @@ function applyWindowState(snap: any) {
   document.body.classList.toggle('has-titlebar', showBar);
   document.body.classList.toggle('window-maximized', Boolean(windowState.maximized));
   document.body.classList.toggle('window-fullscreen', Boolean(windowState.fullscreen));
+  document.body.classList.toggle('window-unfocused', windowState.focused === false);
   const maxIcon = $('win-maximize-icon');
   const maxBtn = $('win-maximize');
   if (maxIcon) maxIcon.setAttribute('href', windowState.maximized ? '#i-win-restore' : '#i-win-max');
@@ -8171,6 +8248,239 @@ document.addEventListener('keydown', e => {
     }
   }
 });
+
+/* ===== Milestone 4: Pinning, Rail Filter, Sound/Notifications, Attention Inbox & Status Bar ===== */
+function persistGroupsState() {
+  try {
+    const obj: Record<string, boolean> = {};
+    for (const [k, v] of groups.entries()) obj[String(k)] = Boolean(v);
+    localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(obj));
+  } catch {}
+}
+function togglePinSession(sessionId: string) {
+  if (pinnedSessions.has(sessionId)) pinnedSessions.delete(sessionId);
+  else pinnedSessions.add(sessionId);
+  try { localStorage.setItem(PINNED_SESSIONS_KEY, JSON.stringify([...pinnedSessions])); } catch {}
+  sidebarKey = '';
+  if (state) sidebar();
+}
+function isSessionAttention(s: any): boolean {
+  if (!s) return false;
+  if (s.pendingQuestion) return true;
+  return sessionSidebarIndicator(s) === 'done';
+}
+function setRailFilter(next: RailFilterMode) {
+  railFilter = next;
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('#rail-filter-bar [data-rail-filter]')) {
+    const active = btn.dataset.railFilter === next;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  }
+  sidebarKey = '';
+  if (state) sidebar();
+}
+function playToneCue(kind: 'done' | 'question') {
+  if (soundMuted) return;
+  try {
+    const Ctx = (window as any).AudioContext || (window as any).webkitAudioContext;
+    if (!Ctx) return;
+    if (!audioCtx) audioCtx = new Ctx();
+    if (audioCtx.state === 'suspended') void audioCtx.resume().catch(() => {});
+    const now = audioCtx.currentTime;
+    const notes = kind === 'question' ? [587.33, 739.99, 880] : [523.25, 659.25];
+    notes.forEach((freq, i) => {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + i * 0.085);
+      gain.gain.setValueAtTime(0.0001, now + i * 0.085);
+      gain.gain.exponentialRampToValueAtTime(0.055, now + i * 0.085 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.085 + 0.19);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now + i * 0.085);
+      osc.stop(now + i * 0.085 + 0.21);
+    });
+  } catch {}
+}
+function dispatchDesktopNotice(title: string, body: string, sessionId?: string) {
+  const backgrounded = document.hidden || windowState.focused === false || (sessionId && selected !== sessionId);
+  if (!backgrounded) return;
+  if (native) {
+    void action('notifyDesktop', { title: title.slice(0, 120), body: body.slice(0, 300), ...(sessionId ? { sessionId } : {}), silent: soundMuted }).catch(() => {});
+  } else if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
+    try {
+      const n = new Notification(title, { body, silent: soundMuted });
+      n.onclick = () => { window.focus(); if (sessionId) openThread(sessionId); };
+    } catch {}
+  }
+}
+function observeSessionTransitions() {
+  if (!state?.sessions) return;
+  const seen = new Set<string>();
+  for (const s of state.sessions) {
+    seen.add(s.id);
+    const running = Boolean(s.activeTurn);
+    const qid = s.pendingQuestion?.id || null;
+    const prev = prevSessionSnap.get(s.id);
+    if (sessionTransitionPrimed && prev) {
+      const proj = projectById(s.workspaceId)?.label || '工作区';
+      if (qid && qid !== prev.questionId) {
+        playToneCue('question');
+        dispatchDesktopNotice('需要你的确认 · ' + (s.title || '会话'), `${proj} 中的 AI 正在等待你回答问题`, s.id);
+      } else if (prev.running && !running && (s.id !== selected || document.hidden || windowState.focused === false)) {
+        playToneCue('done');
+        dispatchDesktopNotice('任务已完成 · ' + (s.title || '会话'), `${proj} 中的对话回合已结束`, s.id);
+      }
+    }
+    prevSessionSnap.set(s.id, { running, questionId: qid, lastSeq: Number(s.lastSeq || 0) });
+  }
+  for (const id of [...prevSessionSnap.keys()]) {
+    if (!seen.has(id)) prevSessionSnap.delete(id);
+  }
+  sessionTransitionPrimed = true;
+}
+function syncSoundIcons() {
+  const href = soundMuted ? '#i-volume-off' : '#i-volume';
+  const label = soundMuted ? '提示音已静音（点击开启）' : '任务完成与提问提示音已开启（点击静音）';
+  for (const [iconId, btnId] of [['sb-sound-icon', 'sb-sound-btn'], ['attention-sound-icon', 'attention-sound-toggle']]) {
+    if ($(iconId)) $(iconId).setAttribute('href', href);
+    if ($(btnId)) { $(btnId).title = label; $(btnId).setAttribute('aria-label', label); }
+  }
+}
+function toggleSoundMuted() {
+  soundMuted = !soundMuted;
+  try { localStorage.setItem(SOUND_MUTED_KEY, soundMuted ? '1' : '0'); } catch {}
+  syncSoundIcons();
+  if (!soundMuted) playToneCue('done');
+  showRemoteToast(soundMuted ? '已静音任务提示音' : '已开启任务提示音');
+}
+function closeAttentionPopover() {
+  attentionPopoverOpen = false;
+  if ($('attention-popover')) $('attention-popover').hidden = true;
+  for (const id of ['titlebar-attention-btn', 'topbar-attention-btn']) {
+    if ($(id)) $(id).setAttribute('aria-expanded', 'false');
+  }
+}
+function toggleAttentionPopover(forceOpen?: boolean) {
+  const next = typeof forceOpen === 'boolean' ? forceOpen : !attentionPopoverOpen;
+  if (!next) { closeAttentionPopover(); return; }
+  if (ctxPopoverOpen) closeCtxPopover(false);
+  attentionPopoverOpen = true;
+  renderAttentionUI();
+  if ($('attention-popover')) $('attention-popover').hidden = false;
+  for (const id of ['titlebar-attention-btn', 'topbar-attention-btn']) {
+    if ($(id)) $(id).setAttribute('aria-expanded', 'true');
+  }
+}
+function markAllAttentionRead() {
+  if (!state?.user || !state?.sessions) return;
+  for (const s of state.sessions) {
+    if (sessionSidebarIndicator(s) === 'done') {
+      sidebarStatus.markRead(state.user.id, s.id, s.lastSeq ?? 0);
+    }
+  }
+  sidebarKey = '';
+  sidebar();
+  renderAttentionUI();
+}
+function renderAttentionUI() {
+  if (!state?.sessions) return;
+  const waiting = state.sessions.filter(s => Boolean(s.pendingQuestion));
+  const doneUnread = state.sessions.filter(s => !s.pendingQuestion && sessionSidebarIndicator(s) === 'done');
+  const running = state.sessions.filter(s => !s.pendingQuestion && (Boolean(s.activeTurn) || compactingSessionId === s.id));
+  const hasAlert = waiting.length > 0 || doneUnread.length > 0;
+  const hasRunning = running.length > 0;
+  for (const dotId of ['titlebar-attention-dot', 'topbar-attention-dot']) {
+    const dot = $(dotId);
+    if (!dot) continue;
+    dot.hidden = !hasAlert && !hasRunning;
+    dot.classList.toggle('running', !hasAlert && hasRunning);
+  }
+  if (!attentionPopoverOpen) return;
+  const frag = document.createDocumentFragment();
+  const pushGroup = (label: string, items: any[], pillText: string, pillCls: string) => {
+    if (!items.length) return;
+    frag.append(element('div', label, 'attention-section-label'));
+    for (const s of items) {
+      const row = element('button', undefined, 'attention-row');
+      row.type = 'button';
+      const copy = element('div', undefined, 'attention-row-copy');
+      copy.append(element('strong', s.title || '未命名会话'), element('small', [projectById(s.workspaceId)?.label, deviceById(s.deviceId)?.name].filter(Boolean).join(' · ')));
+      row.append(icon('chat'), copy, element('span', pillText, 'attention-pill ' + pillCls));
+      row.onclick = () => { closeAttentionPopover(); openThread(s.id); };
+      frag.append(row);
+    }
+  };
+  pushGroup('等待人工确认', waiting, '待回答', 'question');
+  pushGroup('已完成 · 未读', doneUnread, '已完成', 'done');
+  pushGroup('正在运行', running, '运行中', 'running');
+  if (!frag.childNodes.length) {
+    frag.append(element('p', '所有会话均已处理，暂无待关注活动。', 'list-empty'));
+  }
+  $('attention-list').replaceChildren(frag);
+  if ($('attention-read-all')) $('attention-read-all').hidden = doneUnread.length === 0;
+}
+function renderStatusBar() {
+  const bar = $('status-bar');
+  if (!bar) return;
+  const show = Boolean(state?.user && !$('app').hidden);
+  bar.hidden = !show;
+  if (!show) return;
+  const p = project(), d = p ? deviceById(p.deviceId) : deviceById(state.deviceId);
+  const isUp = Boolean(online && d?.online);
+  if ($('sb-dot')) $('sb-dot').className = 'dot ' + (isUp ? 'online' : 'offline');
+  if ($('sb-device-name')) $('sb-device-name').textContent = d ? (d.id === state.deviceId ? '本机' : d.name) : '设备';
+  const runningCnt = state.sessions.filter(s => Boolean(s.activeTurn) || compactingSessionId === s.id).length;
+  const waitCnt = state.sessions.filter(s => Boolean(s.pendingQuestion)).length;
+  const actBtn = $('sb-activity-btn');
+  if (actBtn) {
+    actBtn.hidden = runningCnt === 0 && waitCnt === 0;
+    if ($('sb-activity-text')) {
+      $('sb-activity-text').textContent = waitCnt > 0 ? `${waitCnt} 个待确认` : `${runningCnt} 个任务运行中`;
+    }
+  }
+  const s = thread();
+  const ctx = s ? (liveContextBySession.get(s.id) || s.contextUsage) : null;
+  const ctxBtn = $('sb-ctx-btn');
+  if (ctxBtn) {
+    const pct = ctx && typeof ctx.used === 'number' && typeof ctx.window === 'number' && ctx.window > 0
+      ? Math.min(100, Math.round((ctx.used / ctx.window) * 100))
+      : null;
+    ctxBtn.hidden = pct === null;
+    if (pct !== null && $('sb-ctx-text')) $('sb-ctx-text').textContent = `上下文 ${pct}%`;
+  }
+  const ver = versionMeta();
+  if ($('sb-version')) {
+    $('sb-version').textContent = ver.badge || (windowState.appVersion ? 'v' + windowState.appVersion : '');
+    $('sb-version').hidden = !$('sb-version').textContent;
+  }
+  syncSoundIcons();
+}
+function initMilestone4Controls() {
+  syncSoundIcons();
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('#rail-filter-bar [data-rail-filter]')) {
+    btn.onclick = () => setRailFilter((btn.dataset.railFilter || 'all') as RailFilterMode);
+  }
+  if ($('titlebar-palette-btn')) $('titlebar-palette-btn').onclick = () => openSearch('');
+  if ($('titlebar-attention-btn')) $('titlebar-attention-btn').onclick = e => { e.stopPropagation(); toggleAttentionPopover(); };
+  if ($('topbar-attention-btn')) $('topbar-attention-btn').onclick = e => { e.stopPropagation(); toggleAttentionPopover(); };
+  if ($('attention-sound-toggle')) $('attention-sound-toggle').onclick = () => toggleSoundMuted();
+  if ($('attention-read-all')) $('attention-read-all').onclick = () => markAllAttentionRead();
+  if ($('sb-presence')) $('sb-presence').onclick = () => $('my-devices')?.click();
+  if ($('sb-activity-btn')) $('sb-activity-btn').onclick = e => { e.stopPropagation(); toggleAttentionPopover(true); };
+  if ($('sb-ctx-btn')) $('sb-ctx-btn').onclick = () => setBrowserDockOpen(true, 'memory');
+  if ($('sb-sound-btn')) $('sb-sound-btn').onclick = () => toggleSoundMuted();
+  if ($('sb-shortcuts-btn')) $('sb-shortcuts-btn').onclick = () => openShortcutsDialog();
+  if ($('sb-palette-btn')) $('sb-palette-btn').onclick = () => openSearch('');
+  document.addEventListener('click', e => {
+    if (!attentionPopoverOpen) return;
+    const target = e.target as Node | null;
+    if (target && ($('attention-popover')?.contains(target) || $('titlebar-attention-btn')?.contains(target) || $('topbar-attention-btn')?.contains(target))) return;
+    closeAttentionPopover();
+  });
+}
+initMilestone4Controls();
 hydrateShortcutChips();
 initRailResizer();
 loginView(undefined, Boolean(native)); void refresh(true);
