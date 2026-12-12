@@ -6,8 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { Client } from '../../workspace/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
 import { StdioClientTransport } from '../../workspace/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js';
 import { NetworkClient } from '../../../native/linux/network-helper/client.mjs';
-import { Journal } from '../../execution/journal.mjs';
-import { control } from '../../execution/control.mjs';
+import { Journal } from '../../execution/journal.ts';
+import { control } from '../../execution/control.ts';
 import { WorkspaceExecutor } from '../../workspace/executor.mjs';
 
 const exec=promisify(execFile),base='/srv/anywhere-lab/reliability-c',runId=new Date().toISOString().replace(/\D/g,'');

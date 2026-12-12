@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fail } from '../execution/protocol.mjs';
+import { fail } from '../execution/protocol.ts';
 
 export const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 const VALID_TRANSPORTS = new Set(['stdio', 'http']);

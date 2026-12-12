@@ -4,7 +4,7 @@ import http from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from '../execution/node_modules/ws/wrapper.mjs';
-import { fail } from '../execution/protocol.mjs';
+import { fail } from '../execution/protocol.ts';
 
 export function httpGetJson(urlStr, { method = 'GET', timeoutMs = 4000 } = {}) {
   return new Promise((resolve, reject) => {

@@ -10,8 +10,8 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { CATALOG, browserInstructions, isPluginToolName, listTools, normalize, pluginInstructions } from '../workspace/catalog.mjs';
-import { assertIdentity } from '../execution/grants.mjs';
-import { hash } from '../execution/protocol.mjs';
+import { assertIdentity } from '../execution/grants.ts';
+import { hash } from '../execution/protocol.ts';
 import {
   MEMORY_TOOLS,
   MEMORY_TOOL_NAMES,

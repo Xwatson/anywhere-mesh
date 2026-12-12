@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { serveControl } from '../execution/control.mjs';
+import { serveControl } from '../execution/control.ts';
 if(hostname()!=='anywhere-crossborder-lab'||!existsSync('/etc/anywhere-crossborder-lab'))throw Error('LAB_GUEST_REQUIRED');
 process.umask(0o077);
 const role=process.argv[2], config=JSON.parse(readFileSync(process.argv[3],'utf8'));

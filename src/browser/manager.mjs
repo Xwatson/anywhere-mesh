@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { fail } from '../execution/protocol.mjs';
+import { fail } from '../execution/protocol.ts';
 import { BROWSER_TOOL_NAMES } from '../workspace/catalog.mjs';
 import { buildAccessibilitySnapshot } from './accessibility.mjs';
 import { CdpSession, findBrowserBinary, httpGetJson, launchDebugBrowser } from './cdp-client.mjs';

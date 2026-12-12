@@ -14,7 +14,7 @@ import {
   normalizeSubmittedAnswers,
   stripAgyQuestionFallback,
 } from '../../session-host/questions.mjs';
-import { grantFor } from '../../execution/grants.mjs';
+import { grantFor } from '../../execution/grants.ts';
 import { SessionHost } from '../../session-host/runtime.mjs';
 import { CodexTurns } from '../../session-host/codex-turns.mjs';
 import { AntigravityTurns } from '../../session-host/antigravity-turns.mjs';

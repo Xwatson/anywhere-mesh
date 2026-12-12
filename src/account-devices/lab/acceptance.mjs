@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { hostname } from 'node:os';
 import { createInterface } from 'node:readline';
-import { control } from '../../execution/control.mjs';
+import { control } from '../../execution/control.ts';
 if(hostname()!=='anywhere-crossborder-lab')throw Error('LAB_GUEST_REQUIRED');
 const wan=process.argv[3]==='--wan';
 const base=wan?'/srv/anywhere-lab/wan':'/srv/anywhere-lab/d3';

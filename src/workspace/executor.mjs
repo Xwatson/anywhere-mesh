@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { exact, string, integer, hash, canonical, validateScope, TERMINAL, fail } from '../execution/protocol.mjs';
-import { assertIdentity } from '../execution/grants.mjs';
+import { exact, string, integer, hash, canonical, validateScope, TERMINAL, fail } from '../execution/protocol.ts';
+import { assertIdentity } from '../execution/grants.ts';
 import { normalize, listTools, CATALOG, allowed, findToolSpec, isPluginToolName } from './catalog.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));

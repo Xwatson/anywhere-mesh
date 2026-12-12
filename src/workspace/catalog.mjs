@@ -1,4 +1,4 @@
-import { exact, fail } from '../execution/protocol.mjs';
+import { exact, fail } from '../execution/protocol.ts';
 import { validate } from '../desktop-commander/adapter.mjs';
 
 const path = { type: 'string', minLength: 1, maxLength: 512, description: 'Path relative to the authorized workspace root.' };

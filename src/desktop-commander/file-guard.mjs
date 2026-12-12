@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { hash } from '../execution/protocol.mjs';
+import { hash } from '../execution/protocol.ts';
 
 export function guardCall(params) {
   return new Promise((resolve, reject) => {

@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { fail } from '../execution/protocol.mjs';
+import { fail } from '../execution/protocol.ts';
 import { buildEnrichedPath, findExecutableOnPath } from './presets.mjs';
 
 const MAX_LOG_LINES = 100;

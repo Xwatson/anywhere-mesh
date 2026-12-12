@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { fail } from '../execution/protocol.mjs';
+import { fail } from '../execution/protocol.ts';
 import { compressPluginImage } from './image-compress.mjs';
 import { createMcpPluginClient } from './mcp-client.mjs';
 import { detectRuntimes, getPluginPresets, searchMcpRegistry } from './presets.mjs';

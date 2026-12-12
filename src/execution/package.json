@@ -2,6 +2,6 @@
   "name": "@anywhere-mesh/execution",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node --test test/*.test.mjs" },
+  "scripts": { "test": "node --test test/*.test.ts" },
   "dependencies": { "ws": "8.22.0" }
 }

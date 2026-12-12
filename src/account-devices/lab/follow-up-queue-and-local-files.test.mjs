@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { grantFor } from '../../execution/grants.mjs';
+import { grantFor } from '../../execution/grants.ts';
 import { SessionHost } from '../../session-host/runtime.mjs';
 import { AntigravityTurns } from '../../session-host/antigravity-turns.mjs';
 import { CodexTurns } from '../../session-host/codex-turns.mjs';

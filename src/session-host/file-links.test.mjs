@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { grantFor } from '../execution/grants.mjs';
+import { grantFor } from '../execution/grants.ts';
 import { SessionHost } from './runtime.mjs';
 import { AntigravityTurns } from './antigravity-turns.mjs';
 import { sanitizeHostPlaceholderLinks } from './file-links.mjs';

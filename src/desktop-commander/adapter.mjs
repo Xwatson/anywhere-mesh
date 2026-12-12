@@ -1,6 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { registerExecutor, exact, string, integer, fail } from '../execution/protocol.mjs';
+import { registerExecutor, exact, string, integer, fail } from '../execution/protocol.ts';
 
 export function relative(value) {
   string(value, 512);

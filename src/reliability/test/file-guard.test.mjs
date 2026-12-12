@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { guardCall, prepareFileGuard } from '../../desktop-commander/file-guard.mjs';
-import { hash } from '../../execution/protocol.mjs';
+import { hash } from '../../execution/protocol.ts';
 import { execFileSync } from 'node:child_process';
 
 async function setup(t){

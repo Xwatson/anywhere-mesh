@@ -4,7 +4,7 @@ import { realpathSync, statSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { fail } from '../../execution/protocol.mjs';
+import { fail } from '../../execution/protocol.ts';
 import { relative } from '../../desktop-commander/adapter.mjs';
 
 export const WINDOWS_TOOLS = [

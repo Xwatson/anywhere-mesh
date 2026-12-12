@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { readFile, writeFile } from 'node:fs/promises';
 import { NetworkClient } from '../../../native/linux/network-helper/client.mjs';
-import { control } from '../../execution/control.mjs';
+import { control } from '../../execution/control.ts';
 
 const exec=promisify(execFile),base='/srv/anywhere-lab/reliability-c';
 const run=async(...a)=>(await exec(a[0],a.slice(1),{timeout:20000})).stdout.trim();

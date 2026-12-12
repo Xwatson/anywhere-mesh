@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { relative, validate, register } from '../adapter.mjs';
-import { validateRequest } from '../../execution/protocol.mjs';
+import { validateRequest } from '../../execution/protocol.ts';
 register();
 const grant = { accountId:'a',deviceId:'d',workspaceId:'w',grantVersion:1,capabilities:['dc.tool','dc.run','dc.search','workspace.write','workspace.exec'] };
 const request = (kind,args) => ({ scope:{accountId:'a',deviceId:'d',workspaceId:'w',grantVersion:1,sessionId:'s',turnId:'t',turnEpoch:1},

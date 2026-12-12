@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/
 import { dirname, extname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { TextFileHandler } from './vendor/text.mjs';
-import { fail, hash } from '../../execution/protocol.mjs';
+import { fail, hash } from '../../execution/protocol.ts';
 import { relative } from '../../desktop-commander/adapter.mjs';
 import { applyHunks, parsePatch } from '../../workspace/patch.mjs';
 import { BackgroundProcessManager } from '../../workspace/bg-processes.mjs';

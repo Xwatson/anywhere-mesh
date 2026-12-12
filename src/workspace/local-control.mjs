@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { control } from '../execution/control.mjs';
-import { modes } from '../execution/grants.mjs';
+import { control } from '../execution/control.ts';
+import { modes } from '../execution/grants.ts';
 import { readFileSync } from 'node:fs';
 
 // The same local-device API can be consumed by the future desktop shell.

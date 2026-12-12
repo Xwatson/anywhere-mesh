@@ -2,9 +2,9 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { readFileSync } from 'node:fs';
-import { Journal } from '../execution/journal.mjs';
-import { control } from '../execution/control.mjs';
-import { exact, fail, integer } from '../execution/protocol.mjs';
+import { Journal } from '../execution/journal.ts';
+import { control } from '../execution/control.ts';
+import { exact, fail, integer } from '../execution/protocol.ts';
 import { WorkspaceExecutor } from './executor.mjs';
 import { LIFECYCLE } from './catalog.mjs';
 

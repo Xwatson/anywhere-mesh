@@ -17,8 +17,8 @@ import {
 } from '../../session-host/memory.mjs';
 import { CodexTurns } from '../../session-host/codex-turns.mjs';
 import { AntigravityTurns } from '../../session-host/antigravity-turns.mjs';
-import { grantFor } from '../../execution/grants.mjs';
-import { hash } from '../../execution/protocol.mjs';
+import { grantFor } from '../../execution/grants.ts';
+import { hash } from '../../execution/protocol.ts';
 import { WorkspaceExecutor } from '../../workspace/executor.mjs';
 import { linuxWorkspace } from '../linux-workspace.mjs';
 import contract from '../contract.cjs';

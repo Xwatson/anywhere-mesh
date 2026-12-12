@@ -18,7 +18,7 @@ import {
   resolveLinuxVolumeUuid,
   resolveMacVolumeUuid,
 } from '../linux-workspace.mjs';
-import { hash } from '../../execution/protocol.mjs';
+import { hash } from '../../execution/protocol.ts';
 import { normalize } from '../../workspace/catalog.mjs';
 
 function makeCert(dir) {

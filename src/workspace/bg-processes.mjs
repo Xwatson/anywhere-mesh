@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { fail } from '../execution/protocol.mjs';
+import { fail } from '../execution/protocol.ts';
 
 const MAX_RUNNING = 4;
 const MAX_RECORDS = 16;

@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline';
-import { control } from '../execution/control.mjs';
+import { control } from '../execution/control.ts';
 import contract from './contract.cjs';
 const slot=process.argv[2];if(!['a','b'].includes(slot))throw Error('INVALID_LAB_PROFILE');
 const profile=process.argv[3]==='wan'?'wan':'d3';

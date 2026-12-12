@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire } from 'node:module';
-import { grantFor } from '../../execution/grants.mjs';
+import { grantFor } from '../../execution/grants.ts';
 import { SessionHost } from '../../session-host/runtime.mjs';
 import { AntigravityTurns } from '../../session-host/antigravity-turns.mjs';
 import { validateOptions } from '../../session-host/store.mjs';

@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 import { readFile, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { NetworkClient } from '../../../native/linux/network-helper/client.mjs';
-import { control } from '../../execution/control.mjs';
+import { control } from '../../execution/control.ts';
 const exec = promisify(execFile), base='/srv/anywhere-lab/desktop-c';
 const run=async(...a)=>(await exec(a[0],a.slice(1),{timeout:45000,maxBuffer:2*1024*1024})).stdout.trim();
 const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));

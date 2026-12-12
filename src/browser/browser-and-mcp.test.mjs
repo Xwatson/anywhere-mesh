@@ -18,9 +18,9 @@ import { BROWSER_TOOL_NAMES, PROCESS_TOOL_NAMES, browserInstructions, listTools,
 import { linuxWorkspace } from '../account-devices/linux-workspace.mjs';
 import { DeviceClient } from '../account-devices/client.mjs';
 import { register } from '../desktop-commander/adapter.mjs';
-import { CAPABILITIES, hash } from '../execution/protocol.mjs';
-import { Journal } from '../execution/journal.mjs';
-import { LocalAgent } from '../execution/agent.mjs';
+import { CAPABILITIES, hash } from '../execution/protocol.ts';
+import { Journal } from '../execution/journal.ts';
+import { LocalAgent } from '../execution/agent.ts';
 import contract from '../account-devices/contract.cjs';
 
 if (!CAPABILITIES.includes('dc.tool.v1')) register();

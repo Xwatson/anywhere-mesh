@@ -7,7 +7,7 @@ import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocketServer } from '../../execution/node_modules/ws/wrapper.mjs';
-import { serveControl, control } from '../../execution/control.mjs';
+import { serveControl, control } from '../../execution/control.ts';
 import { DeviceClient } from '../client.mjs';
 import contract from '../contract.cjs';
 

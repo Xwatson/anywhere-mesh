@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { X509Certificate, randomUUID } from 'node:crypto';
-import { control } from '../../execution/control.mjs';
+import { control } from '../../execution/control.ts';
 
 export async function smoke({app,win,BrowserWindow,session,wan=false}) {
   const profile=wan?'wan':'d3';

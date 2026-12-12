@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { Journal } from '../execution/journal.mjs';
-import { hash } from '../execution/protocol.mjs';
+import { Journal } from '../execution/journal.ts';
+import { hash } from '../execution/protocol.ts';
 import {
   MEMORY_LIMITS,
   memoryEntryBytes,

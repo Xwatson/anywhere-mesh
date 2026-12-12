@@ -9,7 +9,7 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { parsePatch, applyHunks } from '../../workspace/patch.mjs';
 import { normalize } from '../../workspace/catalog.mjs';
-import { hash } from '../../execution/protocol.mjs';
+import { hash } from '../../execution/protocol.ts';
 import contract from '../contract.cjs';
 
 test('patch parser/applier and expanded workspace tool catalog enforce boundaries and large writes', () => {

@@ -3,11 +3,11 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, realpathSyn
 import { basename, extname, join } from 'node:path';
 import https from 'node:https';
 import WebSocket from '../execution/node_modules/ws/wrapper.mjs';
-import { Journal } from '../execution/journal.mjs';
-import { LocalAgent } from '../execution/agent.mjs';
-import { grantFor } from '../execution/grants.mjs';
-import { Rpc } from '../execution/rpc.mjs';
-import { CAPABILITIES, TERMINAL } from '../execution/protocol.mjs';
+import { Journal } from '../execution/journal.ts';
+import { LocalAgent } from '../execution/agent.ts';
+import { grantFor } from '../execution/grants.ts';
+import { Rpc } from '../execution/rpc.ts';
+import { CAPABILITIES, TERMINAL } from '../execution/protocol.ts';
 import { makeLauncher, register } from '../desktop-commander/adapter.mjs';
 import contract from './contract.cjs';
 import { rememberedLogin } from './remembered-login.mjs';
