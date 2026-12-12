@@ -8,9 +8,9 @@ import { lstat, readdir, readFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
-import { applyHunks, parsePatch } from '../workspace/patch.mjs';
-import { WORKSPACE_CATALOG, PROCESS_TOOL_NAMES } from '../workspace/catalog.mjs';
-import { BackgroundProcessManager } from '../workspace/bg-processes.mjs';
+import { applyHunks, parsePatch } from '../workspace/patch.ts';
+import { WORKSPACE_CATALOG, PROCESS_TOOL_NAMES } from '../workspace/catalog.ts';
+import { BackgroundProcessManager } from '../workspace/bg-processes.ts';
 
 const execFileAsync = promisify(execFile);
 

@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { extname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CodexAppServer } from './codex-app-server.mjs';
-import { CATALOG, browserInstructions, isPluginToolName, listTools, normalize, pluginInstructions } from '../workspace/catalog.mjs';
+import { CATALOG, browserInstructions, isPluginToolName, listTools, normalize, pluginInstructions } from '../workspace/catalog.ts';
 import { assertIdentity } from '../execution/grants.ts';
 import { hash, string } from '../execution/protocol.ts';
 import {

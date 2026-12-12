@@ -16,7 +16,7 @@ import { DeviceClient } from '../account-devices/client.mjs';
 import { linuxWorkspace } from '../account-devices/linux-workspace.mjs';
 import { register } from '../desktop-commander/adapter.ts';
 import { CAPABILITIES } from '../execution/protocol.ts';
-import { listTools, normalize, pluginInstructions } from '../workspace/catalog.mjs';
+import { listTools, normalize, pluginInstructions } from '../workspace/catalog.ts';
 import contract from '../account-devices/contract.cjs';
 
 if (!CAPABILITIES.includes('dc.tool.v1')) register();

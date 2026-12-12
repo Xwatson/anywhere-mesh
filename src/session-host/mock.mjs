@@ -1,4 +1,4 @@
-import { normalize } from '../workspace/catalog.mjs';
+import { normalize } from '../workspace/catalog.ts';
 
 export const HELP = '这是模拟宿主，没有调用模型。可发送 /read notes.txt、/list、/search 关键字、/append notes.txt 内容、/build、/long 或 /run 命令。任务固定在当前会话绑定的本地项目内执行；权限由本地选择。';
 export function parseMock(input, snapshot) {

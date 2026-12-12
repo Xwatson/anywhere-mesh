@@ -9,7 +9,7 @@ import { Broker } from '../../execution/broker.ts';
 import { id, summary } from '../../execution/protocol.ts';
 import { compactOperations } from '../../execution/retention.ts';
 import { register } from '../../desktop-commander/adapter.ts';
-import { WorkspaceExecutor } from '../../workspace/executor.mjs';
+import { WorkspaceExecutor } from '../../workspace/executor.ts';
 
 register();
 const identity = { accountId: 'a', deviceId: 'd', workspaceId: 'w' };

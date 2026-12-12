@@ -19,7 +19,7 @@ import { CodexTurns } from '../../session-host/codex-turns.mjs';
 import { AntigravityTurns } from '../../session-host/antigravity-turns.mjs';
 import { grantFor } from '../../execution/grants.ts';
 import { hash } from '../../execution/protocol.ts';
-import { WorkspaceExecutor } from '../../workspace/executor.mjs';
+import { WorkspaceExecutor } from '../../workspace/executor.ts';
 import { linuxWorkspace } from '../linux-workspace.mjs';
 import contract from '../contract.cjs';
 

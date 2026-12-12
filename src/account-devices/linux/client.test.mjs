@@ -19,7 +19,7 @@ import {
   resolveMacVolumeUuid,
 } from '../linux-workspace.mjs';
 import { hash } from '../../execution/protocol.ts';
-import { normalize } from '../../workspace/catalog.mjs';
+import { normalize } from '../../workspace/catalog.ts';
 
 function makeCert(dir) {
   const certPath = join(dir, 'cert.pem');

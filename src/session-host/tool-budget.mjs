@@ -1,4 +1,4 @@
-import { CATALOG } from '../workspace/catalog.mjs';
+import { CATALOG } from '../workspace/catalog.ts';
 import { MEMORY_TOOL_NAMES } from './memory.mjs';
 
 const TOOL_BY_NAME = new Map(CATALOG.map(tool => [tool.name, tool]));

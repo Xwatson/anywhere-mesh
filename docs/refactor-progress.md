@@ -20,7 +20,7 @@
 - [x] **1.1 TS 工具链与脚本**：安装 `typescript`、`@types/node`；新增 `tsconfig.json`、`tsconfig.ui.json`、统一构建脚本 `scripts/build-client.mjs` / `scripts/build-ui.mjs`；验证 `tsc --noEmit` 与 Node 24 直跑 `.ts` 测试。
 - [x] **1.2 `src/execution/` 迁移至 `.ts`**（protocol、grants、journal、rpc、broker、agent、retention、control、main、mock-*、test）
 - [x] **1.3 `src/desktop-commander/` & `src/reliability/` 迁移至 `.ts`**
-- [ ] **1.4 `src/workspace/` 迁移至 `.ts` + 进程退出清理增强**（catalog、executor、patch、bg-processes、mcp、stdio、local-control、test；增强 `bg-processes.ts` 进程树退出证明与句柄隔离）
+- [x] **1.4 `src/workspace/` 迁移至 `.ts` + 进程退出清理增强**（catalog、executor、patch、bg-processes、mcp、stdio、local-control、test；增强 `bg-processes.ts` 进程树退出证明与句柄隔离）
 - [ ] **1.5 `src/browser/` & `src/plugins/` 迁移至 `.ts` + 共享 MCP 退避增强**（参考 Orca `shared-mcp-processes.ts` 为本地命令型 MCP 插件加入失败冷却退避防重启风暴与配置指纹重载）
 
 ### Phase 2：`src/session-host/` 深度重构与 TS 迁移（吸收 Orca CLI/Agent 精华）

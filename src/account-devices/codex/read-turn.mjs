@@ -8,8 +8,8 @@ import { CodexAppServer } from '../../session-host/codex-app-server.mjs';
 import { control } from '../../execution/control.ts';
 import { canonical } from '../../execution/protocol.ts';
 import { SessionStore, uuid } from '../../session-host/store.mjs';
-import { listTools, normalize } from '../../workspace/catalog.mjs';
-import { WorkspaceExecutor } from '../../workspace/executor.mjs';
+import { listTools, normalize } from '../../workspace/catalog.ts';
+import { WorkspaceExecutor } from '../../workspace/executor.ts';
 
 // Private acceptance entry point. stdin/stdout are connected only to the CLI app-server.
 if (process.getuid() === 0) throw Error('SERVICE_USER_REQUIRED');

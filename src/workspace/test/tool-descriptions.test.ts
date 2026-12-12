@@ -1,16 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { listTools, workspaceRunDescription } from '../catalog.mjs';
+import { listTools, workspaceRunDescription } from '../catalog.ts';
 import { linuxWorkspace } from '../../account-devices/linux-workspace.mjs';
 import { buildTaskEnv, resolveTaskCwd, WINDOWS_SANDBOX } from '../../account-devices/windows/tasks.mjs';
 
 const execGrant = {
   revoked: false,
-  mode: 'execute',
+  mode: 'execute' as const,
   capabilities: ['dc.tool', 'dc.search', 'workspace.write', 'workspace.exec'],
 };
 
@@ -21,7 +21,9 @@ test('workspace_run description accurately reflects direct Linux/Windows vs lega
   assert.equal(linux.sandbox.isolation, 'none');
   assert.equal(linux.sandbox.timeoutMs, 120000);
 
-  const linuxRun = listTools(execGrant, true, linux.sandbox.supportedTools, linux.sandbox).find(t => t.name === 'workspace_run');
+  const linuxRun = listTools(execGrant, true, linux.sandbox.supportedTools, linux.sandbox).find(
+    (t) => t.name === 'workspace_run',
+  )!;
   assert.match(linuxRun.description, /\/bin\/bash -lc/);
   assert.match(linuxRun.description, /full network/i);
   assert.doesNotMatch(linuxRun.description, /offline/i);
@@ -38,19 +40,30 @@ test('workspace_run description accurately reflects direct Linux/Windows vs lega
   assert.equal(WINDOWS_SANDBOX.isolation, 'none');
   assert.equal(WINDOWS_SANDBOX.timeoutMs, 120000);
 
-  const winReadSrc = readFileSync(fileURLToPath(new URL('../../account-devices/windows/read.mjs', import.meta.url)), 'utf8');
+  const winReadTs = fileURLToPath(new URL('../../account-devices/windows/read.ts', import.meta.url));
+  const winReadMjs = fileURLToPath(new URL('../../account-devices/windows/read.mjs', import.meta.url));
+  const winReadSrc = readFileSync(existsSync(winReadTs) ? winReadTs : winReadMjs, 'utf8');
   assert.match(winReadSrc, /WINDOWS_SANDBOX/);
   assert.doesNotMatch(winReadSrc, /windows-appcontainer|TaskHost\.exe/);
 
-  const winRun = listTools(execGrant, true, WINDOWS_SANDBOX.supportedTools, WINDOWS_SANDBOX).find(t => t.name === 'workspace_run');
+  const winRun = listTools(execGrant, true, WINDOWS_SANDBOX.supportedTools, WINDOWS_SANDBOX).find(
+    (t) => t.name === 'workspace_run',
+  )!;
   assert.match(winRun.description, /cmd\.exe/);
   assert.match(winRun.description, /full network/i);
   assert.doesNotMatch(winRun.description, /offline|AppContainer/i);
   assert.equal(winRun.annotations.openWorldHint, true);
 
   // Backwards-compatible with older Windows <=0.4.11 clients still running offline AppContainer
-  const legacyWin = { network: false, isolation: 'windows-appcontainer', shell: 'cmd.exe', supportedTools: WINDOWS_SANDBOX.supportedTools };
-  const legacyWinRun = listTools(execGrant, true, legacyWin.supportedTools, legacyWin).find(t => t.name === 'workspace_run');
+  const legacyWin = {
+    network: false,
+    isolation: 'windows-appcontainer',
+    shell: 'cmd.exe',
+    supportedTools: WINDOWS_SANDBOX.supportedTools,
+  };
+  const legacyWinRun = listTools(execGrant, true, legacyWin.supportedTools, legacyWin).find(
+    (t) => t.name === 'workspace_run',
+  )!;
   assert.match(legacyWinRun.description, /offline AppContainer/i);
   assert.equal(legacyWinRun.annotations.openWorldHint, false);
 
@@ -59,7 +72,7 @@ test('workspace_run description accurately reflects direct Linux/Windows vs lega
   assert.match(bwrapDesc, /offline/i);
 });
 
-test('Windows direct task helpers preserve user PATH, append bundled runtime, and validate cwd inside workspace', t => {
+test('Windows direct task helpers preserve user PATH, append bundled runtime, and validate cwd inside workspace', (t) => {
   const env1 = buildTaskEnv({ Path: 'C:\\Windows\\System32;C:\\Program Files\\Git\\cmd' }, 'C:\\App\\tools', true);
   assert.equal(env1.Path, 'C:\\Windows\\System32;C:\\Program Files\\Git\\cmd;C:\\App\\tools');
   assert.equal(env1.PATH, undefined);

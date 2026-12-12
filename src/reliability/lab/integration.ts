@@ -9,7 +9,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { NetworkClient } from '../../../native/linux/network-helper/client.mjs';
 import { Journal } from '../../execution/journal.ts';
 import { control } from '../../execution/control.ts';
-import { WorkspaceExecutor } from '../../workspace/executor.mjs';
+import { WorkspaceExecutor } from '../../workspace/executor.ts';
 
 const exec = promisify(execFile);
 const base = '/srv/anywhere-lab/reliability-c';
@@ -71,7 +71,7 @@ async function openHost() {
   (transport.stderr as any)?.resume?.();
   await connecting;
   clients.push(client);
-  return { client, executor: new WorkspaceExecutor({ journal: facade, control: broker, binding }) };
+  return { client, executor: new WorkspaceExecutor({ journal: facade, control: broker, binding: binding as any }) };
 }
 const invoke = (h: any, name: string, args: Record<string, any>, ticket: any) =>
   h.client.callTool({ name, arguments: args, _meta: { 'anywhere/callTicket': ticket.ticket } }, undefined, { timeout: 30000 });
