@@ -776,17 +776,32 @@ export class SessionHost extends EventEmitter {
           const callId = 'preload-docs:' + t.id;
           const args = { paths: [...PROJECT_DOC_CANDIDATES] };
           const ticket = await executor.issue(callId, 'workspace_read_files', args, { expiresAt: Date.now() + 15000 });
-          let result: any = await executor.invoke('workspace_read_files', args, ticket.ticket, { waitMs: 5000 });
+          let result: any = null;
+          try {
+            result = await executor.invoke('workspace_read_files', args, ticket.ticket, { waitMs: 6000 });
+          } catch {}
           let task = result?.structuredContent?.task;
-          const deadline = Date.now() + 8000;
-          while (task && !task.resultReady && Date.now() < deadline) {
-            if (task.state === 'unknown') return { docs: [], fileVersions: [] };
-            await delay(80);
-            result = await executor.status(ticket.operationId);
-            task = result?.structuredContent?.task;
-          }
           if (!task?.resultReady) {
-            if (task?.state !== 'unknown') await executor.cancel(ticket.operationId).catch(() => {});
+            if (task?.state !== 'unknown') {
+              await executor.cancel(ticket.operationId).catch(() => {});
+            }
+            const drainUntil = Date.now() + 8000;
+            while (Date.now() < drainUntil) {
+              try {
+                const st = await executor.status(ticket.operationId);
+                task = st?.structuredContent?.task;
+                if (task?.resultReady) {
+                  await executor.consumeAfterPersist({
+                    operationId: ticket.operationId,
+                    resultDigest: task.resultDigest,
+                    receiptId: 'preload-docs:' + ticket.operationId,
+                  });
+                  break;
+                }
+                if (task?.state === 'unknown') break;
+              } catch {}
+              await delay(100);
+            }
             return { docs: [], fileVersions: [] };
           }
           const extracted = extractProjectDocsFromReadResult(PROJECT_DOC_CANDIDATES, result);

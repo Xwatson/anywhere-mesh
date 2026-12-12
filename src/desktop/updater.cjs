@@ -13,10 +13,18 @@ const CHECK_SERVER_HINT_COOLDOWN_MS = 2 * 60 * 1000;
 const CHECK_RETRY_DELAY_MS = 60 * 1000;
 const CHECK_MAX_BG_RETRIES = 2;
 
+function resolveModuleFile(dir, stem) {
+  const mjs = resolve(dir, `${stem}.mjs`);
+  if (existsSync(mjs)) return { path: mjs, ext: '.mjs' };
+  const ts = resolve(dir, `${stem}.ts`);
+  if (existsSync(ts)) return { path: ts, ext: '.ts' };
+  return { path: mjs, ext: '.mjs' };
+}
+
 let corePromise = null;
 function loadCore() {
   if (!corePromise) {
-    corePromise = import(pathToFileURL(resolve(__dirname, 'updater-core.mjs')).href);
+    corePromise = import(pathToFileURL(resolveModuleFile(__dirname, 'updater-core').path).href);
   }
   return corePromise;
 }
@@ -664,10 +672,15 @@ class DesktopUpdater {
     }
 
     mkdirSync(this.runnerDir, { recursive: true, mode: 0o700 });
-    const runnerApply = join(this.runnerDir, 'apply-update.mjs');
-    const runnerCore = join(this.runnerDir, 'updater-core.mjs');
-    copyFileSync(resolve(__dirname, 'apply-update.mjs'), runnerApply);
-    copyFileSync(resolve(__dirname, 'updater-core.mjs'), runnerCore);
+    const applySrc = resolveModuleFile(__dirname, 'apply-update');
+    const coreSrc = resolveModuleFile(__dirname, 'updater-core');
+    const runnerApply = join(this.runnerDir, `apply-update${applySrc.ext}`);
+    const runnerCore = join(this.runnerDir, `updater-core${coreSrc.ext}`);
+    copyFileSync(applySrc.path, runnerApply);
+    copyFileSync(coreSrc.path, runnerCore);
+    if (applySrc.ext === '.ts' || coreSrc.ext === '.ts') {
+      writeJsonAtomic(join(this.runnerDir, 'package.json'), { type: 'module' });
+    }
     let runnerNode = null;
     if (this.platform === 'darwin' && this.nodeBin && existsSync(this.nodeBin)) {
       runnerNode = join(this.runnerDir, 'node');

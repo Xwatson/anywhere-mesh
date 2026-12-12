@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listTools, workspaceRunDescription } from '../catalog.ts';
-import { linuxWorkspace } from '../../account-devices/linux-workspace.mjs';
-import { buildTaskEnv, resolveTaskCwd, WINDOWS_SANDBOX } from '../../account-devices/windows/tasks.mjs';
+import { linuxWorkspace } from '../../account-devices/linux-workspace.ts';
+import { buildTaskEnv, resolveTaskCwd, WINDOWS_SANDBOX } from '../../account-devices/windows/tasks.ts';
 
 const execGrant = {
   revoked: false,
@@ -41,7 +41,7 @@ test('workspace_run description accurately reflects direct Linux/Windows vs lega
   assert.equal(WINDOWS_SANDBOX.timeoutMs, 120000);
 
   const winReadTs = fileURLToPath(new URL('../../account-devices/windows/read.ts', import.meta.url));
-  const winReadMjs = fileURLToPath(new URL('../../account-devices/windows/read.mjs', import.meta.url));
+  const winReadMjs = fileURLToPath(new URL('../../account-devices/windows/read.ts', import.meta.url));
   const winReadSrc = readFileSync(existsSync(winReadTs) ? winReadTs : winReadMjs, 'utf8');
   assert.match(winReadSrc, /WINDOWS_SANDBOX/);
   assert.doesNotMatch(winReadSrc, /windows-appcontainer|TaskHost\.exe/);

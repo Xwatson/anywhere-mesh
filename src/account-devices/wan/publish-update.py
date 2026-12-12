@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -116,6 +117,18 @@ def add_tar_bytes(tar: tarfile.TarFile, arcname: str, data: bytes, mode: int = 0
     tar.addfile(info, io.BytesIO(data))
 
 
+def ensure_built_runtime(src_root: Path):
+    build_script = src_root / "scripts" / "build-runtime.ts"
+    node_bin = os.environ.get("NODE_BIN") or shutil.which("node")
+    if not node_bin:
+        nvm_node = Path.home() / ".nvm/versions/node/v24.21.0/bin/node"
+        if nvm_node.exists():
+            node_bin = str(nvm_node)
+    if not node_bin:
+        raise SystemExit("node executable not found; required to compile TypeScript runtime")
+    subprocess.run([node_bin, str(build_script)], cwd=str(src_root), check=True)
+
+
 def build_app_bundle(
     src_root: Path,
     file_map: dict,
@@ -125,13 +138,14 @@ def build_app_bundle(
     runtime_abi: str,
     out_path: Path,
 ):
-    modules = src_root / "src"
+    modules = src_root / "dist" / "src"
+    raw_modules = src_root / "src"
     ws_integrity = "sha512-" + base64.b64encode(hashlib.sha512(ws_archive.read_bytes()).digest()).decode()
     if ws_integrity != WS_INTEGRITY:
         raise SystemExit("ws archive checksum mismatch")
 
     if dc_archive is not None:
-        vendor = json.loads((modules / "desktop-commander/vendor/provenance.json").read_text(encoding="utf-8"))
+        vendor = json.loads((raw_modules / "desktop-commander/vendor/provenance.json").read_text(encoding="utf-8"))
         if sha256_file(dc_archive) != vendor["sha256"]:
             raise SystemExit("Desktop Commander archive checksum mismatch")
 
@@ -215,6 +229,7 @@ def main():
     args = parser.parse_args()
 
     src_root = Path(__file__).resolve().parents[3]
+    ensure_built_runtime(src_root)
     version = json.loads((src_root / "package.json").read_text(encoding="utf-8"))["version"]
     win_abi = compute_windows_runtime_abi(src_root)
     lin_abi = LINUX_RUNTIME_ABI

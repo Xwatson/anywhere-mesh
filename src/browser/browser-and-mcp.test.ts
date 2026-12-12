@@ -15,8 +15,8 @@ import { BrowserSettingsStore } from './settings.ts';
 import { findBrowserBinary } from './cdp-client.ts';
 import { BackgroundProcessManager } from '../workspace/bg-processes.ts';
 import { BROWSER_TOOL_NAMES, PROCESS_TOOL_NAMES, browserInstructions, listTools, normalize } from '../workspace/catalog.ts';
-import { linuxWorkspace } from '../account-devices/linux-workspace.mjs';
-import { DeviceClient } from '../account-devices/client.mjs';
+import { linuxWorkspace } from '../account-devices/linux-workspace.ts';
+import { DeviceClient } from '../account-devices/client.ts';
 import { register } from '../desktop-commander/adapter.ts';
 import { CAPABILITIES, hash } from '../execution/protocol.ts';
 import { Journal } from '../execution/journal.ts';
@@ -451,8 +451,8 @@ test('end-to-end Codex turn dynamically discovers browser tools when toggled ON 
   t.after(() => codexServer.close());
 
   process.env.DATA_DIR = authDir;
-  const { createUser } = await import('../account-devices/auth.mjs');
-  const { startServer } = await import('../account-devices/host.mjs');
+  const { createUser } = await import('../account-devices/auth.ts');
+  const { startServer } = await import('../account-devices/host.ts');
   createUser('browserdev', 'StrongPass123!', true);
 
   const server = await startServer({
@@ -695,8 +695,8 @@ test('end-to-end Antigravity turn discovers browser tools over MCP bridge and re
   t.after(() => agyServer.close());
 
   process.env.DATA_DIR = authDir;
-  const { createUser } = await import('../account-devices/auth.mjs');
-  const { startServer } = await import('../account-devices/host.mjs');
+  const { createUser } = await import('../account-devices/auth.ts');
+  const { startServer } = await import('../account-devices/host.ts');
   createUser('agydev', 'StrongPass123!', true);
 
   const server = await startServer({

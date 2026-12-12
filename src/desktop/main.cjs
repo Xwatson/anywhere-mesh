@@ -266,8 +266,11 @@ if (single) app.whenReady().then(async () => {
       ANYWHERE_BUILTIN_BROWSER_TOKEN: bridgeInfo.token,
     };
   }
-  const controllerScript = windowsDevice ? 'windows/controller.mjs' : (linuxDesktop || installedMac) ? 'linux/controller.mjs' : 'controller.mjs';
-  child = spawn(backend, [resolve(appDir, controllerScript), ...(deviceSlot ? [deviceSlot] : []), ...(wanProfile ? ['wan'] : [])], {
+  const controllerStem = windowsDevice ? 'windows/controller' : (linuxDesktop || installedMac) ? 'linux/controller' : 'controller';
+  const controllerPath = existsSync(resolve(appDir, `${controllerStem}.mjs`))
+    ? resolve(appDir, `${controllerStem}.mjs`)
+    : resolve(appDir, `${controllerStem}.ts`);
+  child = spawn(backend, [controllerPath, ...(deviceSlot ? [deviceSlot] : []), ...(wanProfile ? ['wan'] : [])], {
     stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...env, ...builtinEnv, NODE_NO_WARNINGS: '1' },
   });
   child.stderr.on('data', chunk => process.stderr.write(chunk));

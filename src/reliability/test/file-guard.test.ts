@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, link, rename, readdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, link, rename, readdir, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -42,6 +42,7 @@ test('snapshot revision rejects an external change and preserves the local edit'
 test('guarded write is atomic replacement with preimage, fresh revision and create-if-absent', async (t) => {
   const { root, state, snapshot, commit } = await setup(t);
   await writeFile(path.join(root, 'x'), 'before', { mode: 0o755 });
+  await chmod(path.join(root, 'x'), 0o755);
   execFileSync('python3', ['-c', "import os,sys;os.setxattr(sys.argv[1],'user.anywhere_lab',b'preserve')", path.join(root, 'x')]);
   const read = await snapshot('x');
   const result = await commit('x', read.revision, 'after');

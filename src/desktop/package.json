@@ -2,6 +2,7 @@
   "name": "anywhere-mesh-desktop",
   "version": "0.9.3",
   "private": true,
+  "type": "module",
   "main": "main.cjs",
   "description": "Telra desktop shell"
 }

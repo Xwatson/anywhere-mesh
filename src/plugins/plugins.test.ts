@@ -13,8 +13,8 @@ import { PluginManager, computePluginConfigFingerprint, makeExposedToolName } fr
 import { PluginStore, parseMcpJsonImport } from './store.ts';
 import { buildEnrichedPath, detectRuntimes, findExecutableOnPath, getPluginPresets } from './presets.ts';
 import { resolveStdioSpawn } from './mcp-client.ts';
-import { DeviceClient } from '../account-devices/client.mjs';
-import { linuxWorkspace } from '../account-devices/linux-workspace.mjs';
+import { DeviceClient } from '../account-devices/client.ts';
+import { linuxWorkspace } from '../account-devices/linux-workspace.ts';
 import { register } from '../desktop-commander/adapter.ts';
 import { CAPABILITIES } from '../execution/protocol.ts';
 import { listTools, normalize, pluginInstructions } from '../workspace/catalog.ts';
@@ -562,8 +562,8 @@ test('end-to-end Codex and Antigravity turns dynamically discover and invoke a u
   t.after(() => agyServer.close());
 
   process.env.DATA_DIR = authDir;
-  const { createUser } = await import('../account-devices/auth.mjs');
-  const { startServer } = await import('../account-devices/host.mjs');
+  const { createUser } = await import('../account-devices/auth.ts');
+  const { startServer } = await import('../account-devices/host.ts');
   createUser('tester', 'correct-horse-battery', true);
 
   const server = await startServer({
