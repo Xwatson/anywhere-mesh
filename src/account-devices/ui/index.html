@@ -213,6 +213,7 @@
               <select id="engine-select" class="pill-select" aria-label="AI 引擎" title="选择 AI 引擎" hidden></select>
               <select id="model-select" class="pill-select" aria-label="模型" title="选择模型" hidden></select>
               <select id="effort-select" class="pill-select" aria-label="推理强度" title="选择推理强度" hidden></select>
+              <button id="autonomous-toggle" type="button" class="pill-toggle autonomous-toggle" aria-pressed="false" title="开启无人值守：工具调用达上限或超时将自动压缩上下文并续跑，遇连续失败或需人工确认时自动暂停" hidden><i class="autonomous-dot" aria-hidden="true"></i><span id="autonomous-toggle-label">无人值守</span></button>
               <button id="default-model-btn" type="button" class="icon-button model-pref-btn" aria-haspopup="dialog" aria-label="配置新会话默认模型" title="配置新会话默认模型" hidden><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-sliders"></use></svg></button>
               <button id="ctx-meter-btn" type="button" class="ctx-ring-btn" aria-haspopup="dialog" aria-expanded="false" aria-label="查看上下文用量" title="上下文用量" hidden>
                 <svg class="ctx-ring-svg" viewBox="0 0 24 24" aria-hidden="true">

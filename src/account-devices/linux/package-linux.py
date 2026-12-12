@@ -196,7 +196,8 @@ def main():
         tools = resources / "tools"
         tools.mkdir(parents=True, exist_ok=True)
 
-        # 2. Extract Node 24 Linux x64 binary
+        # 2. Extract Node 24 Linux x64 binary + bundled npm/npx runtime
+        npm_prefix = "node-v24.21.0-linux-x64/lib/node_modules/npm/"
         with tarfile.open(args.archives / "node-v24.21.0-linux-x64.tar.xz", "r:xz") as tar:
             for src_rel, dst_name, mode in [
                 ("node-v24.21.0-linux-x64/bin/node", "node", 0o755),
@@ -206,6 +207,17 @@ def main():
                 with tar.extractfile(src_rel) as sf, out_file.open("wb") as df:
                     shutil.copyfileobj(sf, df)
                 out_file.chmod(mode)
+            for member in tar.getmembers():
+                if not member.isfile() or not member.name.startswith(npm_prefix):
+                    continue
+                rel = Path(member.name.removeprefix(npm_prefix))
+                if ".." in rel.parts or rel.is_absolute():
+                    continue
+                out_file = tools / "node_modules" / "npm" / rel
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+                with tar.extractfile(member) as sf, out_file.open("wb") as df:
+                    shutil.copyfileobj(sf, df)
+                out_file.chmod(0o755 if (member.mode & 0o111) else 0o644)
 
         # 3. Extract EasyTier Linux x64 binaries
         with zipfile.ZipFile(args.archives / "easytier-linux-x86_64-v2.6.4.zip") as z:

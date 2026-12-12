@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,8 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { PluginManager, makeExposedToolName } from './manager.mjs';
 import { PluginStore, parseMcpJsonImport } from './store.mjs';
-import { detectRuntimes, getPluginPresets } from './presets.mjs';
+import { buildEnrichedPath, detectRuntimes, findExecutableOnPath, getPluginPresets } from './presets.mjs';
+import { resolveStdioSpawn } from './mcp-client.mjs';
 import { DeviceClient } from '../account-devices/client.mjs';
 import { linuxWorkspace } from '../account-devices/linux-workspace.mjs';
 import { register } from '../desktop-commander/adapter.mjs';
@@ -515,4 +516,100 @@ test('end-to-end Codex and Antigravity turns dynamically discover and invoke a u
   assert.match(agyObs.systemAppend, /My Real Chrome/);
   assert.equal(agyObs.callRes?.isError, false);
   assert.match(agyObs.callRes.content[0].text, /Tab=inbox ENV=live-cookie-ok/);
+});
+
+test('buildEnrichedPath, detectRuntimes, and resolveStdioSpawn discover nvm/fnm/mise npx without .nvm/current and keep sibling node paired', t => {
+  const root = mkdtempSync(join(tmpdir(), 'anywhere-plugins-runtime-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const makeExe = (filePath, body = '#!/bin/sh\nexit 0\n') => {
+    mkdirSync(join(filePath, '..'), { recursive: true });
+    writeFileSync(filePath, body, 'utf8');
+    chmodSync(filePath, 0o755);
+  };
+
+  // 1) nvm with versions/node/* and chained alias/default -> lts/* -> lts/jod -> v22.14.0 (NO ~/.nvm/current)
+  const homeNvm = join(root, 'home-nvm');
+  const v20Bin = join(homeNvm, '.nvm', 'versions', 'node', 'v20.2.0', 'bin');
+  const v22Bin = join(homeNvm, '.nvm', 'versions', 'node', 'v22.14.0', 'bin');
+  const v24Bin = join(homeNvm, '.nvm', 'versions', 'node', 'v24.21.0', 'bin');
+  for (const bin of [v20Bin, v22Bin, v24Bin]) {
+    makeExe(join(bin, 'node'));
+    makeExe(join(bin, 'npx'));
+  }
+  mkdirSync(join(homeNvm, '.nvm', 'alias', 'lts'), { recursive: true });
+  writeFileSync(join(homeNvm, '.nvm', 'alias', 'default'), 'lts/*\n');
+  writeFileSync(join(homeNvm, '.nvm', 'alias', 'lts', '*'), 'lts/jod\n');
+  writeFileSync(join(homeNvm, '.nvm', 'alias', 'lts', 'jod'), 'v22\n');
+
+  // Simulate an older system /usr/bin/node + bundled toolsDir/node (no bundled npm)
+  const fakeSysBin = join(root, 'fake-sys-bin');
+  makeExe(join(fakeSysBin, 'node'));
+  // Non-executable file & directory named "npx" should be skipped
+  mkdirSync(join(fakeSysBin, 'npx'), { recursive: true });
+  const nonExecDir = join(root, 'non-exec-bin');
+  mkdirSync(nonExecDir, { recursive: true });
+  writeFileSync(join(nonExecDir, 'npx'), 'not executable\n');
+  chmodSync(join(nonExecDir, 'npx'), 0o644);
+
+  const toolsOnlyNode = join(root, 'tools-node-only');
+  makeExe(join(toolsOnlyNode, 'node'));
+
+  const minEnv = { PATH: `${fakeSysBin}:${nonExecDir}` };
+  const rt = detectRuntimes({ toolsDir: toolsOnlyNode, platform: 'linux', homeDir: homeNvm, env: minEnv });
+  assert.equal(rt.npx, true);
+  assert.equal(rt.node, true);
+
+  const spawnSpec = resolveStdioSpawn(
+    { command: 'npx', args: ['-y', '@jackwener/browsermcp@latest'] },
+    { toolsDir: toolsOnlyNode, platform: 'linux', homeDir: homeNvm, env: minEnv },
+  );
+  assert.equal(spawnSpec.command, join(v22Bin, 'npx'));
+  assert.deepEqual(spawnSpec.args, ['-y', '@jackwener/browsermcp@latest']);
+  // Sibling node dir must be prepended ahead of fakeSysBin and toolsOnlyNode
+  assert.equal(spawnSpec.env.PATH.split(':')[0], v22Bin);
+  assert.ok(spawnSpec.env.PATH.split(':').indexOf(v22Bin) < spawnSpec.env.PATH.split(':').indexOf(toolsOnlyNode));
+
+  // 2) Without alias/default, highest semver (v24.21.0, not lexicographical v24.3.0) wins
+  rmSync(join(homeNvm, '.nvm', 'alias'), { recursive: true, force: true });
+  const v24Low = join(homeNvm, '.nvm', 'versions', 'node', 'v24.3.0', 'bin');
+  makeExe(join(v24Low, 'node'));
+  makeExe(join(v24Low, 'npx'));
+  const noAliasSpec = resolveStdioSpawn(
+    { command: 'npx', args: ['-y', 'pkg'] },
+    { toolsDir: toolsOnlyNode, platform: 'linux', homeDir: homeNvm, env: minEnv },
+  );
+  assert.equal(noAliasSpec.command, join(v24Bin, 'npx'));
+
+  // 3) fnm & mise discovery on Linux
+  const homeFnm = join(root, 'home-fnm');
+  const fnmDefaultBin = join(homeFnm, '.local', 'share', 'fnm', 'aliases', 'default', 'bin');
+  makeExe(join(fnmDefaultBin, 'node'));
+  makeExe(join(fnmDefaultBin, 'npx'));
+  const fnmPath = buildEnrichedPath('', { platform: 'linux', homeDir: homeFnm, env: {} });
+  assert.equal(findExecutableOnPath('npx', fnmPath, 'linux'), join(fnmDefaultBin, 'npx'));
+
+  const homeMise = join(root, 'home-mise');
+  const miseShims = join(homeMise, '.local', 'share', 'mise', 'shims');
+  makeExe(join(miseShims, 'uvx'));
+  const miseRt = detectRuntimes({ platform: 'linux', homeDir: homeMise, env: {} });
+  assert.equal(miseRt.uvx, true);
+
+  // 4) Zero-install fallback to bundled tools/node + tools/node_modules/npm/bin/npx-cli.js on Linux
+  const emptyHome = join(root, 'home-empty');
+  mkdirSync(emptyHome, { recursive: true });
+  const toolsWithNpm = join(root, 'tools-with-npm');
+  makeExe(join(toolsWithNpm, 'node'));
+  const bundledNpxCli = join(toolsWithNpm, 'node_modules', 'npm', 'bin', 'npx-cli.js');
+  makeExe(bundledNpxCli, '#!/usr/bin/env node\n');
+
+  const bundledRt = detectRuntimes({ toolsDir: toolsWithNpm, platform: 'linux', homeDir: emptyHome, env: { PATH: fakeSysBin } });
+  assert.equal(bundledRt.npx, true);
+  const fallbackSpec = resolveStdioSpawn(
+    { command: 'npx', args: ['-y', '@jackwener/browsermcp@latest'] },
+    { toolsDir: toolsWithNpm, platform: 'linux', homeDir: emptyHome, env: { PATH: fakeSysBin } },
+  );
+  assert.equal(fallbackSpec.command, join(toolsWithNpm, 'node'));
+  assert.deepEqual(fallbackSpec.args, [bundledNpxCli, '-y', '@jackwener/browsermcp@latest']);
+  assert.equal(fallbackSpec.env.PATH.split(':')[0], toolsWithNpm);
 });

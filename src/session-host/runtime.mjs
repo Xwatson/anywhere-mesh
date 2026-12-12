@@ -12,6 +12,7 @@ import { parseMock } from './mock.mjs';
 import { TurnLaunchLimiter } from './launch-limiter.mjs';
 import { PROJECT_DOC_CANDIDATES, extractProjectDocsFromReadResult, normalizeMemoryScope } from './memory.mjs';
 import { formatAnswersForPrompt, normalizeSubmittedAnswers } from './questions.mjs';
+import { AUTONOMOUS_DONE_MARKER } from './tool-budget.mjs';
 
 const WORKSPACE_IMAGE_MIMES = Object.freeze({
   '.png': 'image/png',
@@ -156,15 +157,44 @@ const AUTO_RESUME_ERRORS = new Set([
   'CODEX_IDLE_TIMEOUT',
   'CODEX_MAX_TURN_TIMEOUT',
 ]);
-const DEFAULT_AUTO_RESUME = Object.freeze({ enabled: true, maxAttempts: 2, delayMs: 800 });
+const DEFAULT_AUTO_RESUME = Object.freeze({
+  enabled: true,
+  maxAttempts: 2,
+  autonomousMaxAttempts: 20,
+  autonomousMaxIdleContinues: 2,
+  autoCompactThreshold: 0.75,
+  delayMs: 800,
+});
 
 function resolveAutoResumeConfig(raw) {
-  if (raw === false) return { enabled: false, maxAttempts: 0, delayMs: 0 };
+  if (raw === false) {
+    return {
+      enabled: false,
+      maxAttempts: 0,
+      autonomousMaxAttempts: 0,
+      autonomousMaxIdleContinues: 0,
+      autoCompactThreshold: 0,
+      delayMs: 0,
+    };
+  }
   const cfg = raw && typeof raw === 'object' ? raw : {};
   const enabled = cfg.enabled !== false;
   const maxAttempts = Number.isInteger(cfg.maxAttempts) && cfg.maxAttempts >= 0 ? cfg.maxAttempts : DEFAULT_AUTO_RESUME.maxAttempts;
+  const envAutoMax = Number(process.env.ANYWHERE_AUTONOMOUS_MAX_CONTINUATIONS);
+  const defaultAutoMax = Number.isInteger(envAutoMax) && envAutoMax >= 1 && envAutoMax <= 50
+    ? envAutoMax
+    : DEFAULT_AUTO_RESUME.autonomousMaxAttempts;
+  const autonomousMaxAttempts = Number.isInteger(cfg.autonomousMaxAttempts) && cfg.autonomousMaxAttempts >= 0
+    ? cfg.autonomousMaxAttempts
+    : defaultAutoMax;
+  const autonomousMaxIdleContinues = Number.isInteger(cfg.autonomousMaxIdleContinues) && cfg.autonomousMaxIdleContinues >= 1
+    ? cfg.autonomousMaxIdleContinues
+    : DEFAULT_AUTO_RESUME.autonomousMaxIdleContinues;
+  const autoCompactThreshold = Number.isFinite(cfg.autoCompactThreshold) && cfg.autoCompactThreshold >= 0 && cfg.autoCompactThreshold <= 1
+    ? cfg.autoCompactThreshold
+    : DEFAULT_AUTO_RESUME.autoCompactThreshold;
   const delayMs = Number.isFinite(cfg.delayMs) && cfg.delayMs >= 0 ? cfg.delayMs : DEFAULT_AUTO_RESUME.delayMs;
-  return { enabled, maxAttempts, delayMs };
+  return { enabled, maxAttempts, autonomousMaxAttempts, autonomousMaxIdleContinues, autoCompactThreshold, delayMs };
 }
 
 function timeoutReasonLabel(code) {
@@ -173,10 +203,33 @@ function timeoutReasonLabel(code) {
   return '超时';
 }
 
+function budgetReasonLabel(code) {
+  if (code === 'tool_limit') return '达到单回合工作区调用上限';
+  if (code === 'mutation_limit') return '达到单回合写/执行调用上限';
+  if (code === 'local_tool_limit') return '达到单回合本地调用上限';
+  return '接近单回合工具预算上限';
+}
+
 function buildAutoResumePrompt(code, attempt, maxAttempts) {
   return (
     `[系统自动恢复通知 · 第 ${attempt}/${maxAttempts} 次] 上一回合因${timeoutReasonLabel(code)}（${code}）中断，服务端已自动恢复继续本次任务。` +
     '请先核对已有文件变更、工具记录和后台任务状态（如有后台任务请先查看其输出），不要重复执行已完成的步骤，直接从中断处继续完成剩余任务。'
+  );
+}
+
+function buildAutonomousContinuePrompt(reasonKind, reasonCode, attempt, maxAttempts, compacted) {
+  const compactHint = compacted ? '（服务端已自动压缩上下文）' : '';
+  if (reasonKind === 'budget') {
+    return (
+      `[无人值守自动续跑 · 第 ${attempt}/${maxAttempts} 次] 上一回合因${budgetReasonLabel(reasonCode)}收尾${compactHint}，服务端已为你重置工具调用预算并自动继续。` +
+      '请先核对已有文件变更、进度记录和后台任务状态，不要重复已完成步骤，直接从断点继续完成剩余任务。' +
+      `当全部目标都已彻底完成并验证通过后，请在最终回复末尾单独一行输出 ${AUTONOMOUS_DONE_MARKER} 以自动结束。`
+    );
+  }
+  return (
+    `[无人值守自动续跑 · 第 ${attempt}/${maxAttempts} 次] 上一回合已完成一个阶段${compactHint}，请核对当前任务清单与 git/文件状态：` +
+    '如仍有未完成的阶段或测试验证项，请继续推进完成；' +
+    `如果全部目标已经彻底完成且验证通过，无需再调用工具，直接简要总结并在回复末尾单独一行输出 ${AUTONOMOUS_DONE_MARKER} 即可自动停止。`
   );
 }
 
@@ -1570,19 +1623,42 @@ export class SessionHost extends EventEmitter {
     return result;
   }
   scheduleAutoResume(turn) {
-    if (!turn || this.closing || !this.autoResume.enabled || this.autoResume.maxAttempts <= 0) return;
-    if (turn.state !== 'interrupted' || turn.cancelRequested || turn.circuitBroken || turn.autoResumeHandled) return;
-    if (!AUTO_RESUME_ERRORS.has(turn.error)) return;
+    if (!turn || this.closing || !this.autoResume.enabled) return;
+    if (turn.cancelRequested || turn.circuitBroken || turn.autoResumeHandled) return;
     if (turn.engine !== 'antigravity' && turn.engine !== 'codex') return;
     if (turn.engine === 'antigravity' && !this.antigravity) return;
     if (turn.engine === 'codex' && !this.codex) return;
     if (this.autoResuming.has(turn.id)) return;
-    this.autoResuming.add(turn.id);
+
+    let initialSession;
+    try { initialSession = this.session(turn.sessionId); } catch { return; }
+    // User-queued follow-up messages take precedence over automatic continuation.
+    if (Array.isArray(initialSession.pendingMessages) && initialSession.pendingMessages.length > 0) return;
+
+    const isAutonomous = Boolean(initialSession.options?.autonomous);
+    const isTimeoutResume = turn.state === 'interrupted' && AUTO_RESUME_ERRORS.has(turn.error);
+    const isBudgetContinue = isAutonomous && turn.state === 'succeeded' && !turn.hasPendingQuestion && !turn.autonomousDone
+      && Boolean(turn.budgetExhausted || turn.budgetWarned);
+    const toolTotal = Number(turn.toolCalls?.total ?? 0);
+    const toolMutations = Number(turn.toolCalls?.mutations ?? 0);
+    const isAutonomousStepContinue = isAutonomous && turn.state === 'succeeded' && !turn.hasPendingQuestion && !turn.autonomousDone
+      && !isBudgetContinue && toolTotal > 0;
+
+    if (!isTimeoutResume && !isBudgetContinue && !isAutonomousStepContinue) return;
+    const reasonKind = isTimeoutResume ? 'timeout' : (isBudgetContinue ? 'budget' : 'autonomous');
+    const maxAttempts = isAutonomous ? this.autoResume.autonomousMaxAttempts : this.autoResume.maxAttempts;
+    if (maxAttempts <= 0) return;
 
     const prevAttempts = Number.isInteger(turn.autoResumeAttempt) && turn.autoResumeAttempt >= 0 ? turn.autoResumeAttempt : 0;
-    const maxAttempts = this.autoResume.maxAttempts;
+    const prevIdleStreak = Number.isInteger(turn.autoResumeIdleStreak) && turn.autoResumeIdleStreak >= 0 ? turn.autoResumeIdleStreak : 0;
+    const nextIdleStreak = reasonKind === 'autonomous'
+      ? (toolMutations > 0 ? 0 : prevIdleStreak + 1)
+      : (reasonKind === 'budget' ? 0 : prevIdleStreak);
+    const idleStopped = reasonKind === 'autonomous' && nextIdleStreak >= this.autoResume.autonomousMaxIdleContinues;
 
-    const appendNoticeAndMarkHandled = (notice) => {
+    this.autoResuming.add(turn.id);
+
+    const appendNoticeAndMarkHandled = (notice, expectedSeq = null) => {
       let emitted = false;
       this.store.tx(() => {
         const latestTurn = this.store.get('turns', turn.id);
@@ -1590,7 +1666,8 @@ export class SessionHost extends EventEmitter {
         let curSession;
         try { curSession = this.session(turn.sessionId); } catch { return; }
         if (curSession.activeTurnId) return;
-        if (latestTurn.endedSeq != null && curSession.lastSeq !== latestTurn.endedSeq) return;
+        const seqAnchor = expectedSeq ?? latestTurn.endedSeq;
+        if (seqAnchor != null && curSession.lastSeq !== seqAnchor) return;
         this.store.put('turns', turn.id, { ...latestTurn, autoResumeHandled: true });
         this.store.append(curSession.id, { type: 'turn_notice', engine: turn.engine, ...notice });
         emitted = true;
@@ -1602,12 +1679,27 @@ export class SessionHost extends EventEmitter {
     };
 
     this.track((async () => {
+      let resumed = false;
       try {
+        if (idleStopped) {
+          appendNoticeAndMarkHandled({
+            code: 'autonomous_idle_stop',
+            title: '无人值守已自动暂停（连续多轮无写入/执行变更）',
+            detail: `连续 ${nextIdleStreak} 轮自动续跑未产生新的文件修改或命令执行，为避免空转已自动停止。如需继续可手动点击继续执行。`,
+            canContinue: true,
+            continuePrompt: '请核对当前任务进度，如有未完成工作请继续推进，若已全部完成请总结并输出 [AUTONOMOUS_DONE]。',
+          });
+          return;
+        }
         if (prevAttempts >= maxAttempts) {
           appendNoticeAndMarkHandled({
-            code: 'auto_resume_exhausted',
-            title: `自动恢复已达上限（已自动续跑 ${maxAttempts} 次）`,
-            detail: `连续因${timeoutReasonLabel(turn.error)}中断已达自动恢复上限，请核对后台任务与进度后决定是否继续。`,
+            code: isTimeoutResume ? 'auto_resume_exhausted' : 'autonomous_exhausted',
+            title: isTimeoutResume
+              ? `自动恢复已达上限（已自动续跑 ${maxAttempts} 次）`
+              : `无人值守已达续跑上限（已自动续跑 ${maxAttempts} 次）`,
+            detail: isTimeoutResume
+              ? `连续因${timeoutReasonLabel(turn.error)}中断已达自动恢复上限，请核对后台任务与进度后决定是否继续。`
+              : `已连续自动续跑 ${maxAttempts} 轮，为保障安全已暂停，请核对进度后决定是否继续。`,
             canContinue: true,
             continuePrompt: '请先检查已有文件变更和后台任务状态，不要重复已完成步骤，从上次中断处继续完成剩余任务。',
           });
@@ -1630,6 +1722,8 @@ export class SessionHost extends EventEmitter {
           return;
         }
         if (s.activeTurnId) return;
+        if (Array.isArray(s.pendingMessages) && s.pendingMessages.length > 0) return;
+        if (!isTimeoutResume && !s.options?.autonomous) return;
         if (turn.endedSeq != null && s.lastSeq !== turn.endedSeq) return;
 
         let remote;
@@ -1638,7 +1732,7 @@ export class SessionHost extends EventEmitter {
         } catch {
           appendNoticeAndMarkHandled({
             code: 'auto_resume_skipped',
-            title: '检测到超时中断，设备暂不可用未自动恢复',
+            title: isTimeoutResume ? '检测到超时中断，设备暂不可用未自动恢复' : '设备暂不可用，无人值守已暂停',
             detail: '校验工作区状态失败，请在设备在线后手动点击继续执行。',
             canContinue: true,
             continuePrompt: '请先检查已有文件变更和后台任务状态，不要重复已完成步骤，从上次中断处继续完成剩余任务。',
@@ -1655,7 +1749,9 @@ export class SessionHost extends EventEmitter {
         if (!remote.confirmed || hasUnknown || !modeOk) {
           appendNoticeAndMarkHandled({
             code: 'auto_resume_skipped',
-            title: hasUnknown ? '检测到超时中断，存在待核对操作未自动恢复' : '检测到超时中断，设备暂不可用未自动恢复',
+            title: hasUnknown
+              ? (isTimeoutResume ? '检测到超时中断，存在待核对操作未自动恢复' : '存在待核对操作，无人值守已暂停')
+              : (isTimeoutResume ? '检测到超时中断，设备暂不可用未自动恢复' : '设备或权限未就绪，无人值守已暂停'),
             detail: hasUnknown
               ? '当前项目存在未确认的未知操作，为避免重复副作用已跳过自动续跑，请先核对后再继续。'
               : (!modeOk ? '当前项目权限已撤销，已跳过自动续跑。' : '目标设备暂未就绪，请在恢复在线后手动继续。'),
@@ -1671,6 +1767,37 @@ export class SessionHost extends EventEmitter {
         }
         if (this.store.all('turns').length >= 2000) return;
 
+        let expectedSeq = turn.endedSeq ?? s.lastSeq;
+        let autoCompacted = false;
+        const ctx = s.contextUsage;
+        const ctxRatio = ctx && typeof ctx.used === 'number' && typeof ctx.window === 'number' && ctx.window > 0
+          ? (ctx.used / ctx.window)
+          : 0;
+        const canAutoCompact = Boolean(
+          s.options?.autonomous &&
+          this.autoResume.autoCompactThreshold > 0 &&
+          ctxRatio >= this.autoResume.autoCompactThreshold &&
+          !this.compacting.has(s.id) &&
+          ((turn.engine === 'antigravity' && s.agySessionId && this.antigravity) ||
+            (turn.engine === 'codex' && s.codexThreadId && this.codex)),
+        );
+        if (canAutoCompact) {
+          try {
+            await this.compactSession(s.id);
+            autoCompacted = true;
+          } catch (err) {
+            console.warn('auto-compact before autonomous continue failed:', err?.message || err);
+          }
+          if (this.closing) return;
+          try { s = this.session(turn.sessionId); } catch { return; }
+          if (s.activeTurnId) return;
+          if (Array.isArray(s.pendingMessages) && s.pendingMessages.length > 0) return;
+          if (!isTimeoutResume && !s.options?.autonomous) return;
+          const afterEvents = this.store.page(s.id, expectedSeq).events;
+          if (afterEvents.some(r => r?.event?.type && r.event.type !== 'context_compacted')) return;
+          expectedSeq = s.lastSeq;
+        }
+
         const nextAttempt = prevAttempts + 1;
         const binding = Object.fromEntries(['accountId', 'deviceId', 'workspaceId', 'grantVersion'].map(k => [k, remote.grant[k]]));
         const nextTurn = this.store.tx(() => {
@@ -1678,21 +1805,32 @@ export class SessionHost extends EventEmitter {
           if (!latestTurn || latestTurn.autoResumeHandled || latestTurn.cancelRequested) return null;
           const curSession = this.session(s.id);
           if (curSession.activeTurnId) return null;
-          if (latestTurn.endedSeq != null && curSession.lastSeq !== latestTurn.endedSeq) return null;
+          if (Array.isArray(curSession.pendingMessages) && curSession.pendingMessages.length > 0) return null;
+          if (!isTimeoutResume && !curSession.options?.autonomous) return null;
+          if (expectedSeq != null && curSession.lastSeq !== expectedSeq) return null;
 
           const nextTurnId = randomUUID();
           this.store.put('turns', turn.id, { ...latestTurn, autoResumeHandled: true, autoResumedTurnId: nextTurnId });
+          const noticeCode = isTimeoutResume ? 'auto_resume' : 'auto_continue';
+          const noticeTitle = isTimeoutResume
+            ? `中断后系统已自动恢复继续（第 ${nextAttempt}/${maxAttempts} 次）`
+            : `无人值守自动续跑（第 ${nextAttempt}/${maxAttempts} 次）`;
+          const noticeDetail = isTimeoutResume
+            ? `上一回合因${timeoutReasonLabel(turn.error)}中断，服务端已自动发起续跑${autoCompacted ? '（已自动压缩上下文）' : ''}（先核对后台任务与已有进度）。`
+            : reasonKind === 'budget'
+              ? `上一回合${budgetReasonLabel(turn.budgetExhausted)}，服务端已重置工具预算并自动续跑${autoCompacted ? '（已自动压缩上下文）' : ''}。`
+              : `上一阶段已完成，无人值守模式已自动发起下一轮继续推进${autoCompacted ? '（已自动压缩上下文）' : ''}。`;
           this.store.append(s.id, {
             type: 'turn_notice',
-            code: 'auto_resume',
+            code: noticeCode,
             engine: turn.engine,
             attempt: nextAttempt,
             maxAttempts,
-            reason: turn.error,
+            reason: isTimeoutResume ? turn.error : (turn.budgetExhausted ?? reasonKind),
             fromTurnId: turn.id,
             toTurnId: nextTurnId,
-            title: `中断后系统已自动恢复继续（第 ${nextAttempt}/${maxAttempts} 次）`,
-            detail: `上一回合因${timeoutReasonLabel(turn.error)}中断，服务端已自动发起续跑（先核对后台任务与已有进度）。`,
+            title: noticeTitle,
+            detail: noticeDetail,
             canContinue: false,
           });
           const latestSession = this.session(s.id);
@@ -1705,11 +1843,15 @@ export class SessionHost extends EventEmitter {
             done: false,
             consumed: false,
             engine: turn.engine,
-            text: buildAutoResumePrompt(turn.error, nextAttempt, maxAttempts),
+            text: isTimeoutResume
+              ? buildAutoResumePrompt(turn.error, nextAttempt, maxAttempts)
+              : buildAutonomousContinuePrompt(reasonKind, turn.budgetExhausted, nextAttempt, maxAttempts, autoCompacted),
             attachments: [],
             calls: [],
             autoResume: true,
+            autoResumeKind: reasonKind,
             autoResumeAttempt: nextAttempt,
+            autoResumeIdleStreak: nextIdleStreak,
             autoResumeRootTurnId: turn.autoResumeRootTurnId ?? turn.id,
             autoResumeFromTurnId: turn.id,
             historyBefore: latestSession.lastSeq,
@@ -1722,11 +1864,15 @@ export class SessionHost extends EventEmitter {
         });
 
         if (!nextTurn || this.closing) return;
+        resumed = true;
         this.emit('events', s.id);
         this.emit('state');
         this.scheduleAiTurn(nextTurn);
       } finally {
         this.autoResuming.delete(turn.id);
+        if (!resumed && !this.closing) {
+          this.drainPendingMessages(turn.sessionId, turn);
+        }
       }
     })());
   }

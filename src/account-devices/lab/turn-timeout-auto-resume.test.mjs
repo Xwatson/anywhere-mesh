@@ -426,3 +426,63 @@ test('Codex idle timeout preserves partial delta text, interrupts turn, and auto
   assert.ok(events.some(e => e.type === 'assistant_text' && e.text.includes('续跑完成，所有检查已结束')));
   assert.ok(events.some(e => e.type === 'turn_end' && e.ok));
 });
+
+test('Codex persistent effort forwards gpt-6.3-astra/persistent and uses extended persistent timeouts', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'anywhere-codex-persistent-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { host, wsId } = createRealHost(dir, { autoResume: { enabled: false } });
+  t.after(() => host.close());
+
+  const codexSock = join(dir, 'codex.sock');
+  const seenTurnStarts = [];
+  const server = createNetServer(sock => {
+    sock.on('error', () => {});
+    const rl = createInterface({ input: sock });
+    rl.on('error', () => {});
+    const send = obj => { if (!sock.destroyed) sock.write(JSON.stringify(obj) + '\n'); };
+    let threadId = null;
+    rl.on('line', line => {
+      const m = JSON.parse(line);
+      if (m.method === 'initialize') { send({ id: m.id, result: {} }); return; }
+      if (m.method === 'thread/start') {
+        threadId = 'codex-thr-63';
+        send({ id: m.id, result: { thread: { id: threadId }, model: m.params?.model ?? 'gpt-6.3-astra' } });
+        return;
+      }
+      if (m.method === 'turn/start') {
+        seenTurnStarts.push({ model: m.params?.model, effort: m.params?.effort });
+        const turnId = 'codex-turn-persistent-1';
+        send({ id: m.id, result: { turn: { id: turnId } } });
+        // Delay longer than standard idleTimeoutMs (80ms) and maxTurnTimeoutMs (140ms),
+        // but well within persistentIdleTimeoutMs (400ms) and persistentMaxTurnTimeoutMs (800ms).
+        setTimeout(() => {
+          send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'item-p1', type: 'agentMessage', text: '持久模式完成。' } } });
+          send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed', durationMs: 200 } } });
+        }, 200);
+      }
+    });
+  });
+  await new Promise(r => server.listen(codexSock, r));
+  t.after(() => server.close());
+
+  host.codex = new CodexTurns(host, codexSock, dir, {
+    idleTimeoutMs: 80,
+    maxTurnTimeoutMs: 140,
+    persistentIdleTimeoutMs: 600,
+    persistentMaxTurnTimeoutMs: 1200,
+  });
+  const session = host.create({
+    requestId: randomUUID(),
+    workspaceId: wsId,
+    title: 'codex-6.3-persistent',
+    options: { agent: 'codex', model: 'gpt-6.3-astra', effort: 'persistent' },
+  });
+  await host.send(session.id, { requestId: randomUUID(), text: '运行持久任务' });
+
+  const endRow = await waitFor(() => host.store.page(session.id, 0).events.find(r => r.event.type === 'turn_end'));
+  assert.equal(endRow.event.ok, true);
+  assert.deepEqual(seenTurnStarts, [{ model: 'gpt-6.3-astra', effort: 'persistent' }]);
+  const events = host.store.page(session.id, 0).events.map(r => r.event);
+  assert.ok(events.some(e => e.type === 'assistant_text' && e.text.includes('持久模式完成')));
+});
+

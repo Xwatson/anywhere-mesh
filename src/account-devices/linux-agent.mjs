@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DeviceClient, request } from './client.mjs';
 import { BrowserManager } from '../browser/manager.mjs';
@@ -377,6 +377,7 @@ async function main() {
   let client = null;
   const pluginManager = new PluginManager({
     stateDir: opts.state,
+    toolsDir: process.env.ANYWHERE_MESH_TOOLS_DIR || dirname(process.execPath),
     onChange: () => { client?.notifyWorkspaceChanged(); },
   });
   const ws = linuxWorkspace({ browserManager, pluginManager });

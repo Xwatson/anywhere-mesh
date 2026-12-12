@@ -1,51 +1,214 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 
-export function buildEnrichedPath(basePath = process.env.PATH || process.env.Path || '', { toolsDir = null, platform = process.platform } = {}) {
-  const home = homedir();
+function pathDelimiterFor(platform = process.platform) {
+  return platform === 'win32' ? ';' : ':';
+}
+
+function isDir(dir) {
+  try {
+    return Boolean(dir) && statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function safeDirEntries(dir) {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+function isExecutableFile(filePath, platform = process.platform) {
+  try {
+    if (!statSync(filePath).isFile()) return false;
+    if (platform !== 'win32') accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseVersionParts(name) {
+  const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$/.exec(String(name || '').trim());
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2] ?? 0),
+    patch: Number(m[3] ?? 0),
+    prerelease: m[4] || '',
+  };
+}
+
+function compareSemverDesc(a, b) {
+  const pa = parseVersionParts(a);
+  const pb = parseVersionParts(b);
+  if (pa && pb) {
+    if (pa.major !== pb.major) return pb.major - pa.major;
+    if (pa.minor !== pb.minor) return pb.minor - pa.minor;
+    if (pa.patch !== pb.patch) return pb.patch - pa.patch;
+    if (Boolean(pa.prerelease) !== Boolean(pb.prerelease)) return pa.prerelease ? 1 : -1;
+  } else if (pa) {
+    return -1;
+  } else if (pb) {
+    return 1;
+  }
+  return String(b).localeCompare(String(a));
+}
+
+function matchVersionPrefix(installedSorted, rawSpec) {
+  const spec = String(rawSpec || '').trim();
+  if (!spec || spec === 'system' || spec === 'none') return null;
+  if (spec === 'node' || spec === 'stable') return installedSorted[0] || null;
+  const clean = spec.replace(/^v/i, '');
+  return installedSorted.find(v => {
+    const cv = v.replace(/^v/i, '');
+    return cv === clean || cv.startsWith(clean + '.');
+  }) || null;
+}
+
+function resolveNvmDefaultSpec(nvmDir) {
+  const aliasRoot = join(nvmDir, 'alias');
+  let current = 'default';
+  const visited = new Set();
+  for (let depth = 0; depth < 8; depth++) {
+    if (!current || visited.has(current)) break;
+    visited.add(current);
+    if (current.includes('..') || current.startsWith('/') || current.startsWith('\\')) break;
+    const aliasFile = join(aliasRoot, ...current.split('/'));
+    let next = null;
+    try {
+      if (statSync(aliasFile).isFile()) {
+        next = readFileSync(aliasFile, 'utf8').trim();
+      }
+    } catch {}
+    if (!next) return current === 'default' ? null : current;
+    current = next;
+  }
+  return current === 'default' ? null : current;
+}
+
+function resolveNvmBinDirs(home, env = process.env) {
+  const out = [];
+  const xdgConfig = env.XDG_CONFIG_HOME || join(home, '.config');
+  const candidates = [env.NVM_DIR, join(home, '.nvm'), join(xdgConfig, 'nvm')].filter(Boolean);
+  const seenRoots = new Set();
+  for (const nvmDir of candidates) {
+    if (seenRoots.has(nvmDir) || !isDir(nvmDir)) continue;
+    seenRoots.add(nvmDir);
+    const currentBin = join(nvmDir, 'current', 'bin');
+    if (isDir(currentBin)) out.push(currentBin);
+    const versionsDir = join(nvmDir, 'versions', 'node');
+    if (!isDir(versionsDir)) continue;
+    const installed = safeDirEntries(versionsDir)
+      .filter(name => isDir(join(versionsDir, name, 'bin')))
+      .sort(compareSemverDesc);
+    if (!installed.length) continue;
+    const defaultSpec = resolveNvmDefaultSpec(nvmDir);
+    const preferred = matchVersionPrefix(installed, defaultSpec);
+    if (preferred) out.push(join(versionsDir, preferred, 'bin'));
+    for (const ver of installed.slice(0, 3)) {
+      if (ver !== preferred) out.push(join(versionsDir, ver, 'bin'));
+    }
+  }
+  return out;
+}
+
+function resolveFnmBinDirs(home, env = process.env, platform = process.platform) {
+  const out = [];
+  const xdgData = env.XDG_DATA_HOME || join(home, '.local', 'share');
+  const candidates = [
+    env.FNM_DIR,
+    join(home, '.fnm'),
+    join(xdgData, 'fnm'),
+    ...(platform === 'darwin' ? [join(home, 'Library', 'Application Support', 'fnm')] : []),
+  ].filter(Boolean);
+  const seenRoots = new Set();
+  for (const fnmDir of candidates) {
+    if (seenRoots.has(fnmDir) || !isDir(fnmDir)) continue;
+    seenRoots.add(fnmDir);
+    for (const sub of [join(fnmDir, 'current', 'bin'), join(fnmDir, 'aliases', 'default', 'bin')]) {
+      if (isDir(sub)) out.push(sub);
+    }
+    const versionsDir = join(fnmDir, 'node-versions');
+    if (!isDir(versionsDir)) continue;
+    const installed = safeDirEntries(versionsDir)
+      .filter(name => isDir(join(versionsDir, name, 'installation', 'bin')))
+      .sort(compareSemverDesc);
+    for (const ver of installed.slice(0, 2)) {
+      out.push(join(versionsDir, ver, 'installation', 'bin'));
+    }
+  }
+  return out;
+}
+
+export function buildEnrichedPath(basePath = undefined, { toolsDir = null, platform = process.platform, homeDir = homedir(), env = process.env } = {}) {
+  const home = homeDir;
+  const pathDelim = pathDelimiterFor(platform);
+  const effectiveBase = basePath ?? (env.PATH || env.Path || '');
   const extra = [];
-  if (toolsDir && existsSync(toolsDir)) extra.push(toolsDir);
   if (platform === 'win32') {
-    const appData = process.env.APPDATA || join(home, 'AppData', 'Roaming');
-    const localAppData = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
-    const pf = process.env.PROGRAMFILES || 'C:\\Program Files';
+    const appData = env.APPDATA || join(home, 'AppData', 'Roaming');
+    const localAppData = env.LOCALAPPDATA || join(home, 'AppData', 'Local');
+    const pf = env.PROGRAMFILES || 'C:\\Program Files';
+    const cargoBin = join(env.CARGO_HOME || join(home, '.cargo'), 'bin');
+    const voltaBin = join(env.VOLTA_HOME || join(home, '.volta'), 'bin');
     extra.push(
       join(appData, 'npm'),
       join(home, '.local', 'bin'),
-      join(home, '.cargo', 'bin'),
+      cargoBin,
+      ...(env.NVM_SYMLINK ? [env.NVM_SYMLINK] : []),
+      ...(isDir(voltaBin) ? [voltaBin] : []),
       join(pf, 'nodejs'),
       join(localAppData, 'Programs', 'nodejs'),
       join(localAppData, 'Programs', 'Python', 'Launcher'),
     );
-  } else if (platform === 'darwin') {
-    extra.push(
-      '/opt/homebrew/bin',
-      '/opt/homebrew/sbin',
-      '/usr/local/bin',
-      join(home, '.local', 'bin'),
-      join(home, '.cargo', 'bin'),
-      join(home, '.nvm', 'current', 'bin'),
-      join(home, '.volta', 'bin'),
-      join(home, '.fnm', 'current', 'bin'),
-      '/usr/bin',
-      '/bin',
-    );
   } else {
+    const xdgData = env.XDG_DATA_HOME || join(home, '.local', 'share');
+    const cargoBin = join(env.CARGO_HOME || join(home, '.cargo'), 'bin');
+    const voltaBin = join(env.VOLTA_HOME || join(home, '.volta'), 'bin');
+    const miseShims = join(env.MISE_DATA_DIR || join(xdgData, 'mise'), 'shims');
+    const asdfShims = join(env.ASDF_DATA_DIR || join(home, '.asdf'), 'shims');
+    const nodenvShims = join(env.NODENV_ROOT || join(home, '.nodenv'), 'shims');
+    const pnpmHome = env.PNPM_HOME || (platform === 'darwin' ? join(home, 'Library', 'pnpm') : join(xdgData, 'pnpm'));
+    const bunBin = join(env.BUN_INSTALL || join(home, '.bun'), 'bin');
+    const npmPrefixBin = join(env.NPM_CONFIG_PREFIX || join(home, '.npm-global'), 'bin');
+    const nBin = join(env.N_PREFIX || join(home, 'n'), 'bin');
+    const optionalDirs = [
+      env.UV_TOOL_BIN_DIR,
+      voltaBin,
+      ...resolveNvmBinDirs(home, env),
+      ...resolveFnmBinDirs(home, env, platform),
+      miseShims,
+      asdfShims,
+      nodenvShims,
+      pnpmHome,
+      bunBin,
+      npmPrefixBin,
+      nBin,
+      ...(platform === 'darwin' ? [] : ['/home/linuxbrew/.linuxbrew/bin', '/snap/bin']),
+    ].filter(isDir);
+
     extra.push(
       join(home, '.local', 'bin'),
-      join(home, '.cargo', 'bin'),
-      join(home, '.nvm', 'current', 'bin'),
-      join(home, '.volta', 'bin'),
+      cargoBin,
+      ...optionalDirs,
+      ...(platform === 'darwin' ? ['/opt/homebrew/bin', '/opt/homebrew/sbin'] : []),
       '/usr/local/bin',
       '/usr/bin',
       '/bin',
     );
   }
+  // Keep bundled toolsDir as a fallback after user/manager runtimes so a system/nvm
+  // npx does not accidentally pick up a mismatched bundled node binary.
+  if (toolsDir && existsSync(toolsDir)) extra.push(toolsDir);
   const seen = new Set();
   const parts = [];
-  for (const dir of [...String(basePath || '').split(delimiter), ...extra]) {
+  for (const dir of [...String(effectiveBase || '').split(pathDelim), ...extra]) {
     const trimmed = dir.trim();
     if (!trimmed) continue;
     const key = platform === 'win32' ? trimmed.toLowerCase() : trimmed;
@@ -53,30 +216,37 @@ export function buildEnrichedPath(basePath = process.env.PATH || process.env.Pat
     seen.add(key);
     parts.push(trimmed);
   }
-  return parts.join(delimiter);
+  return parts.join(pathDelim);
 }
 
-function findInPath(cmd, pathStr, platform = process.platform) {
-  const dirs = String(pathStr || '').split(delimiter).filter(Boolean);
-  const exts = platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
+export function findExecutableOnPath(cmd, pathStr, platform = process.platform) {
+  if (!cmd) return null;
+  if (isAbsolute(cmd) || cmd.includes('/') || cmd.includes('\\')) {
+    return isExecutableFile(cmd, platform) ? cmd : null;
+  }
+  const pathDelim = pathDelimiterFor(platform);
+  const dirs = String(pathStr || '').split(pathDelim).filter(Boolean);
+  const exts = platform === 'win32'
+    ? (/\.(?:exe|cmd|bat|com)$/i.test(cmd) ? [''] : ['.exe', '.cmd', '.bat', ''])
+    : [''];
   for (const dir of dirs) {
     for (const ext of exts) {
-      const full = join(dir, cmd.endsWith(ext) ? cmd : cmd + ext);
-      if (existsSync(full)) return full;
+      const full = join(dir, ext && cmd.toLowerCase().endsWith(ext) ? cmd : cmd + ext);
+      if (isExecutableFile(full, platform)) return full;
     }
   }
   return null;
 }
 
-export function detectRuntimes({ toolsDir = null, platform = process.platform } = {}) {
-  const pathStr = buildEnrichedPath(process.env.PATH || process.env.Path || '', { toolsDir, platform });
+export function detectRuntimes({ toolsDir = null, platform = process.platform, homeDir = homedir(), env = process.env } = {}) {
+  const pathStr = buildEnrichedPath(undefined, { toolsDir, platform, homeDir, env });
   const bundledNode = toolsDir ? join(toolsDir, platform === 'win32' ? 'node.exe' : 'node') : null;
   const bundledNpxJs = toolsDir ? join(toolsDir, 'node_modules', 'npm', 'bin', 'npx-cli.js') : null;
-  const nodePath = findInPath('node', pathStr, platform) || (bundledNode && existsSync(bundledNode) ? bundledNode : process.execPath);
-  const npxPath = findInPath('npx', pathStr, platform) || (bundledNode && existsSync(bundledNode) && bundledNpxJs && existsSync(bundledNpxJs) ? bundledNpxJs : null);
-  const uvxPath = findInPath('uvx', pathStr, platform);
-  const pythonPath = findInPath(platform === 'win32' ? 'python' : 'python3', pathStr, platform) || findInPath('python', pathStr, platform);
-  const dockerPath = findInPath('docker', pathStr, platform);
+  const nodePath = findExecutableOnPath('node', pathStr, platform) || (bundledNode && existsSync(bundledNode) ? bundledNode : process.execPath);
+  const npxPath = findExecutableOnPath('npx', pathStr, platform) || (bundledNode && existsSync(bundledNode) && bundledNpxJs && existsSync(bundledNpxJs) ? bundledNpxJs : null);
+  const uvxPath = findExecutableOnPath('uvx', pathStr, platform);
+  const pythonPath = findExecutableOnPath(platform === 'win32' ? 'python' : 'python3', pathStr, platform) || findExecutableOnPath('python', pathStr, platform);
+  const dockerPath = findExecutableOnPath('docker', pathStr, platform);
   return {
     platform,
     node: Boolean(nodePath),

@@ -2444,7 +2444,7 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
       div.append(icon('compress'), element('span', label));
       output.append(div);
     } else if (event.type === 'turn_notice') {
-      const isRecovery = event.code === 'auto_resume';
+      const isRecovery = event.code === 'auto_resume' || event.code === 'auto_continue' || event.code === 'auto_compact';
       const div = element('div', undefined, isRecovery ? 'turn-notice turn-notice-recovery' : 'turn-notice');
       div.setAttribute('role', 'status');
       if (event.code) div.dataset.noticeCode = event.code;
@@ -2453,7 +2453,7 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
       if (event.detail) body.append(element('span', event.detail));
       div.append(icon(isRecovery ? 'refresh' : 'alert'), body);
       const laterRows = rows.slice(i + 1);
-      const hasLaterUserMessage = laterRows.some(r => r?.event?.type === 'user_message' || (r?.event?.type === 'turn_notice' && r?.event?.code === 'auto_resume'));
+      const hasLaterUserMessage = laterRows.some(r => r?.event?.type === 'user_message' || (r?.event?.type === 'turn_notice' && (r?.event?.code === 'auto_resume' || r?.event?.code === 'auto_continue')));
       const hasLaterTurnEnd = laterRows.some(r => r?.event?.type === 'turn_end');
       if (event.canContinue && !hasLaterUserMessage) {
         const btn = element('button', '继续执行', 'secondary turn-continue-btn');
@@ -2649,3 +2649,337 @@ export function renderLive(container, live, engineLabel = 'Codex', { workspaceRo
     removeNode(container, existingMsg);
   }
 }
+
+const TIMELINE_UNPIN_GAP_PX = 4;
+const TIMELINE_REPIN_GAP_PX = 16;
+const TIMELINE_UP_INTENT_COOLDOWN_MS = 220;
+
+function hasScrollableAncestorInDirection(target, boundary, direction) {
+  let el = target;
+  while (el && el !== boundary) {
+    if (el.nodeType === 1 || typeof el.scrollHeight === 'number') {
+      const sh = Number(el.scrollHeight);
+      const ch = Number(el.clientHeight);
+      const st = Number(el.scrollTop);
+      if (Number.isFinite(sh) && Number.isFinite(ch) && Number.isFinite(st) && sh > ch + 1) {
+        let canOverflowY = true;
+        if (typeof globalThis.getComputedStyle === 'function' && el.nodeType === 1) {
+          const ovY = globalThis.getComputedStyle(el)?.overflowY;
+          canOverflowY = ovY === 'auto' || ovY === 'scroll' || ovY === 'overlay';
+        } else if (el.style?.overflowY === 'hidden' || el.style?.overflowY === 'visible') {
+          canOverflowY = false;
+        }
+        if (canOverflowY) {
+          if (direction === 'up' && st > 0) return true;
+          if (direction === 'down' && sh - ch - st > 1) return true;
+        }
+      }
+    }
+    el = el.parentElement ?? el.parentNode ?? null;
+  }
+  return false;
+}
+
+export function createTimelineAutoScroll(view, {
+  isVisible = el => Boolean(el && !el.hidden && Number(el.clientHeight) > 0),
+  onFollowChange = null,
+  onScroll = null,
+  unpinGapPx = TIMELINE_UNPIN_GAP_PX,
+  repinGapPx = TIMELINE_REPIN_GAP_PX,
+  upIntentCooldownMs = TIMELINE_UP_INTENT_COOLDOWN_MS,
+  now = () => Date.now(),
+} = {}) {
+  let followBottom = true;
+  let pendingScrollBottom = false;
+  let lastScrollTop = 0;
+  let lastScrollDirection = 'none';
+  let draggingScrollbar = false;
+  let touchActive = false;
+  let touchLastY = null;
+  let lastUpIntentAt = 0;
+  let smoothToBottom = false;
+
+  function metrics() {
+    const sh = Number(view?.scrollHeight);
+    const ch = Number(view?.clientHeight);
+    const st = Number(view?.scrollTop);
+    if (!Number.isFinite(sh) || !Number.isFinite(ch) || !Number.isFinite(st)) {
+      return { valid: false, scrollHeight: 0, clientHeight: 0, scrollTop: 0, maxScrollTop: 0, gap: 0 };
+    }
+    const maxScrollTop = Math.max(0, sh - ch);
+    const clampedTop = Math.max(0, Math.min(st, maxScrollTop));
+    const gap = Math.max(0, maxScrollTop - clampedTop);
+    return { valid: true, scrollHeight: sh, clientHeight: ch, scrollTop: clampedTop, maxScrollTop, gap };
+  }
+
+  function setFollow(next) {
+    const val = Boolean(next);
+    if (followBottom === val) return;
+    followBottom = val;
+    onFollowChange?.(followBottom);
+  }
+
+  function visible() {
+    if (!view || !isVisible(view)) return false;
+    const m = metrics();
+    return m.valid && m.clientHeight > 0;
+  }
+
+  function applyScrollBottom({ smooth = false } = {}) {
+    if (!view) return false;
+    if (!visible()) {
+      pendingScrollBottom = true;
+      return false;
+    }
+    if (draggingScrollbar || touchActive) return false;
+    pendingScrollBottom = false;
+    const m = metrics();
+    if (smooth && typeof view.scrollTo === 'function' && m.gap > repinGapPx) {
+      smoothToBottom = true;
+      view.scrollTo({ top: m.scrollHeight, behavior: 'smooth' });
+      lastScrollTop = metrics().scrollTop;
+      return true;
+    }
+    smoothToBottom = false;
+    view.scrollTop = m.scrollHeight;
+    lastScrollTop = metrics().scrollTop;
+    return true;
+  }
+
+  function pinToBottom({ smooth = false } = {}) {
+    lastUpIntentAt = 0;
+    lastScrollDirection = 'down';
+    setFollow(true);
+    return applyScrollBottom({ smooth });
+  }
+
+  function syncIfFollowing({ force = false } = {}) {
+    if (!followBottom && !pendingScrollBottom && !force) return false;
+    if (force) {
+      lastUpIntentAt = 0;
+      lastScrollDirection = 'down';
+      setFollow(true);
+    }
+    if (!visible()) {
+      pendingScrollBottom = true;
+      return false;
+    }
+    if (draggingScrollbar || touchActive) return false;
+    const m = metrics();
+    if (!pendingScrollBottom && !force && !smoothToBottom && m.gap <= 0) {
+      lastScrollTop = m.scrollTop;
+      return true;
+    }
+    return applyScrollBottom({ smooth: false });
+  }
+
+  function unpin() {
+    smoothToBottom = false;
+    pendingScrollBottom = false;
+    lastScrollDirection = 'up';
+    lastUpIntentAt = now();
+    setFollow(false);
+    if (visible()) lastScrollTop = metrics().scrollTop;
+  }
+
+  function syncPosition() {
+    if (visible()) lastScrollTop = metrics().scrollTop;
+  }
+
+  function reset() {
+    const changed = !followBottom;
+    followBottom = true;
+    pendingScrollBottom = false;
+    lastScrollTop = 0;
+    lastScrollDirection = 'none';
+    draggingScrollbar = false;
+    touchActive = false;
+    touchLastY = null;
+    lastUpIntentAt = 0;
+    smoothToBottom = false;
+    if (changed) onFollowChange?.(true);
+  }
+
+  function handleUserScrollUpIntent(target) {
+    if (!visible()) return false;
+    const m = metrics();
+    if (m.maxScrollTop <= 1 || m.scrollTop <= 0) return false;
+    if (target && hasScrollableAncestorInDirection(target, view, 'up')) return false;
+    lastUpIntentAt = now();
+    lastScrollDirection = 'up';
+    smoothToBottom = false;
+    pendingScrollBottom = false;
+    setFollow(false);
+    return true;
+  }
+
+  function handleWheel(e) {
+    if (!e || typeof e.deltaY !== 'number') return;
+    if (e.deltaY < 0) {
+      handleUserScrollUpIntent(e.target);
+    } else if (e.deltaY > 0) {
+      lastUpIntentAt = 0;
+      lastScrollDirection = 'down';
+      if (!followBottom && visible()) {
+        const m = metrics();
+        if (m.gap <= repinGapPx && (!e.target || !hasScrollableAncestorInDirection(e.target, view, 'down'))) {
+          setFollow(true);
+          if (m.gap > 0) applyScrollBottom({ smooth: false });
+        }
+      }
+    }
+  }
+
+  function handleTouchStart(e) {
+    touchActive = true;
+    touchLastY = e?.touches?.[0]?.clientY ?? null;
+  }
+
+  function handleTouchMove(e) {
+    const y = e?.touches?.[0]?.clientY;
+    if (typeof y === 'number' && typeof touchLastY === 'number') {
+      const dy = y - touchLastY;
+      if (dy > 3) {
+        handleUserScrollUpIntent(e.target);
+      } else if (dy < -3) {
+        lastUpIntentAt = 0;
+        lastScrollDirection = 'down';
+      }
+    }
+    if (typeof y === 'number') touchLastY = y;
+  }
+
+  function handleTouchEnd() {
+    if (!touchActive) return;
+    touchActive = false;
+    touchLastY = null;
+    if (!visible()) return;
+    const m = metrics();
+    if (followBottom && m.gap > 0) {
+      applyScrollBottom({ smooth: false });
+    } else if (!followBottom && lastScrollDirection === 'down' && m.gap <= repinGapPx) {
+      setFollow(true);
+      if (m.gap > 0) applyScrollBottom({ smooth: false });
+    }
+  }
+
+  function handlePointerDown(e) {
+    if (!e || e.button !== 0 || e.target !== view || !visible()) return;
+    const m = metrics();
+    if (m.maxScrollTop <= 1) return;
+    const rect = typeof view.getBoundingClientRect === 'function' ? view.getBoundingClientRect() : null;
+    if (rect) {
+      const scrollbarWidth = Math.max(0, (Number(view.offsetWidth) || 0) - (Number(view.clientWidth) || 0));
+      const hitRight = e.clientX >= rect.left + Number(view.clientWidth) - (scrollbarWidth === 0 ? 18 : 0);
+      const hitLeft = scrollbarWidth > 0 && e.clientX <= rect.left + scrollbarWidth;
+      if (hitRight || hitLeft) draggingScrollbar = true;
+    } else if (e.onScrollbar) {
+      draggingScrollbar = true;
+    }
+  }
+
+  function handlePointerUp() {
+    if (!draggingScrollbar) return;
+    draggingScrollbar = false;
+    if (!visible()) return;
+    const m = metrics();
+    if (followBottom && m.gap > 0) {
+      applyScrollBottom({ smooth: false });
+    } else if (!followBottom && lastScrollDirection === 'down' && m.gap <= repinGapPx) {
+      setFollow(true);
+      if (m.gap > 0) applyScrollBottom({ smooth: false });
+    }
+  }
+
+  function handleKeyDown(e) {
+    if (!e || !visible()) return;
+    const tag = String(e.target?.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
+    const key = e.key;
+    if (key === 'ArrowUp' || key === 'PageUp' || key === 'Home' || (key === ' ' && e.shiftKey)) {
+      handleUserScrollUpIntent(e.target);
+    } else if (key === 'End') {
+      lastUpIntentAt = 0;
+      lastScrollDirection = 'down';
+      setFollow(true);
+    }
+  }
+
+  function handleScroll() {
+    if (!visible()) return null;
+    const m = metrics();
+    const delta = m.scrollTop - lastScrollTop;
+    const scrollingUp = delta < -0.5;
+    const scrollingDown = delta > 0.5;
+    lastScrollTop = m.scrollTop;
+
+    if (m.maxScrollTop <= 1) {
+      smoothToBottom = false;
+      if (!followBottom && now() - lastUpIntentAt >= upIntentCooldownMs) {
+        setFollow(true);
+      }
+      const info = { ...m, scrollingUp, scrollingDown, followBottom };
+      onScroll?.(info);
+      return info;
+    }
+
+    if (scrollingUp) {
+      lastScrollDirection = 'up';
+      if (m.gap > unpinGapPx) {
+        lastUpIntentAt = now();
+        smoothToBottom = false;
+        pendingScrollBottom = false;
+        setFollow(false);
+      }
+    } else if (scrollingDown) {
+      lastScrollDirection = 'down';
+      lastUpIntentAt = 0;
+      if (m.gap <= repinGapPx) {
+        smoothToBottom = false;
+        setFollow(true);
+      }
+    } else if (!followBottom && m.gap <= 2 && lastScrollDirection !== 'up' && now() - lastUpIntentAt >= upIntentCooldownMs) {
+      smoothToBottom = false;
+      setFollow(true);
+    }
+
+    if (smoothToBottom && m.gap <= 2) {
+      smoothToBottom = false;
+    }
+
+    const info = { ...m, scrollingUp, scrollingDown, followBottom };
+    onScroll?.(info);
+    return info;
+  }
+
+  function handleResize() {
+    if (!visible()) return;
+    if (followBottom || pendingScrollBottom) {
+      syncIfFollowing();
+    } else {
+      const m = metrics();
+      lastScrollTop = m.scrollTop;
+      onScroll?.({ ...m, scrollingUp: false, scrollingDown: false, followBottom });
+    }
+  }
+
+  return {
+    isFollowing: () => followBottom,
+    hasPendingScrollBottom: () => pendingScrollBottom,
+    pinToBottom,
+    syncIfFollowing,
+    unpin,
+    syncPosition,
+    reset,
+    handleScroll,
+    handleWheel,
+    handleTouchStart,
+    handleTouchMove,
+    handleTouchEnd,
+    handlePointerDown,
+    handlePointerUp,
+    handleKeyDown,
+    handleResize,
+  };
+}
+

@@ -1,29 +1,20 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fail } from '../execution/protocol.mjs';
-import { buildEnrichedPath } from './presets.mjs';
+import { buildEnrichedPath, findExecutableOnPath } from './presets.mjs';
 
 const MAX_LOG_LINES = 100;
 const STARTUP_TIMEOUT_MS = 90000;
 
-function findExecutableOnPath(cmd, pathStr, platform = process.platform) {
-  if (!cmd) return null;
-  if (isAbsolute(cmd) || cmd.includes('/') || cmd.includes('\\')) {
-    return existsSync(cmd) ? cmd : null;
-  }
-  const dirs = String(pathStr || '').split(delimiter).filter(Boolean);
-  const exts = platform === 'win32'
-    ? (/\.(?:exe|cmd|bat|com)$/i.test(cmd) ? [''] : ['.exe', '.cmd', '.bat', ''])
-    : [''];
-  for (const dir of dirs) {
-    for (const ext of exts) {
-      const full = join(dir, cmd + ext);
-      if (existsSync(full)) return full;
-    }
-  }
-  return null;
+function prependPathDir(dir, pathStr, platform = process.platform) {
+  if (!dir) return pathStr;
+  const sep = platform === 'win32' ? ';' : ':';
+  const keyOf = p => (platform === 'win32' ? p.toLowerCase() : p);
+  const targetKey = keyOf(dir);
+  const parts = String(pathStr || '').split(sep).filter(p => p && keyOf(p) !== targetKey);
+  return [dir, ...parts].join(sep);
 }
 
 function quoteWinCmdArg(arg) {
@@ -33,40 +24,71 @@ function quoteWinCmdArg(arg) {
   return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
 }
 
-export function resolveStdioSpawn(config, { toolsDir = null, platform = process.platform } = {}) {
-  const basePath = config.env?.PATH ?? config.env?.Path ?? process.env.PATH ?? process.env.Path ?? '';
-  const enrichedPath = buildEnrichedPath(basePath, { toolsDir, platform });
-  const env = {
-    ...process.env,
+export function resolveStdioSpawn(config, { toolsDir = null, platform = process.platform, homeDir = undefined, env: processEnv = process.env } = {}) {
+  const mergedInputEnv = {
+    ...processEnv,
     ...(config.env || {}),
-    PATH: enrichedPath,
-    ...(platform === 'win32' ? { Path: enrichedPath } : {}),
   };
+  const basePath = config.env?.PATH ?? config.env?.Path ?? processEnv.PATH ?? processEnv.Path ?? '';
+  const enrichedPath = buildEnrichedPath(basePath, {
+    toolsDir,
+    platform,
+    ...(homeDir !== undefined ? { homeDir } : {}),
+    env: mergedInputEnv,
+  });
+  const makeEnv = pathStr => ({
+    ...mergedInputEnv,
+    PATH: pathStr,
+    ...(platform === 'win32' ? { Path: pathStr } : {}),
+  });
 
   const cmd = String(config.command || '').trim();
   const args = Array.isArray(config.args) ? config.args.map(String) : [];
   const lower = cmd.toLowerCase();
 
-  // Prefer bundled Node/npx-cli.js directly on Windows (or when system npx/node is absent)
-  // to avoid shell escaping quirks and allow zero-install JS MCP servers.
   const bundledNode = toolsDir ? join(toolsDir, platform === 'win32' ? 'node.exe' : 'node') : null;
   const bundledNpxCli = toolsDir ? join(toolsDir, 'node_modules', 'npm', 'bin', 'npx-cli.js') : null;
   const bundledNpmCli = toolsDir ? join(toolsDir, 'node_modules', 'npm', 'bin', 'npm-cli.js') : null;
+  const hasBundledNode = Boolean(bundledNode && existsSync(bundledNode));
+  const hasBundledNpx = hasBundledNode && Boolean(bundledNpxCli && existsSync(bundledNpxCli));
+  const hasBundledNpm = hasBundledNode && Boolean(bundledNpmCli && existsSync(bundledNpmCli));
 
-  if ((lower === 'npx' || lower === 'npx.cmd') && bundledNode && existsSync(bundledNode) && bundledNpxCli && existsSync(bundledNpxCli)) {
-    return { command: bundledNode, args: [bundledNpxCli, ...args], env, useShell: false };
-  }
-  if ((lower === 'npm' || lower === 'npm.cmd') && bundledNode && existsSync(bundledNode) && bundledNpmCli && existsSync(bundledNpmCli)) {
-    return { command: bundledNode, args: [bundledNpmCli, ...args], env, useShell: false };
+  // On Windows, prefer bundled Node + npx-cli.js directly to avoid cmd.exe escaping quirks
+  // and allow zero-install JS MCP servers.
+  if (platform === 'win32') {
+    if ((lower === 'npx' || lower === 'npx.cmd') && hasBundledNpx) {
+      return { command: bundledNode, args: [bundledNpxCli, ...args], env: makeEnv(prependPathDir(toolsDir, enrichedPath, platform)), useShell: false };
+    }
+    if ((lower === 'npm' || lower === 'npm.cmd') && hasBundledNpm) {
+      return { command: bundledNode, args: [bundledNpmCli, ...args], env: makeEnv(prependPathDir(toolsDir, enrichedPath, platform)), useShell: false };
+    }
   }
 
   const resolved = findExecutableOnPath(cmd, enrichedPath, platform);
+  if (!resolved) {
+    if ((lower === 'npx' || lower === 'npx.cmd') && hasBundledNpx) {
+      return { command: bundledNode, args: [bundledNpxCli, ...args], env: makeEnv(prependPathDir(toolsDir, enrichedPath, platform)), useShell: false };
+    }
+    if ((lower === 'npm' || lower === 'npm.cmd') && hasBundledNpm) {
+      return { command: bundledNode, args: [bundledNpmCli, ...args], env: makeEnv(prependPathDir(toolsDir, enrichedPath, platform)), useShell: false };
+    }
+  }
   if (!resolved && (lower === 'node' || lower === 'node.exe')) {
-    const nodeBin = (bundledNode && existsSync(bundledNode)) ? bundledNode : process.execPath;
-    return { command: nodeBin, args, env, useShell: false };
+    const nodeBin = hasBundledNode ? bundledNode : process.execPath;
+    return { command: nodeBin, args, env: makeEnv(prependPathDir(dirname(nodeBin), enrichedPath, platform)), useShell: false };
   }
 
   const finalCmd = resolved || cmd;
+  // Ensure scripts like nvm's npx (#!/usr/bin/env node) resolve their sibling node binary
+  // instead of an older system /usr/bin/node or bundled node.
+  let finalPath = enrichedPath;
+  if (resolved) {
+    const resolvedDir = dirname(resolved);
+    if (findExecutableOnPath('node', resolvedDir, platform)) {
+      finalPath = prependPathDir(resolvedDir, enrichedPath, platform);
+    }
+  }
+  const env = makeEnv(finalPath);
   if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(finalCmd)) {
     const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe';
     const cmdLine = [quoteWinCmdArg(finalCmd), ...args.map(quoteWinCmdArg)].join(' ');

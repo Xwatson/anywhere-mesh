@@ -15,11 +15,15 @@ import {
   executeMemoryTool,
 } from './memory.mjs';
 import {
+  AUTONOMOUS_INSTRUCTIONS,
+  DEFAULT_AUTONOMOUS_TOOL_BUDGET,
   TurnToolGuard,
   appendCodexWarning,
   boundEventInput,
+  hasAutonomousDoneMarker,
   isMutationTool,
   resolveToolBudget,
+  stripAutonomousDoneMarker,
   summarizeCallArgs,
 } from './tool-budget.mjs';
 import {
@@ -32,12 +36,19 @@ import { sanitizeHostPlaceholderLinks } from './file-links.mjs';
 
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 const DEFAULT_MAX_TURN_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+const DEFAULT_PERSISTENT_IDLE_TIMEOUT_MS = 45 * 60 * 1000;
+const DEFAULT_PERSISTENT_MAX_TURN_TIMEOUT_MS = 8 * 60 * 60 * 1000;
+const DEFAULT_PERSISTENT_TOOL_BUDGET = Object.freeze({
+  maxTotalCalls: 600,
+  maxMutationCalls: 300,
+  maxLocalCalls: 120,
+});
 const IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const DEFAULT_MODELS = {
   models: [
-    { id: 'gpt-5.4', name: 'GPT-5.4', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium', isDefault: true },
-    { id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
-    { id: 'o3', name: 'o3', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+    { id: 'gpt-6.3-astra', name: 'GPT-6.3-Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'], defaultEffort: 'medium', isDefault: true },
+    { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'low' },
+    { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'low' },
   ],
 };
 const SESSION_TOOLS = [
@@ -225,14 +236,25 @@ export function normalizeCodexQuota(raw, acct = null) {
 }
 
 export class CodexTurns {
-  constructor(host, socketPath, cwd, { toolBudget, idleTimeoutMs, maxTurnTimeoutMs } = {}) {
+  constructor(host, socketPath, cwd, { toolBudget, autonomousToolBudget, idleTimeoutMs, maxTurnTimeoutMs, persistentIdleTimeoutMs, persistentMaxTurnTimeoutMs, persistentToolBudget } = {}) {
     this.host = host;
     this.db = host.store;
     this.socketPath = socketPath;
     this.cwd = cwd;
+    const hasCustomToolBudget = Boolean(toolBudget && typeof toolBudget === 'object' && Object.keys(toolBudget).length);
+    const hasCustomIdleTimeout = Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0;
+    const hasCustomMaxTurnTimeout = Number.isFinite(maxTurnTimeoutMs) && maxTurnTimeoutMs > 0;
     this.toolBudget = resolveToolBudget(toolBudget);
-    this.idleTimeoutMs = Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0 ? idleTimeoutMs : DEFAULT_IDLE_TIMEOUT_MS;
-    this.maxTurnTimeoutMs = Number.isFinite(maxTurnTimeoutMs) && maxTurnTimeoutMs > 0 ? maxTurnTimeoutMs : DEFAULT_MAX_TURN_TIMEOUT_MS;
+    this.persistentToolBudget = resolveToolBudget(persistentToolBudget ?? (hasCustomToolBudget ? toolBudget : DEFAULT_PERSISTENT_TOOL_BUDGET));
+    this.autonomousToolBudget = resolveToolBudget(autonomousToolBudget ?? (hasCustomToolBudget ? toolBudget : DEFAULT_AUTONOMOUS_TOOL_BUDGET));
+    this.idleTimeoutMs = hasCustomIdleTimeout ? idleTimeoutMs : DEFAULT_IDLE_TIMEOUT_MS;
+    this.maxTurnTimeoutMs = hasCustomMaxTurnTimeout ? maxTurnTimeoutMs : DEFAULT_MAX_TURN_TIMEOUT_MS;
+    this.persistentIdleTimeoutMs = Number.isFinite(persistentIdleTimeoutMs) && persistentIdleTimeoutMs > 0
+      ? persistentIdleTimeoutMs
+      : (hasCustomIdleTimeout ? this.idleTimeoutMs : Math.max(this.idleTimeoutMs, DEFAULT_PERSISTENT_IDLE_TIMEOUT_MS));
+    this.persistentMaxTurnTimeoutMs = Number.isFinite(persistentMaxTurnTimeoutMs) && persistentMaxTurnTimeoutMs > 0
+      ? persistentMaxTurnTimeoutMs
+      : (hasCustomMaxTurnTimeout ? this.maxTurnTimeoutMs : Math.max(this.maxTurnTimeoutMs, DEFAULT_PERSISTENT_MAX_TURN_TIMEOUT_MS));
     this.active = new Map();
     this.modelCache = null;
     this.modelCacheAt = 0;
@@ -813,17 +835,25 @@ export class CodexTurns {
     const socket = createConnection(this.socketPath);
     const connected = once(socket, 'connect');
     socket.on('error', () => {});
+    const initialOptions = (() => { try { return this.host.session(t.sessionId)?.options ?? {}; } catch { return {}; } })();
+    const isPersistent = initialOptions.effort === 'persistent';
+    const isAutonomous = Boolean(initialOptions.autonomous);
+    const turnIdleTimeoutMs = isPersistent ? this.persistentIdleTimeoutMs : this.idleTimeoutMs;
+    const turnMaxTurnTimeoutMs = isPersistent ? this.persistentMaxTurnTimeoutMs : this.maxTurnTimeoutMs;
+    const turnToolBudget = isPersistent
+      ? this.persistentToolBudget
+      : (isAutonomous ? this.autonomousToolBudget : this.toolBudget);
     const run = {
       socket, ready: Promise.withResolvers(), end: Promise.withResolvers(), queue: Promise.resolve(),
       messages: [], thoughts: [], deltaByItem: new Map(),
       persistedMessageIds: new Set(), persistedThoughtIds: new Set(),
       flushedDeltaPrefix: new Map(), flushedPartialCount: 0, steerSeq: 0,
       timeoutCode: null, usage: null, context: null, model: null, tools: new Set(), pendingQuestionId: null,
-      guard: new TurnToolGuard(this.toolBudget, this.db.listTurnCalls(t.id)),
+      guard: new TurnToolGuard(turnToolBudget, this.db.listTurnCalls(t.id), { autonomous: isAutonomous }),
     };
     run.end.promise.catch(() => {});
     this.active.set(t.id, run);
-    const initialModel = (() => { try { return this.host.session(t.sessionId)?.options?.model ?? null; } catch { return null; } })();
+    const initialModel = initialOptions.model ?? null;
     this.host?.emit?.('turn_start', { turnId: t.id, sessionId: t.sessionId, engine: 'codex', model: initialModel, startedAt });
     const app = new CodexAppServer({
       experimentalApi: true, initializeTimeoutMs: 85000, transport: { input: socket, output: socket },
@@ -863,12 +893,12 @@ export class CodexTurns {
     const resetIdle = () => {
       if (run.pendingQuestionId) return;
       if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => triggerTimeout('CODEX_IDLE_TIMEOUT'), this.idleTimeoutMs);
+      idleTimer = setTimeout(() => triggerTimeout('CODEX_IDLE_TIMEOUT'), turnIdleTimeoutMs);
     };
     run.touch = resetIdle;
     run.pauseIdle = pauseIdle;
     resetIdle();
-    const maxTimer = setTimeout(() => triggerTimeout('CODEX_MAX_TURN_TIMEOUT'), this.maxTurnTimeoutMs);
+    const maxTimer = setTimeout(() => triggerTimeout('CODEX_MAX_TURN_TIMEOUT'), turnMaxTurnTimeoutMs);
     app.onNotification((method, p) => {
       if (p.threadId !== run.threadId || !p.threadId) return;
       resetIdle();
@@ -937,10 +967,11 @@ export class CodexTurns {
       });
       const browserHint = browserInstructions(tools.sandbox);
       const pluginHint = pluginInstructions(tools.sandbox);
+      const autonomousHint = opts.autonomous ? AUTONOMOUS_INSTRUCTIONS : '';
       const common = {
         cwd: this.cwd, sandbox: 'read-only', approvalPolicy: 'never',
         ...(opts.model ? { model: opts.model } : {}),
-        developerInstructions: [deviceInstructions(hasAtts, this.cwd), THINKING_LANGUAGE_INSTRUCTIONS, browserHint, pluginHint, memoryInstructions].filter(Boolean).join('\n\n'),
+        developerInstructions: [deviceInstructions(hasAtts, this.cwd), THINKING_LANGUAGE_INSTRUCTIONS, browserHint, pluginHint, memoryInstructions, autonomousHint].filter(Boolean).join('\n\n'),
         config: { web_search: 'disabled' },
       };
       if (this.turn(t.id).cancelRequested) throw Error('TURN_STOPPED');
@@ -988,11 +1019,28 @@ export class CodexTurns {
         || run.persistedMessageIds.size > 0
         || run.flushedPartialCount > 0;
       if (!hasAnyMessage) throw Error('CODEX_EMPTY_RESPONSE');
+      const turnMessages = run.messages.filter(m => (!run.turnId || m.turnId === run.turnId) && typeof m.text === 'string' && m.text.length);
+      const lastMsg = turnMessages[turnMessages.length - 1] ?? null;
+      const autonomousDone = Boolean(lastMsg && hasAutonomousDoneMarker(lastMsg.text));
+      if (autonomousDone && lastMsg) {
+        lastMsg.text = stripAutonomousDoneMarker(lastMsg.text) || '任务已全部完成。';
+      }
       const durationMs = ended.durationMs ?? (Date.now() - startedAt);
       const usage = run.usage ? { inputTokens: run.usage.inputTokens, outputTokens: run.usage.outputTokens, cachedInputTokens: run.usage.cachedInputTokens } : undefined;
       this.db.tx(() => {
         this.flushLiveOutputInTx(t, run, { includePartial: false, final: true });
-        this.save(t.id, { modelFinished: true, durationMs, usage, ...(run.context ? { context: run.context } : {}), model: run.model });
+        this.save(t.id, {
+          modelFinished: true,
+          durationMs,
+          usage,
+          circuitBroken: Boolean(run.guard?.circuitBroken),
+          budgetExhausted: run.guard?.budgetExhaustedReason ?? null,
+          budgetWarned: Boolean(run.guard?.budgetWarned),
+          hasPendingQuestion: Boolean(run.pendingQuestionId),
+          autonomousDone,
+          ...(run.context ? { context: run.context } : {}),
+          model: run.model,
+        });
         persistedOutput = true;
       });
       outcome = 'succeeded';
@@ -1009,6 +1057,9 @@ export class CodexTurns {
           error: rawErr.slice(0, 280),
           durationMs: Date.now() - startedAt,
           circuitBroken: Boolean(run.guard?.circuitBroken),
+          budgetExhausted: run.guard?.budgetExhaustedReason ?? null,
+          budgetWarned: Boolean(run.guard?.budgetWarned),
+          hasPendingQuestion: Boolean(run.pendingQuestionId),
           ...(usage ? { usage } : {}),
           ...(run.context ? { context: run.context } : {}),
           ...(run.model ? { model: run.model } : {}),
@@ -1220,7 +1271,7 @@ export class CodexTurns {
         ...(latest.context ? { context: latest.context } : {}),
         ...(toolCalls ? { toolCalls } : {}),
       });
-      this.save(t.id, { state, done: true, consumed: true, endedSeq: endRow.seq });
+      this.save(t.id, { state, done: true, consumed: true, endedSeq: endRow.seq, ...(toolCalls ? { toolCalls } : {}) });
       for (const opId of opIds) this.db.deleteRecord('codexResults', opId);
       for (const call of finalCalls) {
         if (call.operationId) this.db.deleteRecord('codexResults', call.operationId);

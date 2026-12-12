@@ -40,7 +40,7 @@ download "https://nodejs.org/dist/v24.21.0/$node_dist.tar.xz" "$node_sha"
 download "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/$easytier" "$easytier_sha"
 npm pack ws@8.22.0 --pack-destination "$stage" --silent
 ditto -x -k "$stage/$electron" "$stage"
-tar -xf "$stage/$node_dist.tar.xz" -C "$stage" "$node_dist/bin/node" "$node_dist/LICENSE"
+tar -xf "$stage/$node_dist.tar.xz" -C "$stage" "$node_dist/bin/node" "$node_dist/LICENSE" "$node_dist/lib/node_modules/npm"
 unzip -q "$stage/$easytier" -d "$stage/easytier"
 
 bundle="$stage/Telra.app"
@@ -69,6 +69,8 @@ iconutil -c icns "$iconset" -o "$resources/Telra.icns"
 
 install -m 755 "$stage/$node_dist/bin/node" "$tools/node"
 install -m 644 "$stage/$node_dist/LICENSE" "$tools/node-LICENSE"
+mkdir -p "$tools/node_modules"
+cp -R "$stage/$node_dist/lib/node_modules/npm" "$tools/node_modules/npm"
 install -m 755 "$(find "$stage/easytier" -type f -name easytier-core)" "$tools/easytier-core"
 
 version=$("$tools/node" -p 'require("./package.json").version')

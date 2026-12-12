@@ -236,13 +236,17 @@ if (single) app.whenReady().then(async () => {
   const toolsDir = (installedWindows || installedLinux || installedMac) ? resolve(process.resourcesPath, 'tools') : null;
   const posixEnv = Object.fromEntries(
     ['PATH', 'HOME', 'USER', 'SHELL', 'LANG', 'LC_ALL', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'TMPDIR',
+      'NVM_DIR', 'FNM_DIR', 'VOLTA_HOME', 'ASDF_DATA_DIR', 'MISE_DATA_DIR', 'NODENV_ROOT',
+      'PNPM_HOME', 'BUN_INSTALL', 'CARGO_HOME', 'UV_TOOL_BIN_DIR', 'N_PREFIX', 'NPM_CONFIG_PREFIX',
+      'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR',
       'ANYWHERE_MESH_DATA_DIR', 'ANYWHERE_MESH_URL', 'ANYWHERE_MESH_CA', 'ANYWHERE_MESH_EASYTIER',
       'ANYWHERE_MESH_NAME', 'ANYWHERE_MESH_USE_PROXY', 'ANYWHERE_MESH_TRANSPORT']
       .filter(k => process.env[k] !== undefined).map(k => [k, process.env[k]])
   );
   const winEnv = Object.fromEntries(
     ['SystemRoot', 'WINDIR', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
-      'PROGRAMFILES', 'PROGRAMFILES(X86)', 'ProgramData', 'TEMP', 'TMP', 'PATH', 'Path', 'PATHEXT', 'ComSpec']
+      'PROGRAMFILES', 'PROGRAMFILES(X86)', 'ProgramData', 'TEMP', 'TMP', 'PATH', 'Path', 'PATHEXT', 'ComSpec',
+      'NVM_SYMLINK', 'VOLTA_HOME', 'CARGO_HOME']
       .filter(k => process.env[k] !== undefined).map(k => [k, process.env[k]])
   );
   const env = windowsDevice ? { ...winEnv, ...(toolsDir ? { ANYWHERE_MESH_TOOLS_DIR: toolsDir } : {}) } :

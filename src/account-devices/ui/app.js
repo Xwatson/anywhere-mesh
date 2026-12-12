@@ -1,4 +1,4 @@
-import { element, formatTokenCount, icon, renderLive, renderThread } from './thread.js';
+import { createTimelineAutoScroll, element, formatTokenCount, icon, renderLive, renderThread } from './thread.js';
 import {
   createSessionCache,
   createSidebarStatusTracker,
@@ -18,7 +18,7 @@ const modes = {
   edit: ['编辑', '允许读取和修改本项目的文件。'],
   execute: ['完全访问', '允许读取、创建和修改本项目的文件，并以当前用户权限在本机运行项目命令。']
 };
-const EFFORT_LABELS = { minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大' };
+const EFFORT_LABELS = { none: '关闭', minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大', ultra: '超高', persistent: '持久' };
 const ENGINE_LABELS = { codex: 'Codex', antigravity: 'Antigravity', mock: '项目助手' };
 const SELECTED_ENGINE_KEY = 'anywhere-selected-engine';
 const CHAT_DEFAULTS_PREF_KEY = 'anywhere-new-chat-defaults';
@@ -171,6 +171,7 @@ async function action(method, p = {}, opts = {}) {
       if ('agent' in p) options.agent = p.agent;
       if ('model' in p) options.model = p.model;
       if ('effort' in p) options.effort = p.effort;
+      if ('autonomous' in p) options.autonomous = p.autonomous;
       body = { options }; httpMethod = 'PATCH'; break;
     }
     case 'history': path = '/api/sessions/' + p.sessionId + '/events?afterSeq=' + p.afterSeq; break;
@@ -245,11 +246,11 @@ let connectState = new Map();
 let localConnectUntil = 0;
 let rows = [], seq = 0, firstSeq = 0, hasOlder = false, loadingOlder = false, epoch, sidebarKey, searchKey, fleetKey, usersKey, usageKey, deviceKey, historyProblem = false, historyDirty = false;
 let historyStatus = 'idle', historySource = 'none', historyErrorText = '', historySyncSlow = false, historySyncPromise = null, historySyncGen = 0, pendingForceHistorySync = false, selectingEvents = false;
-let historyAbort = null, slowLoadTimer = null, cacheSaveTimer = null, prunedSessionsKey = null, pendingScrollBottom = false, lastTimelineScrollTop = 0;
+let historyAbort = null, slowLoadTimer = null, cacheSaveTimer = null, prunedSessionsKey = null, pendingScrollBottom = false;
 let remoteToastTimer = null, remoteToastHideTimer = null, remoteToastShownFor = null;
 let fleet = [], adminUsers = [], adminTab = 'users', resetTargetUser = null, consent, projectSource, restoring = false, reviewWorkspaceId = null;
 let adminUsage = null, usageRange = '7d', usageLoading = false, usageReqSeq = 0;
-let pendingAgent = null, pendingModel = null, pendingEffort = null;
+let pendingAgent = null, pendingModel = null, pendingEffort = null, pendingAutonomous = false;
 let quotaData = null, quotaLoading = false, quotaError = '', quotaAutoLoaded = false;
 let projectMemoryToken = 0, userMemoryToken = 0;
 const liveContextBySession = new Map();
@@ -873,6 +874,7 @@ function resetPendingSelection() {
   pendingAgent = next.agent;
   pendingModel = next.model;
   pendingEffort = next.effort;
+  pendingAutonomous = false;
 }
 function activeEngine() {
   const list = availableEngines();
@@ -1030,6 +1032,7 @@ function applyEventPage(page, target) {
   renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId: target.id, isWeb: !native });
   hydrateDeferredMedia($('live'));
   renderQueuedMessages();
+  if (timelineScroller.isFollowing()) scrollTimelineToBottom();
   historyProblem = false;
   const turnEnded = Boolean(page.events?.some(r => r.event?.type === 'turn_end'));
   if (turnEnded && tab === 'chat' && selected === target.id && state?.user?.id != null) {
@@ -1273,24 +1276,29 @@ function applyStreamMessage(msg) {
     const d = msg.payload.delta;
     if (!d) return;
     const view = $('timeline');
-    const pinned = view.scrollHeight - view.clientHeight - view.scrollTop < 72;
+    const following = timelineScroller.isFollowing();
+    let contentUpdated = false;
     if (d.kind === 'live_reset') {
       live.text = '';
       live.thinking = '';
       renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId: target.id, isWeb: !native });
+      contentUpdated = true;
     } else if (d.kind === 'text' && typeof d.text === 'string') {
       live.text += d.text;
       renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId: target.id, isWeb: !native });
       hydrateDeferredMedia($('live'));
-      if (!pinned) updateScrollBottomBtn({ hasNew: true });
+      contentUpdated = true;
+      if (!following) updateScrollBottomBtn({ hasNew: true });
     } else if (d.kind === 'thinking' && typeof d.text === 'string') {
       live.thinking += d.text;
       renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId: target.id, isWeb: !native });
+      contentUpdated = true;
+      if (!following) updateScrollBottomBtn({ hasNew: true });
     } else if (d.kind === 'tool_output' && d.id && typeof d.text === 'string') {
       const prev = live.toolOutput.get(d.id) ?? '';
       live.toolOutput.set(d.id, (prev + d.text).slice(-12000));
       const pre = $('events').querySelector(`details.tool-step[data-call="${CSS.escape(d.id)}"] pre`);
-      if (pre) pre.textContent = live.toolOutput.get(d.id);
+      if (pre) { pre.textContent = live.toolOutput.get(d.id); contentUpdated = true; }
     } else if (d.kind === 'context' && typeof d.used === 'number' && Number.isFinite(d.used)) {
       const prev = liveContextBySession.get(target.id);
       liveContextBySession.set(target.id, {
@@ -1303,7 +1311,7 @@ function applyStreamMessage(msg) {
       });
       renderContextMeter();
     }
-    if (pinned) view.scrollTop = view.scrollHeight;
+    if (contentUpdated && timelineScroller.isFollowing()) scrollTimelineToBottom(view);
   }
 }
 if (native?.onEvent) native.onEvent(applyStreamMessage);
@@ -1332,24 +1340,55 @@ function clearSlowLoadTimer() {
 function isTimelineVisible(view = $('timeline')) {
   return Boolean(view && !view.hidden && !$('chat').hidden && !$('app').hidden);
 }
-function isTimelinePinned(view = $('timeline')) {
-  return view.scrollHeight - view.clientHeight - view.scrollTop < 72;
-}
-function scrollTimelineToBottom(view = $('timeline')) {
-  if (!isTimelineVisible(view)) {
-    pendingScrollBottom = true;
-    return;
+const timelineScroller = createTimelineAutoScroll($('timeline'), {
+  isVisible: isTimelineVisible,
+  onFollowChange: () => updateScrollBottomBtn(),
+  onScroll: info => {
+    hideLinkHover();
+    hideLinkMenu();
+    updateScrollBottomBtn();
+    if (info.scrollingUp && info.scrollTop <= 72 && hasOlder && !loadingOlder && online && tab === 'chat') {
+      void loadOlderHistory();
+    }
+  },
+});
+{
+  const view = $('timeline');
+  view.addEventListener('scroll', () => timelineScroller.handleScroll(), { passive: true });
+  view.addEventListener('wheel', e => {
+    timelineScroller.handleWheel(e);
+    if (e.deltaY < 0 && view.scrollTop <= 16 && hasOlder && !loadingOlder && online && tab === 'chat') {
+      void loadOlderHistory();
+    }
+  }, { passive: true });
+  view.addEventListener('pointerdown', e => timelineScroller.handlePointerDown(e), { passive: true });
+  window.addEventListener('pointerup', () => timelineScroller.handlePointerUp(), { passive: true });
+  window.addEventListener('pointercancel', () => timelineScroller.handlePointerUp(), { passive: true });
+  view.addEventListener('touchstart', e => timelineScroller.handleTouchStart(e), { passive: true });
+  view.addEventListener('touchmove', e => timelineScroller.handleTouchMove(e), { passive: true });
+  view.addEventListener('touchend', () => timelineScroller.handleTouchEnd(), { passive: true });
+  view.addEventListener('touchcancel', () => timelineScroller.handleTouchEnd(), { passive: true });
+  view.addEventListener('keydown', e => timelineScroller.handleKeyDown(e));
+  if (typeof ResizeObserver === 'function') {
+    const timelineResizeObserver = new ResizeObserver(() => timelineScroller.handleResize());
+    timelineResizeObserver.observe(view);
+    if (view.firstElementChild) timelineResizeObserver.observe(view.firstElementChild);
   }
-  pendingScrollBottom = false;
-  view.scrollTop = view.scrollHeight;
-  lastTimelineScrollTop = view.scrollTop;
+}
+function isTimelinePinned() {
+  return timelineScroller.isFollowing();
+}
+function scrollTimelineToBottom(view = $('timeline'), { pin = false, smooth = false } = {}) {
+  if (pin) timelineScroller.pinToBottom({ smooth });
+  else timelineScroller.syncIfFollowing();
+  pendingScrollBottom = timelineScroller.hasPendingScrollBottom();
+  if (view === $('timeline')) updateScrollBottomBtn();
 }
 function updateHistoryUI() {
   const s = thread();
   const inThread = Boolean(s && tab === 'chat');
   const hasRows = rows.length > 0;
   const view = $('timeline');
-  const visibleView = isTimelineVisible(view);
   const showLoading = inThread && historyStatus === 'loading' && !hasRows;
   const showError = inThread && historyStatus === 'error' && !hasRows;
   const showEmpty = inThread && historyStatus === 'ready' && !hasRows && !s?.activeTurn && !live.text && !live.thinking;
@@ -1361,8 +1400,6 @@ function updateHistoryUI() {
     $('retry-history').disabled = !online;
   }
   const syncBar = $('history-sync');
-  const wasSyncHidden = syncBar.hidden;
-  const wasPinned = visibleView && isTimelinePinned(view);
   const showSyncing = inThread && hasRows && historyStatus === 'syncing';
   const showSyncWarn = inThread && hasRows && !showSyncing && (historyProblem || !online);
   const hasNewerOnServer = Boolean(s && Number.isSafeInteger(s.lastSeq) && s.lastSeq > seq);
@@ -1383,7 +1420,7 @@ function updateHistoryUI() {
           : '暂时无法同步最新记录';
     $('history-sync-retry').hidden = !showSyncWarn || !online;
   }
-  if (inThread && (pendingScrollBottom || (visibleView && wasSyncHidden && !syncBar.hidden && wasPinned))) {
+  if (inThread && (pendingScrollBottom || timelineScroller.isFollowing() || timelineScroller.hasPendingScrollBottom())) {
     scrollTimelineToBottom(view);
   }
   updateOlderUI();
@@ -1427,7 +1464,8 @@ function resetHistory() {
   rows = []; seq = 0; firstSeq = 0; hasOlder = false; loadingOlder = false; epoch = null;
   historyProblem = historyDirty = false;
   historyStatus = 'idle'; historySource = 'none'; historyErrorText = ''; historySyncSlow = false;
-  pendingScrollBottom = false; lastTimelineScrollTop = 0;
+  timelineScroller.reset();
+  pendingScrollBottom = false;
   $('history-loading-text').textContent = '正在加载会话记录…';
   $('events').replaceChildren();
   updateHistoryUI();
@@ -1631,7 +1669,7 @@ async function steerQueuedItem(sessionId, queueId) {
         renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId, isWeb: !native });
       }
       applyDirectUserEvent(sessionId, res.userEvent);
-      $('timeline').scrollTop = $('timeline').scrollHeight;
+      scrollTimelineToBottom($('timeline'), { pin: true });
     }
     render();
     ensureStream({ immediate: true });
@@ -1880,6 +1918,18 @@ function hydrateDeferredMedia(root) {
     const attId = img.dataset.attId || '';
     const wsImgPath = img.dataset.wsImgPath || '';
     if (!sid || (kind === 'attachment' && !attId) || (kind === 'workspace' && !wsImgPath)) continue;
+    const cacheKey = kind === 'attachment' ? `att:${sid}:${attId}` : `ws:${sid}:${wsImgPath}`;
+    const cached = deferredMediaCache.get(cacheKey);
+    if (cached?.url) {
+      img.src = cached.url;
+      const btn = img.closest('button');
+      if (btn) {
+        btn.dataset.previewUrl = cached.url;
+        if (cached.mime) btn.dataset.previewMime = cached.mime;
+        if (cached.size && !Number(btn.dataset.previewSize || 0)) btn.dataset.previewSize = String(cached.size);
+      }
+      continue;
+    }
     img.dataset.mediaLoading = '1';
     const btn = img.closest('button');
     btn?.classList?.add('is-loading');
@@ -1892,6 +1942,7 @@ function hydrateDeferredMedia(root) {
         if (entry.mime) btn.dataset.previewMime = entry.mime;
         if (entry.size && !Number(btn.dataset.previewSize || 0)) btn.dataset.previewSize = String(entry.size);
       }
+      if (timelineScroller.isFollowing()) scrollTimelineToBottom();
     }).catch(() => {
       img.dataset.mediaLoading = '0';
       btn?.classList?.remove('is-loading');
@@ -2056,7 +2107,7 @@ function updateScrollBottomBtn({ hasNew = false } = {}) {
     return;
   }
   const gap = view.scrollHeight - view.clientHeight - view.scrollTop;
-  const show = gap > 160;
+  const show = !timelineScroller.isFollowing() && gap > 160;
   btn.hidden = !show;
   if (!show) {
     btn.classList.remove('has-new');
@@ -3244,6 +3295,19 @@ function renderModelControls() {
   $('engine-select').disabled = locked;
   $('model-select').disabled = locked;
   $('effort-select').disabled = locked;
+  const autoBtn = $('autonomous-toggle');
+  if (autoBtn) {
+    const autoOn = Boolean(s ? s.options?.autonomous : pendingAutonomous);
+    autoBtn.hidden = !hasEngines;
+    autoBtn.disabled = busy || !online;
+    autoBtn.classList.toggle('active', autoOn);
+    autoBtn.setAttribute('aria-pressed', autoOn ? 'true' : 'false');
+    const autoLabel = $('autonomous-toggle-label');
+    if (autoLabel) autoLabel.textContent = autoOn ? '无人值守中' : '无人值守';
+    autoBtn.title = autoOn
+      ? '无人值守已开启：工具上限或超时后自动压缩上下文并续跑（遇连续失败或需人工确认时自动暂停）；点击可随时关闭'
+      : '开启无人值守：工具上限或超时后自动压缩上下文并续跑（遇连续失败或需人工确认时自动暂停）';
+  }
   const prefBtn = $('default-model-btn');
   if (prefBtn) {
     prefBtn.hidden = !isNew || !hasEngines;
@@ -3304,7 +3368,11 @@ function renderDefaultModelSummary() {
 const CTX_RING_CIRCUMFERENCE = 2 * Math.PI * 8.5;
 function defaultContextWindow(eng, model) {
   if (eng === 'antigravity') return /claude/i.test(model || '') ? 200000 : 1048576;
-  if (eng === 'codex') return 200000;
+  if (eng === 'codex') {
+    if (/^gpt-6\.2-sol\b/i.test(model || '')) return 500000;
+    if (/^gpt-6\./i.test(model || '')) return 272000;
+    return 200000;
+  }
   return null;
 }
 function resolveSessionContext(s) {
@@ -3735,7 +3803,7 @@ function render() {
   ensureStream();
 }
 
-function drawHistory(next, fromStart = false, { force = false } = {}) {
+function drawHistory(next, fromStart = false, { force = false, scrollToBottom = false } = {}) {
   const selection = document.getSelection(), events = $('events'), view = $('timeline');
   const hasEventsSelection = Boolean(selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(events));
   if (!force && native && (selectingEvents || (document.activeElement !== $('draft') && hasEventsSelection))) return false;
@@ -3755,7 +3823,8 @@ function drawHistory(next, fromStart = false, { force = false } = {}) {
       };
     }
   }
-  const pinned = force || fromStart || pendingScrollBottom || (isTimelineVisible(view) && isTimelinePinned(view));
+  const shouldPin = fromStart || scrollToBottom;
+  const shouldFollow = shouldPin || timelineScroller.isFollowing() || timelineScroller.hasPendingScrollBottom() || pendingScrollBottom;
   renderThread(events, next, {
     sessionId: selected,
     isWeb: !native,
@@ -3776,9 +3845,10 @@ function drawHistory(next, fromStart = false, { force = false } = {}) {
       }
     }
   }
-  if (pinned) scrollTimelineToBottom(view);
   hydrateDeferredMedia(events);
-  updateScrollBottomBtn({ hasNew: !pinned && !fromStart && !force });
+  if (shouldPin) scrollTimelineToBottom(view, { pin: true });
+  else if (shouldFollow) scrollTimelineToBottom(view);
+  updateScrollBottomBtn({ hasNew: !shouldFollow });
   return true;
 }
 $('events').addEventListener('pointerdown', () => { selectingEvents = true; });
@@ -4046,6 +4116,7 @@ async function loadOlderHistory() {
       const view = $('timeline');
       const prevHeight = view.scrollHeight;
       const prevTop = view.scrollTop;
+      timelineScroller.unpin();
       rows = merged.state.events;
       firstSeq = merged.state.firstSeq;
       seq = merged.state.throughSeq;
@@ -4053,6 +4124,7 @@ async function loadOlderHistory() {
       renderThread($('events'), effectiveRows(target.id, rows), { sessionId: selected, isWeb: !native, liveToolOutput: live.toolOutput, hasActiveTurn: Boolean(thread()?.activeTurn), questionDrafts, questionMeta, workspaceRoot: currentWorkspaceRoot() });
       hydrateDeferredMedia($('events'));
       view.scrollTop = prevTop + (view.scrollHeight - prevHeight);
+      timelineScroller.syncPosition();
       updateScrollBottomBtn();
       persistCurrentSession(target);
     } else {
@@ -4947,7 +5019,7 @@ async function deliverOptimisticItem(sessionId, optItem, isQueuedTarget) {
     }
     if (selected === sessionId) {
       render();
-      $('timeline').scrollTop = $('timeline').scrollHeight;
+      if (timelineScroller.isFollowing()) scrollTimelineToBottom();
     } else {
       sidebar();
     }
@@ -5045,6 +5117,7 @@ async function sendMessage(requestedMode = null) {
     if (resolvedAgent) options.agent = resolvedAgent;
     if (pendingModel) options.model = pendingModel;
     if (pendingEffort) options.effort = pendingEffort;
+    if (pendingAutonomous) options.autonomous = true;
     controls();
     try {
       const createPromise = newSessionCreatePromise || (newSessionCreatePromise = action('create', {
@@ -5126,7 +5199,7 @@ async function sendMessage(requestedMode = null) {
   }
   renderOptimisticView(sessionId);
   if (selected === sessionId) {
-    $('timeline').scrollTop = $('timeline').scrollHeight;
+    scrollTimelineToBottom($('timeline'), { pin: true });
   }
   void enqueueSessionSend(sessionId, () => deliverOptimisticItem(sessionId, optItem, isQueuedTarget));
 }
@@ -5424,19 +5497,6 @@ $('apply').onclick = () => perform(saveProject);
 $('load-older').onclick = () => void loadOlderHistory();
 $('retry-history').onclick = () => void syncHistory({ forceCheck: true, manualRetry: true });
 $('history-sync-retry').onclick = () => void syncHistory({ forceCheck: true, manualRetry: true });
-$('timeline').addEventListener('scroll', () => {
-  const view = $('timeline');
-  const scrollingUp = view.scrollTop < lastTimelineScrollTop;
-  lastTimelineScrollTop = view.scrollTop;
-  if (scrollingUp && view.scrollTop <= 72 && hasOlder && !loadingOlder && online && tab === 'chat') {
-    void loadOlderHistory();
-  }
-}, { passive: true });
-$('timeline').addEventListener('wheel', e => {
-  if (e.deltaY < 0 && $('timeline').scrollTop <= 16 && hasOlder && !loadingOlder && online && tab === 'chat') {
-    void loadOlderHistory();
-  }
-}, { passive: true });
 
 $('session-title').addEventListener('dblclick', e => {
   const s = thread();
@@ -5551,6 +5611,20 @@ $('effort-select').onchange = () => {
     notify(); renderModelControls(); renderDefaultModelSummary(); controls();
   }
 };
+if ($('autonomous-toggle')) {
+  $('autonomous-toggle').onclick = () => {
+    if (selected) {
+      const s = thread();
+      const nextVal = !Boolean(s?.options?.autonomous);
+      void perform(async () => {
+        await action('setSessionOptions', { sessionId: selected, autonomous: nextVal });
+      });
+    } else {
+      pendingAutonomous = !pendingAutonomous;
+      notify(); renderModelControls(); controls();
+    }
+  };
+}
 $('ctx-meter-btn').onclick = e => {
   e.stopPropagation();
   if (ctxPopoverOpen && ctxPopoverPinned) closeCtxPopover(true);
@@ -5847,7 +5921,7 @@ async function sendQuickContinue(promptText) {
     }
   }
   if (sent?.userEvent) applyDirectUserEvent(s.id, sent.userEvent);
-  $('timeline').scrollTop = $('timeline').scrollHeight;
+  scrollTimelineToBottom($('timeline'), { pin: true });
 }
 function getQuestionDraft(questionId) {
   let draft = questionDrafts.get(questionId);
@@ -5960,7 +6034,7 @@ async function submitQuestionCard(card, { skipped = false } = {}) {
       }
       render();
     }
-    $('timeline').scrollTop = $('timeline').scrollHeight;
+    scrollTimelineToBottom($('timeline'), { pin: true });
     void syncHistory({ forceCheck: true });
     void refresh();
   } catch (err) {
@@ -6200,6 +6274,9 @@ for (const area of [$('events'), $('live')]) {
   area.addEventListener('pointerover', handleRichPointerOver);
   area.addEventListener('pointerout', handleRichPointerOut);
   area.addEventListener('contextmenu', handleRichContextMenu);
+  area.addEventListener('load', e => {
+    if (e.target?.tagName === 'IMG' && timelineScroller.isFollowing()) scrollTimelineToBottom();
+  }, true);
   area.addEventListener('error', e => {
     if (e.target?.matches?.('img.md-inline-img, img.media-gallery-img, img.msg-att-img')) {
       e.target.closest('.md-img-card, .media-gallery-btn, .msg-att-img-btn')?.classList?.add('img-failed');
@@ -6233,11 +6310,10 @@ $('events').addEventListener('keydown', e => {
   const submitBtn = card?.querySelector('.q-submit-btn');
   if (card && submitBtn && !submitBtn.disabled) void submitQuestionCard(card, { skipped: false });
 });
-$('timeline').addEventListener('scroll', () => { hideLinkHover(); hideLinkMenu(); updateScrollBottomBtn(); }, { passive: true });
 $('scroll-bottom-btn').onclick = () => {
-  const view = $('timeline');
-  view.scrollTo({ top: view.scrollHeight, behavior: 'smooth' });
+  scrollTimelineToBottom($('timeline'), { pin: true, smooth: true });
   $('scroll-bottom-btn').classList.remove('has-new');
+  updateScrollBottomBtn();
 };
 document.addEventListener('pointerdown', e => {
   if (!$('link-context-menu').hidden && !e.target.closest('#link-context-menu')) hideLinkMenu();

@@ -44,15 +44,18 @@ export async function startServer(config) {
       const host = new SessionHost({
         stateDir, accountId: String(id), requireDeviceBinding: true, workspaces: [],
         mcpPath: config.mcpPath, launchLimiter, workspaceLocks,
+        ...(config.autoResume !== undefined ? { autoResume: config.autoResume } : {}),
       });
       if (CodexTurns) host.codex = new CodexTurns(host, config.codexSocket, config.codexCwd, {
         toolBudget: config.toolBudget,
+        autonomousToolBudget: config.autonomousToolBudget,
       });
       if (AntigravityTurns) host.antigravity = new AntigravityTurns(host, config.antigravitySocket, config.antigravityCwd, {
         bridgePath: config.antigravityMcpBridge,
         nodePath: config.nodePath,
         mcpDir: config.antigravityMcpDir,
         toolBudget: config.toolBudget,
+        autonomousToolBudget: config.autonomousToolBudget,
       });
       host.on('turn_start', info => usageStats.recordTurnStart(id, info));
       host.on('turn_end', info => {

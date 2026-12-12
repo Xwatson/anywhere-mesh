@@ -16,6 +16,36 @@ export const DEFAULT_TOOL_BUDGET = Object.freeze({
   maxConsecutiveIdenticalFailures: 3,
 });
 
+export const DEFAULT_AUTONOMOUS_TOOL_BUDGET = Object.freeze({
+  maxTotalCalls: 500,
+  maxMutationCalls: 250,
+  maxLocalCalls: 120,
+  warnRemainingTotal: 25,
+  warnRemainingMutations: 20,
+  maxConsecutiveFailures: 10,
+  maxConsecutiveIdentical: 5,
+  maxConsecutiveIdenticalFailures: 3,
+});
+
+export const AUTONOMOUS_DONE_MARKER = '[AUTONOMOUS_DONE]';
+const AUTONOMOUS_DONE_TAIL_RE = /(?:^|\r?\n)[ \t]*\[\s*AUTONOMOUS_DONE\s*\][ \t]*(?:\r?\n[ \t]*)*$/i;
+
+export const AUTONOMOUS_INSTRUCTIONS =
+  'Autonomous mode is ENABLED for this session. Work continuously across multi-step plans without pausing to ask routine confirmation between phases. ' +
+  'Keep progress durable on disk (e.g. progress doc and/or git commits per verified milestone). ' +
+  'When approaching the per-turn tool budget, wrap up the current milestone cleanly and summarize remaining tasks — the host will automatically start a fresh continuation turn with a reset tool budget (and auto-compact context when needed). ' +
+  `Only stop early if you hit a genuine blocker requiring user input, or when the entire requested goal is completely finished and verified, in which case end your final message on its own last line with ${AUTONOMOUS_DONE_MARKER}.`;
+
+export function hasAutonomousDoneMarker(text) {
+  if (typeof text !== 'string' || !text.trim()) return false;
+  return AUTONOMOUS_DONE_TAIL_RE.test(text);
+}
+
+export function stripAutonomousDoneMarker(text) {
+  if (typeof text !== 'string') return '';
+  return text.replace(AUTONOMOUS_DONE_TAIL_RE, '').trimEnd();
+}
+
 function parseIntInRange(value, min, max) {
   if (value === undefined || value === null || value === '') return undefined;
   const n = Number(value);
@@ -156,8 +186,9 @@ export function boundEventInput(args, maxBytes = 16384) {
 }
 
 export class TurnToolGuard {
-  constructor(policyOrOverrides = {}, initialCalls = []) {
+  constructor(policyOrOverrides = {}, initialCalls = [], { autonomous = false } = {}) {
     this.policy = resolveToolBudget(policyOrOverrides);
+    this.autonomous = Boolean(autonomous);
     this.readOnlyTools = new Set();
     this.workspaceTotal = 0;
     this.workspaceMutations = 0;
@@ -167,6 +198,8 @@ export class TurnToolGuard {
     this.consecutiveIdentical = 0;
     this.consecutiveIdenticalFailures = 0;
     this.circuitBroken = false;
+    this.budgetExhaustedReason = null;
+    this.budgetWarned = false;
     this.emittedNotices = new Set();
 
     for (const call of initialCalls ?? []) {
@@ -196,11 +229,14 @@ export class TurnToolGuard {
 
   checkLocal() {
     if (this.localTotal >= this.policy.maxLocalCalls) {
+      if (!this.budgetExhaustedReason) this.budgetExhaustedReason = 'local_tool_limit';
       return {
         allowed: false,
         code: 'local_tool_limit',
         terminal: false,
-        modelMessage: `Local tool call limit reached for this turn (${this.localTotal}/${this.policy.maxLocalCalls}). Summarize your findings and let the user continue in the next turn if more attachment or memory lookups are needed.`,
+        modelMessage: this.autonomous
+          ? `Local tool call limit reached for this turn (${this.localTotal}/${this.policy.maxLocalCalls}). Autonomous mode is enabled: summarize current progress and remaining steps cleanly so the host can start the next continuation turn automatically.`
+          : `Local tool call limit reached for this turn (${this.localTotal}/${this.policy.maxLocalCalls}). Summarize your findings and let the user continue in the next turn if more attachment or memory lookups are needed.`,
         notice: {
           code: 'local_tool_limit',
           level: 'warn',
@@ -228,11 +264,14 @@ export class TurnToolGuard {
       };
     }
     if (this.workspaceTotal >= this.policy.maxTotalCalls) {
+      this.budgetExhaustedReason = 'tool_limit';
       return {
         allowed: false,
         code: 'tool_limit',
         terminal: true,
-        modelMessage: `Workspace tool budget reached for this turn (${this.workspaceTotal}/${this.policy.maxTotalCalls}). Do not call more workspace tools; summarize what is completed, what remains, and invite the user to continue.`,
+        modelMessage: this.autonomous
+          ? `Workspace tool budget reached for this turn (${this.workspaceTotal}/${this.policy.maxTotalCalls}). Autonomous mode is enabled: do not call more workspace tools; summarize completed milestones and remaining tasks — the host will automatically launch a continuation turn with a fresh budget. (Only output ${AUTONOMOUS_DONE_MARKER} if the entire goal is already 100% finished.)`
+          : `Workspace tool budget reached for this turn (${this.workspaceTotal}/${this.policy.maxTotalCalls}). Do not call more workspace tools; summarize what is completed, what remains, and invite the user to continue.`,
         notice: {
           code: 'tool_limit',
           level: 'warn',
@@ -243,12 +282,15 @@ export class TurnToolGuard {
       };
     }
     if (this.isToolMutating(effectiveTool) && this.workspaceMutations >= this.policy.maxMutationCalls) {
+      if (this.budgetExhaustedReason !== 'tool_limit') this.budgetExhaustedReason = 'mutation_limit';
       const remainingReads = Math.max(0, this.policy.maxTotalCalls - this.workspaceTotal);
       return {
         allowed: false,
         code: 'mutation_limit',
         terminal: false,
-        modelMessage: `Write/execute tool budget reached for this turn (${this.workspaceMutations}/${this.policy.maxMutationCalls}).${remainingReads > 0 ? ` Read-only inspection tools remain available (${remainingReads} total calls left) so you can verify status before wrapping up.` : ''} Summarize completed edits and remaining work so the user can continue.`,
+        modelMessage: this.autonomous
+          ? `Write/execute tool budget reached for this turn (${this.workspaceMutations}/${this.policy.maxMutationCalls}).${remainingReads > 0 ? ` Read-only inspection tools remain available (${remainingReads} total calls left) so you can verify status before handing off.` : ''} Autonomous mode is enabled: summarize completed edits and remaining work — the host will automatically start the next turn with a fresh budget.`
+          : `Write/execute tool budget reached for this turn (${this.workspaceMutations}/${this.policy.maxMutationCalls}).${remainingReads > 0 ? ` Read-only inspection tools remain available (${remainingReads} total calls left) so you can verify status before wrapping up.` : ''} Summarize completed edits and remaining work so the user can continue.`,
         notice: {
           code: 'mutation_limit',
           level: 'warn',
@@ -326,16 +368,30 @@ export class TurnToolGuard {
       return `[Telra Notice] Consecutive tool failure limit reached (${this.consecutiveFailures}/${this.policy.maxConsecutiveFailures}). Further workspace calls will be blocked in this turn; summarize the blocker and next steps for the user.`;
     }
     if (remTotal === 0) {
-      return `[Telra Notice] Workspace tool budget exhausted for this turn (${this.workspaceTotal}/${this.policy.maxTotalCalls}). Do not call more workspace tools; summarize your progress and remaining work so the user can continue.`;
+      this.budgetWarned = true;
+      this.budgetExhaustedReason = 'tool_limit';
+      return this.autonomous
+        ? `[Telra Notice] Workspace tool budget exhausted for this turn (${this.workspaceTotal}/${this.policy.maxTotalCalls}). Autonomous mode is enabled: do not call more workspace tools; summarize your progress and remaining work cleanly and the host will automatically start the next continuation turn. (Only end with ${AUTONOMOUS_DONE_MARKER} if the entire goal is completely finished.)`
+        : `[Telra Notice] Workspace tool budget exhausted for this turn (${this.workspaceTotal}/${this.policy.maxTotalCalls}). Do not call more workspace tools; summarize your progress and remaining work so the user can continue.`;
     }
     if (this.policy.warnRemainingTotal > 0 && remTotal <= this.policy.warnRemainingTotal) {
-      return `[Telra Budget] ${remTotal} workspace tool call${remTotal === 1 ? '' : 's'} remaining in this turn (${this.workspaceTotal}/${this.policy.maxTotalCalls}; write/run left: ${remMut}). Prioritize verification and wrap up cleanly.`;
+      this.budgetWarned = true;
+      return this.autonomous
+        ? `[Telra Budget] ${remTotal} workspace tool call${remTotal === 1 ? '' : 's'} remaining in this turn (${this.workspaceTotal}/${this.policy.maxTotalCalls}; write/run left: ${remMut}). Autonomous mode is enabled: finish the current safe checkpoint, persist progress, and wrap up cleanly so the host can automatically continue in a fresh turn.`
+        : `[Telra Budget] ${remTotal} workspace tool call${remTotal === 1 ? '' : 's'} remaining in this turn (${this.workspaceTotal}/${this.policy.maxTotalCalls}; write/run left: ${remMut}). Prioritize verification and wrap up cleanly.`;
     }
     if (this.isToolMutating(effectiveTool) && remMut === 0) {
-      return `[Telra Notice] Write/execute tool budget exhausted for this turn (${this.workspaceMutations}/${this.policy.maxMutationCalls}). Read-only tools remain available (${remTotal} total left) for verification; summarize your changes so the user can continue.`;
+      this.budgetWarned = true;
+      if (this.budgetExhaustedReason !== 'tool_limit') this.budgetExhaustedReason = 'mutation_limit';
+      return this.autonomous
+        ? `[Telra Notice] Write/execute tool budget exhausted for this turn (${this.workspaceMutations}/${this.policy.maxMutationCalls}). Read-only tools remain available (${remTotal} total left) for verification. Autonomous mode is enabled: summarize completed work and remaining steps so the host can automatically continue in the next turn.`
+        : `[Telra Notice] Write/execute tool budget exhausted for this turn (${this.workspaceMutations}/${this.policy.maxMutationCalls}). Read-only tools remain available (${remTotal} total left) for verification; summarize your changes so the user can continue.`;
     }
     if (this.isToolMutating(effectiveTool) && this.policy.warnRemainingMutations > 0 && remMut <= this.policy.warnRemainingMutations) {
-      return `[Telra Budget] ${remMut} write/execute call${remMut === 1 ? '' : 's'} remaining in this turn (${this.workspaceMutations}/${this.policy.maxMutationCalls}; total left: ${remTotal}). Finish current edits and verify cleanly.`;
+      this.budgetWarned = true;
+      return this.autonomous
+        ? `[Telra Budget] ${remMut} write/execute call${remMut === 1 ? '' : 's'} remaining in this turn (${this.workspaceMutations}/${this.policy.maxMutationCalls}; total left: ${remTotal}). Autonomous mode is enabled: finish current edits cleanly so the host can automatically continue in the next turn.`
+        : `[Telra Budget] ${remMut} write/execute call${remMut === 1 ? '' : 's'} remaining in this turn (${this.workspaceMutations}/${this.policy.maxMutationCalls}; total left: ${remTotal}). Finish current edits and verify cleanly.`;
     }
     const failWarnAt = Math.max(3, this.policy.maxConsecutiveFailures - 2);
     if (this.policy.maxConsecutiveFailures >= 4 && this.consecutiveFailures >= failWarnAt) {
@@ -352,6 +408,8 @@ export class TurnToolGuard {
       local: this.localTotal,
       consecutiveFailures: this.consecutiveFailures,
       circuitBroken: this.circuitBroken,
+      budgetExhaustedReason: this.budgetExhaustedReason,
+      budgetWarned: this.budgetWarned,
     };
   }
 }

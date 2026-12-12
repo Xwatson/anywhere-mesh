@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import vm from 'node:vm';
 import { SessionStore } from '../../session-host/store.mjs';
-import { fmtDuration, formatTokenCount, formatTurnEndFullTime, formatTurnEndTime, highlightCode, renderLive, renderThread } from '../ui/thread.js';
+import { createTimelineAutoScroll, fmtDuration, formatTokenCount, formatTurnEndFullTime, formatTurnEndTime, highlightCode, renderLive, renderThread } from '../ui/thread.js';
 
 test('SessionStore.pageBefore loads tail 16 messages aligned on user_message and paginates backward losslessly', t => {
   const dir = mkdtempSync(join(tmpdir(), 'anywhere-paginate-'));
@@ -146,6 +146,184 @@ test('renderThread renders Markdown file:// links, web links, bold links, hr and
   } finally {
     globalThis.document = prevDoc;
   }
+});
+
+test('createTimelineAutoScroll stays pinned by default across large height/resize jumps, pauses on user scroll-up, and resumes at bottom', () => {
+  let nowMs = 1000;
+  const view = {
+    hidden: false,
+    clientHeight: 600,
+    clientWidth: 800,
+    offsetWidth: 812,
+    scrollHeight: 1000,
+    _scrollTop: 0,
+    get scrollTop() { return this._scrollTop; },
+    set scrollTop(v) {
+      const maxTop = Math.max(0, this.scrollHeight - this.clientHeight);
+      this._scrollTop = Math.max(0, Math.min(Number(v) || 0, maxTop));
+    },
+    getBoundingClientRect() { return { left: 0, top: 0, width: this.offsetWidth, height: this.clientHeight }; },
+    scrollToCalls: [],
+    scrollTo(opts) {
+      this.scrollToCalls.push(opts);
+      if (opts && typeof opts.top === 'number') this.scrollTop = opts.top;
+    },
+  };
+
+  const followHistory = [];
+  const scroller = createTimelineAutoScroll(view, {
+    now: () => nowMs,
+    onFollowChange: v => followHistory.push(v),
+  });
+
+  // 1. Default state is following bottom
+  assert.equal(scroller.isFollowing(), true);
+  scroller.syncIfFollowing();
+  assert.equal(view.scrollTop, 400);
+
+  // 2. Large content jump (>72px, e.g. async image load or browser dock reflow) keeps staying at bottom
+  view.scrollHeight = 1480;
+  scroller.handleResize();
+  assert.equal(scroller.isFollowing(), true);
+  assert.equal(view.scrollTop, 880);
+
+  // 3. Composer grows -> timeline clientHeight shrinks -> still pinned to bottom
+  view.clientHeight = 460;
+  scroller.handleResize();
+  assert.equal(scroller.isFollowing(), true);
+  assert.equal(view.scrollTop, 1020);
+
+  // 4. Content shrinks (e.g. closing side panel / clearing live) -> browser clamps scrollTop, gap=0 -> stays pinned!
+  view.scrollHeight = 1200;
+  view.scrollTop = 740; // browser clamp
+  scroller.handleScroll();
+  assert.equal(scroller.isFollowing(), true);
+  assert.equal(view.scrollTop, 740);
+
+  // 5. Scrolling up inside an inner scrollable container (e.g. .thinking-body) does NOT unpin outer timeline
+  const thinkingBody = {
+    nodeType: 1,
+    scrollHeight: 500,
+    clientHeight: 220,
+    scrollTop: 180,
+    parentElement: view,
+  };
+  scroller.handleWheel({ deltaY: -40, target: thinkingBody });
+  assert.equal(scroller.isFollowing(), true);
+
+  // Once inner container hits top (scrollTop === 0), continuing to scroll up unpins outer timeline
+  thinkingBody.scrollTop = 0;
+  scroller.handleWheel({ deltaY: -40, target: thinkingBody });
+  assert.equal(scroller.isFollowing(), false);
+  assert.deepEqual(followHistory, [false]);
+
+  // Even a subtle 10px upward scroll right after wheel must NOT prematurely re-pin
+  view.scrollTop = 730;
+  scroller.handleScroll();
+  assert.equal(scroller.isFollowing(), false);
+
+  // New content / resize while user is scrolled up must NOT pull viewport back to bottom
+  view.scrollHeight = 1700;
+  scroller.syncIfFollowing();
+  scroller.handleResize();
+  assert.equal(scroller.isFollowing(), false);
+  assert.equal(view.scrollTop, 730);
+
+  // 6. User scrolls downward partway: still NOT pinned
+  nowMs += 300;
+  view.scrollTop = 1000;
+  scroller.handleScroll();
+  assert.equal(scroller.isFollowing(), false);
+
+  // 7. User scrolls back down to bottom -> re-enables auto-follow!
+  view.scrollTop = 1236; // maxScrollTop is 1700 - 460 = 1240, gap = 4 <= 16
+  scroller.handleScroll();
+  assert.equal(scroller.isFollowing(), true);
+  assert.deepEqual(followHistory, [false, true]);
+
+  // Further growth automatically keeps bottom again
+  view.scrollHeight = 2000;
+  scroller.handleResize();
+  assert.equal(view.scrollTop, 1540);
+
+  // 8. Dragging scrollbar upward pauses auto-follow without fighting the user, dragging back to bottom resumes
+  scroller.handlePointerDown({ button: 0, target: view, clientX: 806 }); // on right scrollbar
+  view.scrollHeight = 2200;
+  scroller.syncIfFollowing();
+  assert.equal(view.scrollTop, 1540, 'must not yank scrollbar while user is holding thumb');
+  view.scrollTop = 1400;
+  scroller.handleScroll();
+  assert.equal(scroller.isFollowing(), false);
+  scroller.handlePointerUp();
+  assert.equal(scroller.isFollowing(), false);
+  assert.equal(view.scrollTop, 1400);
+
+  // Dragging scrollbar back down to bottom resumes following on release
+  scroller.handlePointerDown({ button: 0, target: view, clientX: 806 });
+  view.scrollTop = 1740;
+  scroller.handleScroll();
+  scroller.handlePointerUp();
+  assert.equal(scroller.isFollowing(), true);
+  assert.equal(view.scrollTop, 1740);
+
+  // 9. Touch drag down (scrolling viewport up) unpins; touch drag up back to bottom resumes
+  scroller.handleTouchStart({ touches: [{ clientY: 300 }] });
+  scroller.handleTouchMove({ touches: [{ clientY: 360 }], target: view });
+  assert.equal(scroller.isFollowing(), false);
+  view.scrollTop = 1600;
+  scroller.handleScroll();
+  scroller.handleTouchEnd();
+  assert.equal(scroller.isFollowing(), false);
+
+  scroller.handleTouchStart({ touches: [{ clientY: 400 }] });
+  scroller.handleTouchMove({ touches: [{ clientY: 200 }], target: view });
+  view.scrollTop = 1740;
+  scroller.handleScroll();
+  scroller.handleTouchEnd();
+  assert.equal(scroller.isFollowing(), true);
+
+  // 10. Hidden timeline defers scroll-to-bottom until visible again
+  view.hidden = true;
+  view.scrollHeight = 2500;
+  scroller.pinToBottom();
+  assert.equal(scroller.hasPendingScrollBottom(), true);
+  view.hidden = false;
+  scroller.handleResize();
+  assert.equal(scroller.hasPendingScrollBottom(), false);
+  assert.equal(view.scrollTop, 2040);
+
+  // 11. Loading older history calls unpin() so prepending older items does not yank to bottom
+  scroller.unpin();
+  assert.equal(scroller.isFollowing(), false);
+  view.scrollTop = 300;
+  scroller.syncPosition();
+  view.scrollHeight = 2900;
+  scroller.handleResize();
+  assert.equal(view.scrollTop, 300);
+
+  // 12. Resetting for a new session restores default auto-follow bottom
+  scroller.reset();
+  assert.equal(scroller.isFollowing(), true);
+  scroller.syncIfFollowing();
+  assert.equal(view.scrollTop, 2440);
+
+  // 13. Clicking "scroll to bottom" button uses pinToBottom({ smooth: true }) and keeps following
+  scroller.unpin();
+  view.scrollTop = 500;
+  scroller.syncPosition();
+  scroller.pinToBottom({ smooth: true });
+  assert.equal(scroller.isFollowing(), true);
+  assert.equal(view.scrollToCalls.length, 1);
+  assert.equal(view.scrollToCalls[0].behavior, 'smooth');
+  assert.equal(view.scrollTop, 2440);
+});
+
+test('app.js wires createTimelineAutoScroll with ResizeObserver and media load auto-follow', () => {
+  const appJs = readFileSync(new URL('../ui/app.js', import.meta.url), 'utf8');
+  assert.match(appJs, /createTimelineAutoScroll/);
+  assert.match(appJs, /timelineResizeObserver\s*=\s*new ResizeObserver/);
+  assert.match(appJs, /area\.addEventListener\('load'/);
+  assert.doesNotMatch(appJs, /\$\('timeline'\)\.scrollTop\s*=\s*\$\('timeline'\)\.scrollHeight/);
 });
 
 test('fmtDuration formats sub-second, seconds, minutes, and hours concisely without 60.0s overflow', () => {
@@ -690,7 +868,7 @@ test('new chat requires explicit engine, model, and effort selection while prese
     const ctx = vm.createContext({
       $: id => els[id],
       Option: function (text, value) { return { textContent: String(text), value: String(value) }; },
-      EFFORT_LABELS: { minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大' },
+      EFFORT_LABELS: { none: '关闭', minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大', ultra: '超高', persistent: '持久' },
       ENGINE_LABELS: { codex: 'Codex', antigravity: 'Antigravity', mock: '项目助手' },
       SELECTED_ENGINE_KEY: 'anywhere-selected-engine',
       CHAT_DEFAULTS_PREF_KEY: 'anywhere-new-chat-defaults',
@@ -1143,7 +1321,7 @@ test('new chat default preference supports last selection, fixed model/engine, a
       $: id => els[id],
       document: doc,
       Option: function (text, value) { return { textContent: String(text), value: String(value) }; },
-      EFFORT_LABELS: { minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大' },
+      EFFORT_LABELS: { none: '关闭', minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大', ultra: '超高', persistent: '持久' },
       ENGINE_LABELS: { codex: 'Codex', antigravity: 'Antigravity', mock: '项目助手' },
       SELECTED_ENGINE_KEY: 'anywhere-selected-engine',
       CHAT_DEFAULTS_PREF_KEY: 'anywhere-new-chat-defaults',
@@ -1339,4 +1517,32 @@ test('new chat default preference supports last selection, fixed model/engine, a
   assert.equal(unavailableSingle.els['default-model-dialog'].open, true);
   assert.match(unavailableSingle.els['default-model-error'].textContent, /请指定默认模型/);
 });
+
+test('GPT-6.3 Astra efforts (none, ultra, persistent) are accepted by store/contract and localized in UI', async () => {
+  const { validateOptions } = await import('../../session-host/store.mjs');
+  const { createRequire } = await import('node:module');
+  const contract = createRequire(import.meta.url)('../contract.cjs');
+
+  for (const effort of ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']) {
+    assert.deepEqual(
+      validateOptions({ agent: 'codex', model: 'gpt-6.3-astra', effort }),
+      { agent: 'codex', model: 'gpt-6.3-astra', effort },
+    );
+    assert.doesNotThrow(() => contract.validate('setSessionOptions', {
+      sessionId: randomUUID(),
+      agent: 'codex',
+      model: 'gpt-6.3-astra',
+      effort,
+    }));
+  }
+  assert.throws(() => validateOptions({ effort: 'invalid-effort' }), /INVALID_FIELDS/);
+  assert.throws(() => contract.validate('setSessionOptions', {
+    sessionId: randomUUID(),
+    effort: 'invalid-effort',
+  }), /INVALID_FIELDS/);
+
+  const appSrc = readFileSync(new URL('../ui/app.js', import.meta.url), 'utf8');
+  assert.match(appSrc, /EFFORT_LABELS\s*=\s*\{[^}]*none:\s*'关闭'[^}]*ultra:\s*'超高'[^}]*persistent:\s*'持久'/);
+});
+
 

@@ -824,6 +824,7 @@ export class DeviceClient {
       if ('agent' in p) options.agent = p.agent;
       if ('model' in p) options.model = p.model;
       if ('effort' in p) options.effort = p.effort;
+      if ('autonomous' in p) options.autonomous = p.autonomous;
       return this.api('PATCH', base, { options });
     }
     if (method === 'history') return this.api('GET', base + '/events?afterSeq=' + p.afterSeq);

@@ -40,7 +40,7 @@ const optional = {
   create: ['options'],
   send: ['attachments','localFiles','mode'],
   answerQuestion: ['answers','skipped'],
-  setSessionOptions: ['agent','model','effort'],
+  setSessionOptions: ['agent','model','effort','autonomous'],
   memoriesList: ['workspaceId'],
   memoriesSave: ['workspaceId'],
   memoriesDelete: ['workspaceId'],
@@ -54,16 +54,17 @@ const optional = {
   pluginsSearchRegistry: ['query'],
 };
 const AGENTS = new Set(['codex','antigravity']);
-const EFFORTS = new Set(['minimal','low','medium','high','xhigh','max']);
+const EFFORTS = new Set(['none','minimal','low','medium','high','xhigh','max','ultra','persistent']);
 const UUID_RE = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/;
 
 function validateOptionsObj(o) {
   if (!o || typeof o !== 'object' || Array.isArray(o)) throw Error('INVALID_FIELDS');
-  for (const k of Object.keys(o)) if (k !== 'agent' && k !== 'model' && k !== 'effort') throw Error('INVALID_FIELDS');
+  for (const k of Object.keys(o)) if (k !== 'agent' && k !== 'model' && k !== 'effort' && k !== 'autonomous') throw Error('INVALID_FIELDS');
   if ('agent' in o && o.agent !== null && (typeof o.agent !== 'string' || !AGENTS.has(o.agent))) throw Error('INVALID_FIELDS');
   if ('model' in o && o.model !== null && (typeof o.model !== 'string' || !o.model.trim() || o.model.length > 100)) throw Error('INVALID_FIELDS');
   if ('effort' in o && o.effort !== null && (typeof o.effort !== 'string' || !EFFORTS.has(o.effort))) throw Error('INVALID_FIELDS');
+  if ('autonomous' in o && typeof o.autonomous !== 'boolean') throw Error('INVALID_FIELDS');
 }
 
 function validate(method, p = {}) {
@@ -215,6 +216,7 @@ function validate(method, p = {}) {
     if ('agent' in p) o.agent = p.agent;
     if ('model' in p) o.model = p.model;
     if ('effort' in p) o.effort = p.effort;
+    if ('autonomous' in p) o.autonomous = p.autonomous;
     validateOptionsObj(o);
   }
 }

@@ -17,11 +17,11 @@ export function fields(value, keys, optional = []) {
   if (Object.keys(value).some(k => !allowed.has(k)) || keys.some(k => !Object.hasOwn(value, k))) throw Error('INVALID_FIELDS');
 }
 export function text(value, max = 65536) { if (typeof value !== 'string' || !value.trim() || value.length > max) throw Error('INVALID_TEXT'); return value; }
-const EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+const EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 const AGENTS = new Set(['codex', 'antigravity']);
 export function validateOptions(options) {
   if (options === undefined) return {};
-  fields(options, [], ['agent', 'model', 'effort']);
+  fields(options, [], ['agent', 'model', 'effort', 'autonomous']);
   const out = {};
   if ('agent' in options) {
     if (options.agent !== null && (typeof options.agent !== 'string' || !AGENTS.has(options.agent))) throw Error('INVALID_FIELDS');
@@ -34,6 +34,10 @@ export function validateOptions(options) {
   if ('effort' in options) {
     if (options.effort !== null && (typeof options.effort !== 'string' || !EFFORTS.has(options.effort))) throw Error('INVALID_FIELDS');
     out.effort = options.effort ?? null;
+  }
+  if ('autonomous' in options) {
+    if (typeof options.autonomous !== 'boolean') throw Error('INVALID_FIELDS');
+    out.autonomous = options.autonomous;
   }
   return out;
 }

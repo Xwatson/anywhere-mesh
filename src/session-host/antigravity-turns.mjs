@@ -19,11 +19,15 @@ import {
   executeMemoryTool,
 } from './memory.mjs';
 import {
+  AUTONOMOUS_INSTRUCTIONS,
+  DEFAULT_AUTONOMOUS_TOOL_BUDGET,
   TurnToolGuard,
   appendAgyWarning,
   boundEventInput,
+  hasAutonomousDoneMarker,
   isMutationTool,
   resolveToolBudget,
+  stripAutonomousDoneMarker,
   summarizeCallArgs,
 } from './tool-budget.mjs';
 import {
@@ -425,7 +429,7 @@ async function configureAcpSession(acp, session, { model, effort } = {}) {
 }
 
 export class AntigravityTurns {
-  constructor(host, socketPath, cwd, { bridgePath, nodePath = process.execPath, mcpDir, toolBudget, idleTimeoutMs, maxTurnTimeoutMs, maxScheduleIdleMs } = {}) {
+  constructor(host, socketPath, cwd, { bridgePath, nodePath = process.execPath, mcpDir, toolBudget, autonomousToolBudget, idleTimeoutMs, maxTurnTimeoutMs, maxScheduleIdleMs } = {}) {
     this.host = host;
     this.db = host.store;
     this.socketPath = socketPath;
@@ -433,7 +437,9 @@ export class AntigravityTurns {
     this.bridgePath = bridgePath || fileURLToPath(new URL('../account-devices/wan/agy-mcp-bridge.mjs', import.meta.url));
     this.nodePath = nodePath;
     this.mcpDir = mcpDir || tmpdir();
+    const hasCustomToolBudget = Boolean(toolBudget && typeof toolBudget === 'object' && Object.keys(toolBudget).length);
     this.toolBudget = resolveToolBudget(toolBudget);
+    this.autonomousToolBudget = resolveToolBudget(autonomousToolBudget ?? (hasCustomToolBudget ? toolBudget : DEFAULT_AUTONOMOUS_TOOL_BUDGET));
     this.idleTimeoutMs = Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0 ? idleTimeoutMs : DEFAULT_IDLE_TIMEOUT_MS;
     this.maxTurnTimeoutMs = Number.isFinite(maxTurnTimeoutMs) && maxTurnTimeoutMs > 0 ? maxTurnTimeoutMs : DEFAULT_MAX_TURN_TIMEOUT_MS;
     this.maxScheduleIdleMs = Number.isFinite(maxScheduleIdleMs) && maxScheduleIdleMs > 0
@@ -977,15 +983,18 @@ export class AntigravityTurns {
     const socket = createConnection(this.socketPath);
     const connected = once(socket, 'connect');
     socket.on('error', () => {});
+    const initialOptions = (() => { try { return this.host.session(t.sessionId)?.options ?? {}; } catch { return {}; } })();
+    const isAutonomous = Boolean(initialOptions.autonomous);
+    const turnToolBudget = isAutonomous ? this.autonomousToolBudget : this.toolBudget;
     const run = {
       socket, acp: null, sessionId: null, mcpServer: null, queue: Promise.resolve(),
       tools: new Set(), callSeq: 0, ending: false, prompting: false, timeoutCode: null,
       text: '', thinking: '', usage: null, context: null, model: null,
       pendingQuestion: null, suppressQuestionFallback: false, questionFallbackBuf: '',
-      guard: new TurnToolGuard(this.toolBudget, this.db.listTurnCalls(t.id)),
+      guard: new TurnToolGuard(turnToolBudget, this.db.listTurnCalls(t.id), { autonomous: isAutonomous }),
     };
     this.active.set(t.id, run);
-    const initialModel = (() => { try { return this.host.session(t.sessionId)?.options?.model ?? null; } catch { return null; } })();
+    const initialModel = initialOptions.model ?? null;
     this.host?.emit?.('turn_start', { turnId: t.id, sessionId: t.sessionId, engine: 'antigravity', model: initialModel, startedAt });
     let outcome = 'interrupted';
     let persistedOutput = false;
@@ -1125,10 +1134,11 @@ export class AntigravityTurns {
       }];
       const browserHint = browserInstructions(tools.sandbox);
       const pluginHint = pluginInstructions(tools.sandbox);
+      const autonomousHint = opts.autonomous ? AUTONOMOUS_INSTRUCTIONS : '';
       const sessionParams = {
         cwd: this.cwd,
         mcpServers,
-        _meta: { antigravity: { systemPrompt: { append: [deviceInstructions(hasAtts, this.cwd), THINKING_LANGUAGE_INSTRUCTIONS, browserHint, pluginHint, memoryInstructions].filter(Boolean).join('\n\n') } } },
+        _meta: { antigravity: { systemPrompt: { append: [deviceInstructions(hasAtts, this.cwd), THINKING_LANGUAGE_INSTRUCTIONS, browserHint, pluginHint, memoryInstructions, autonomousHint].filter(Boolean).join('\n\n') } } },
       };
       if (this.turn(t.id).cancelRequested) throw Error('TURN_STOPPED');
       const acpSession = resume
@@ -1180,6 +1190,8 @@ export class AntigravityTurns {
         }
       }
       if (!run.text.trim() && !run.pendingQuestion) throw Error('ANTIGRAVITY_EMPTY_RESPONSE');
+      const autonomousDone = hasAutonomousDoneMarker(run.text);
+      const finalText = autonomousDone ? (stripAutonomousDoneMarker(run.text) || '任务已全部完成。') : run.text;
       const durationMs = Date.now() - startedAt;
       const u = result?.usage;
       const usage = u ? { inputTokens: u.inputTokens, outputTokens: u.outputTokens, cachedInputTokens: u.cachedReadTokens } : undefined;
@@ -1187,8 +1199,8 @@ export class AntigravityTurns {
         if (run.thinking.trim()) {
           this.db.append(t.sessionId, { type: 'thinking', id: randomUUID(), text: run.thinking.trim().slice(0, 6000), engine: 'antigravity' });
         }
-        if (run.text.trim()) {
-          const cleanText = sanitizeHostPlaceholderLinks(run.text, this.cwd);
+        if (finalText.trim()) {
+          const cleanText = sanitizeHostPlaceholderLinks(finalText, this.cwd);
           for (let pos = 0; pos < cleanText.length; pos += 16000) {
             this.db.append(t.sessionId, { type: 'assistant_text', id: t.id + '-' + pos, text: cleanText.slice(pos, pos + 16000), engine: 'antigravity' });
           }
@@ -1203,7 +1215,18 @@ export class AntigravityTurns {
             questions: run.pendingQuestion.questions,
           });
         }
-        this.save(t.id, { modelFinished: true, durationMs, usage, ...(run.context ? { context: run.context } : {}), model: run.model });
+        this.save(t.id, {
+          modelFinished: true,
+          durationMs,
+          usage,
+          circuitBroken: Boolean(run.guard?.circuitBroken),
+          budgetExhausted: run.guard?.budgetExhaustedReason ?? null,
+          budgetWarned: Boolean(run.guard?.budgetWarned),
+          hasPendingQuestion: Boolean(run.pendingQuestion),
+          autonomousDone,
+          ...(run.context ? { context: run.context } : {}),
+          model: run.model,
+        });
         persistedOutput = true;
       });
       outcome = 'succeeded';
@@ -1227,6 +1250,9 @@ export class AntigravityTurns {
           error: rawErr.slice(0, 280),
           durationMs: Date.now() - startedAt,
           circuitBroken: Boolean(run.guard?.circuitBroken),
+          budgetExhausted: run.guard?.budgetExhaustedReason ?? null,
+          budgetWarned: Boolean(run.guard?.budgetWarned),
+          hasPendingQuestion: Boolean(run.pendingQuestion),
           ...(run.context ? { context: run.context } : {}),
           ...(run.model ? { model: run.model } : {}),
         });
@@ -1335,7 +1361,7 @@ export class AntigravityTurns {
         ...(latest.context ? { context: latest.context } : {}),
         ...(toolCalls ? { toolCalls } : {}),
       });
-      this.save(t.id, { state, done: true, consumed: true, endedSeq: endRow.seq });
+      this.save(t.id, { state, done: true, consumed: true, endedSeq: endRow.seq, ...(toolCalls ? { toolCalls } : {}) });
       for (const opId of opIds) this.db.deleteRecord('agyResults', opId);
       for (const call of finalCalls) {
         if (call.operationId) this.db.deleteRecord('agyResults', call.operationId);
