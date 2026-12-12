@@ -8,7 +8,7 @@ import { LocalAgent } from '../execution/agent.ts';
 import { grantFor } from '../execution/grants.ts';
 import { Rpc } from '../execution/rpc.ts';
 import { CAPABILITIES, TERMINAL } from '../execution/protocol.ts';
-import { makeLauncher, register } from '../desktop-commander/adapter.mjs';
+import { makeLauncher, register } from '../desktop-commander/adapter.ts';
 import contract from './contract.cjs';
 import { rememberedLogin } from './remembered-login.mjs';
 

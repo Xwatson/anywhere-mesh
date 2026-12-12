@@ -17,7 +17,7 @@ import { BackgroundProcessManager } from '../workspace/bg-processes.mjs';
 import { BROWSER_TOOL_NAMES, PROCESS_TOOL_NAMES, browserInstructions, listTools, normalize } from '../workspace/catalog.mjs';
 import { linuxWorkspace } from '../account-devices/linux-workspace.mjs';
 import { DeviceClient } from '../account-devices/client.mjs';
-import { register } from '../desktop-commander/adapter.mjs';
+import { register } from '../desktop-commander/adapter.ts';
 import { CAPABILITIES, hash } from '../execution/protocol.ts';
 import { Journal } from '../execution/journal.ts';
 import { LocalAgent } from '../execution/agent.ts';

@@ -5,7 +5,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fail } from '../../execution/protocol.ts';
-import { relative } from '../../desktop-commander/adapter.mjs';
+import { relative } from '../../desktop-commander/adapter.ts';
 
 export const WINDOWS_TOOLS = [
   'workspace_read_file', 'workspace_read_files', 'workspace_file_info', 'workspace_list_directory',

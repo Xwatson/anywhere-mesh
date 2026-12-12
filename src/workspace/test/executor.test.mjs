@@ -7,7 +7,7 @@ import { Journal } from '../../execution/journal.ts';
 import { Broker } from '../../execution/broker.ts';
 import { id, resultDigest } from '../../execution/protocol.ts';
 import { grantFor } from '../../execution/grants.ts';
-import { register } from '../../desktop-commander/adapter.mjs';
+import { register } from '../../desktop-commander/adapter.ts';
 import { WorkspaceExecutor } from '../executor.mjs';
 import { createWorkspaceMcp } from '../mcp.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';

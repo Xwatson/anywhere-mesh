@@ -8,7 +8,7 @@ import { LocalAgent } from '../../execution/agent.ts';
 import { Broker } from '../../execution/broker.ts';
 import { GrantAuthority } from '../../execution/grants.ts';
 import { id, hash } from '../../execution/protocol.ts';
-import { register } from '../../desktop-commander/adapter.mjs';
+import { register } from '../../desktop-commander/adapter.ts';
 import { normalize, listTools } from '../catalog.mjs';
 register();
 const identity={accountId:'a',deviceId:'d',workspaceId:'w'};

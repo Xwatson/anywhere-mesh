@@ -6,7 +6,7 @@ import { dirname, extname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { TextFileHandler } from './vendor/text.mjs';
 import { fail, hash } from '../../execution/protocol.ts';
-import { relative } from '../../desktop-commander/adapter.mjs';
+import { relative } from '../../desktop-commander/adapter.ts';
 import { applyHunks, parsePatch } from '../../workspace/patch.mjs';
 import { BackgroundProcessManager } from '../../workspace/bg-processes.mjs';
 import { resolveTaskCwd, runTask, WINDOWS_SANDBOX } from './tasks.mjs';

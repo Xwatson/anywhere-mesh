@@ -9,7 +9,7 @@ import { serveControl } from '../../execution/control.ts';
 import { grantFor } from '../../execution/grants.ts';
 import { Journal } from '../../execution/journal.ts';
 import { id } from '../../execution/protocol.ts';
-import { register } from '../../desktop-commander/adapter.mjs';
+import { register } from '../../desktop-commander/adapter.ts';
 import { AntigravityTurns } from '../../session-host/antigravity-turns.mjs';
 import { CodexTurns } from '../../session-host/codex-turns.mjs';
 import { SessionHost } from '../../session-host/runtime.mjs';

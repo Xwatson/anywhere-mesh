@@ -8,7 +8,7 @@ import { Broker } from '../execution/broker.ts';
 import { Rpc } from '../execution/rpc.ts';
 import { serveControl } from '../execution/control.ts';
 import { CAPABILITIES } from '../execution/protocol.ts';
-import { register } from '../desktop-commander/adapter.mjs';
+import { register } from '../desktop-commander/adapter.ts';
 import { SessionHost } from './runtime.mjs';
 import { fields, uuid } from './store.mjs';
 

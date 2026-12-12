@@ -12,7 +12,7 @@ import { TERMINAL } from '../execution/protocol.ts';
 import { SessionHost } from '../session-host/runtime.mjs';
 import { TurnLaunchLimiter } from '../session-host/launch-limiter.mjs';
 import { fields, uuid } from '../session-host/store.mjs';
-import { register } from '../desktop-commander/adapter.mjs';
+import { register } from '../desktop-commander/adapter.ts';
 import { CAPABILITIES } from '../execution/protocol.ts';
 import { NetworkLeases } from './network-leases.mjs';
 import { db } from './auth-db.mjs';

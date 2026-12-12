@@ -14,7 +14,7 @@ import { buildEnrichedPath, detectRuntimes, findExecutableOnPath, getPluginPrese
 import { resolveStdioSpawn } from './mcp-client.mjs';
 import { DeviceClient } from '../account-devices/client.mjs';
 import { linuxWorkspace } from '../account-devices/linux-workspace.mjs';
-import { register } from '../desktop-commander/adapter.mjs';
+import { register } from '../desktop-commander/adapter.ts';
 import { CAPABILITIES } from '../execution/protocol.ts';
 import { listTools, normalize, pluginInstructions } from '../workspace/catalog.mjs';
 import contract from '../account-devices/contract.cjs';

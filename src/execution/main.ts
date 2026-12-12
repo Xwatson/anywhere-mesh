@@ -22,7 +22,7 @@ if (!['agent', 'broker'].includes(role)) throw new Error('INVALID_ROLE');
 const cfg = JSON.parse(readFileSync(process.argv[3], 'utf8'));
 let launcher: Launcher | undefined;
 if (cfg.desktop) {
-  const desktop = await import('../desktop-commander/adapter.mjs');
+  const desktop = await import('../desktop-commander/adapter.ts');
   desktop.register();
   if (role === 'agent') {
     launcher = desktop.makeLauncher({
