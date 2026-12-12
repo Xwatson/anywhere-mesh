@@ -1,4 +1,4 @@
-import { createTimelineAutoScroll, element, formatTokenCount, icon, renderLive, renderThread } from './thread.js';
+import { createTimelineAutoScroll, element, formatTokenCount, icon, renderLive, renderThread } from './thread.ts';
 import {
   createSessionCache,
   createSidebarStatusTracker,
@@ -7,19 +7,19 @@ import {
   mergeIncrementalPage,
   mergeOlderPage,
   mergeServerTail,
-} from './session-cache.js';
+} from './session-cache.ts';
 
-const $ = id => document.getElementById(id);
+const $ = (id: string): any => document.getElementById(id);
 const native = window.desktopDevice;
 const narrow = matchMedia('(max-width: 720px)');
-const modes = {
+const modes: Record<string, [string, string]> = {
   revoked: ['未授权', '项目文件访问已关闭。'],
   read: ['只读', '允许读取本项目的文件。'],
   edit: ['编辑', '允许读取和修改本项目的文件。'],
   execute: ['完全访问', '允许读取、创建和修改本项目的文件，并以当前用户权限在本机运行项目命令。']
 };
-const EFFORT_LABELS = { none: '关闭', minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大', ultra: '超高', persistent: '持久' };
-const ENGINE_LABELS = { codex: 'Codex', antigravity: 'Antigravity', mock: '项目助手' };
+const EFFORT_LABELS: Record<string, string> = { none: '关闭', minimal: '极简', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大', ultra: '超高', persistent: '持久' };
+const ENGINE_LABELS: Record<string, string> = { codex: 'Codex', antigravity: 'Antigravity', claude: 'Claude', mock: '项目助手' };
 const SELECTED_ENGINE_KEY = 'anywhere-selected-engine';
 const CHAT_DEFAULTS_PREF_KEY = 'anywhere-new-chat-defaults';
 const LAST_CHAT_SELECTION_KEY = 'anywhere-last-chat-selection';
@@ -118,9 +118,9 @@ const WEB_REQUEST_TIMEOUT_MS = {
   uploadAttachment: 45000,
   compactSession: 180000,
 };
-let webStateEtag = null, webStateCache = null;
+let webStateEtag: string | null = null, webStateCache: any = null;
 function clearWebStateCache() { webStateEtag = null; webStateCache = null; }
-async function action(method, p = {}, opts = {}) {
+async function action(method: string, p: any = {}, opts: any = {}) {
   if (native) return native.request(method, p);
   if (method === 'login' || method === 'logout' || method === 'changePassword') clearWebStateCache();
   let path, body, httpMethod = 'GET';
@@ -167,7 +167,7 @@ async function action(method, p = {}, opts = {}) {
     case 'deleteSession': path = '/api/sessions/' + p.sessionId; httpMethod = 'DELETE'; break;
     case 'setSessionOptions': {
       path = '/api/sessions/' + p.sessionId;
-      const options = {};
+      const options: Record<string, any> = {};
       if ('agent' in p) options.agent = p.agent;
       if ('model' in p) options.model = p.model;
       if ('effort' in p) options.effort = p.effort;
@@ -207,7 +207,7 @@ async function action(method, p = {}, opts = {}) {
     if (response.status === 304 && method === 'state' && webStateCache) {
       return webStateCache;
     }
-    let data = {};
+    let data: any = {};
     try { data = await response.json(); } catch {
       if (!response.ok) throw Error(response.status === 504 ? 'DESKTOP_REQUEST_TIMEOUT' : '连接失败。');
       throw Error('INVALID_RESPONSE');
@@ -218,7 +218,7 @@ async function action(method, p = {}, opts = {}) {
       if (etag) { webStateEtag = etag; webStateCache = data; }
     }
     return data;
-  } catch (err) {
+  } catch (err: any) {
     if (err?.name === 'AbortError') throw Error(timedOut ? 'DESKTOP_REQUEST_TIMEOUT' : 'REQUEST_ABORTED');
     throw err;
   } finally {
@@ -227,69 +227,69 @@ async function action(method, p = {}, opts = {}) {
   }
 }
 
-let state, selected, projectId, tab = 'chat', online = false, busy = false, generation = 0, polling, syncFailures = 0;
+let state: any, selected: any, projectId: any, tab = 'chat', online = false, busy = false, generation = 0, polling: any, syncFailures = 0;
 const POLL_FAST_MS = 2000;
 const POLL_IDLE_MS = 15000;
 const ADMIN_POLL_MS = 15000;
-let pollTimer = null, lastAdminUsersSyncAt = 0, lastAdminDevicesSyncAt = 0, lastUsageSyncAt = 0;
-let knownUiVersion = null;
+let pollTimer: any = null, lastAdminUsersSyncAt = 0, lastAdminDevicesSyncAt = 0, lastUsageSyncAt = 0;
+let knownUiVersion: string | null = null;
 const sessionCache = createSessionCache();
 const sidebarStatus = createSidebarStatusTracker();
-const CONNECT_STEPS = [
+const CONNECT_STEPS: Array<[string, string]> = [
   ['authentication', '验证账号'],
   ['network_enrollment', '领取网络配置'],
   ['peer_start', '启动本机隧道'],
   ['tunnel_readiness', '建立加密连接'],
   ['state_sync', '同步设备与项目状态'],
 ];
-let connectState = new Map();
+let connectState = new Map<string, any>();
 let localConnectUntil = 0;
-let rows = [], seq = 0, firstSeq = 0, hasOlder = false, loadingOlder = false, epoch, sidebarKey, searchKey, fleetKey, usersKey, usageKey, deviceKey, historyProblem = false, historyDirty = false;
-let historyStatus = 'idle', historySource = 'none', historyErrorText = '', historySyncSlow = false, historySyncPromise = null, historySyncGen = 0, pendingForceHistorySync = false, selectingEvents = false;
-let historyAbort = null, slowLoadTimer = null, cacheSaveTimer = null, prunedSessionsKey = null, pendingScrollBottom = false;
-let remoteToastTimer = null, remoteToastHideTimer = null, remoteToastShownFor = null;
-let fleet = [], adminUsers = [], adminTab = 'users', resetTargetUser = null, consent, projectSource, restoring = false, reviewWorkspaceId = null;
-let adminUsage = null, usageRange = '7d', usageLoading = false, usageReqSeq = 0;
-let pendingAgent = null, pendingModel = null, pendingEffort = null, pendingAutonomous = false;
-let quotaData = null, quotaLoading = false, quotaError = '', quotaAutoLoaded = false;
+let rows: any[] = [], seq = 0, firstSeq = 0, hasOlder = false, loadingOlder = false, epoch: any, sidebarKey: any, searchKey: any, fleetKey: any, usersKey: any, usageKey: any, deviceKey: any, historyProblem = false, historyDirty = false;
+let historyStatus = 'idle', historySource = 'none', historyErrorText = '', historySyncSlow = false, historySyncPromise: Promise<any> | null = null, historySyncGen = 0, pendingForceHistorySync = false, selectingEvents = false;
+let historyAbort: AbortController | null = null, slowLoadTimer: any = null, cacheSaveTimer: any = null, prunedSessionsKey: string | null = null, pendingScrollBottom = false;
+let remoteToastTimer: any = null, remoteToastHideTimer: any = null, remoteToastShownFor: any = null;
+let fleet: any[] = [], adminUsers: any[] = [], adminTab = 'users', resetTargetUser: any = null, consent: any, projectSource: any, restoring: any = false, reviewWorkspaceId: string | null = null;
+let adminUsage: any = null, usageRange = '7d', usageLoading = false, usageReqSeq = 0;
+let pendingAgent: string | null = null, pendingModel: string | null = null, pendingEffort: string | null = null, pendingAutonomous = false;
+let quotaData: any = null, quotaLoading = false, quotaError = '', quotaAutoLoaded = false;
 let projectMemoryToken = 0, userMemoryToken = 0;
-const liveContextBySession = new Map();
-let ctxPopoverOpen = false, ctxPopoverPinned = false, ctxHoverTimer = null;
-let compactingSessionId = null, compactStatusText = '', compactStatusKind = '', compactStatusSessionId = null;
+const liveContextBySession = new Map<string, any>();
+let ctxPopoverOpen = false, ctxPopoverPinned = false, ctxHoverTimer: any = null;
+let compactingSessionId: string | null = null, compactStatusText = '', compactStatusKind = '', compactStatusSessionId: string | null = null;
 // Pending attachments (uploaded files or local path references) & optimistic send / follow-up queues.
-let pendingAttachments = [];
+let pendingAttachments: any[] = [];
 let pasteCounter = 0;
-const optimisticMessagesBySession = new Map();
-const optimisticQueuedBySession = new Map();
-const sessionSendChain = new Map();
-let newSessionCreatePromise = null;
-let live = { text: '', thinking: '', toolOutput: new Map() };
-const questionDrafts = new Map();
-const questionMeta = new Map();
-let eventSource = null, subscribedSessionId = null, streamReconnectTimer = null, streamReconnectAttempts = 0;
-let deferredInstallPrompt = null;
+const optimisticMessagesBySession = new Map<string, any[]>();
+const optimisticQueuedBySession = new Map<string, any[]>();
+const sessionSendChain = new Map<string, Promise<any>>();
+let newSessionCreatePromise: Promise<any> | null = null;
+let live: { text: string; thinking: string; toolOutput: Map<any, any> } = { text: '', thinking: '', toolOutput: new Map() };
+const questionDrafts = new Map<string, any>();
+const questionMeta = new Map<string, any>();
+let eventSource: EventSource | null = null, subscribedSessionId: string | null = null, streamReconnectTimer: any = null, streamReconnectAttempts = 0;
+let deferredInstallPrompt: any = null;
 let pwaBannerDismissed = (() => { try { return localStorage.getItem('anywhere-pwa-dismissed') === '1'; } catch { return false; } })();
-let updateState = null;
-let updateToastShownFor = null;
+let updateState: any = null;
+let updateToastShownFor: string | null = null;
 let updateActionBusy = false;
-let browserStatus = null;
+let browserStatus: any = null;
 let browserBusy = false;
 let browserFeedbackText = '';
 let browserFeedbackIsError = false;
-let pluginsStatus = null;
+let pluginsStatus: any = null;
 let pluginsBusy = false;
 let pluginsTab = 'installed';
 let pluginsFeedbackText = '';
 let pluginsFeedbackIsError = false;
-let pluginsExpandedTools = new Set();
-let pluginsExpandedLogs = new Set();
-let pluginsEditingId = null;
-let pluginsRegistryResults = [];
+let pluginsExpandedTools = new Set<string>();
+let pluginsExpandedLogs = new Set<string>();
+let pluginsEditingId: string | null = null;
+let pluginsRegistryResults: any[] = [];
 let pluginsRegistrySearching = false;
 let pluginsRegistryError = '';
-let browserDockState = null;
+let browserDockState: any = null;
 let browserDockOpen = false;
-let browserDockSyncRaf = null;
+let browserDockSyncRaf: any = null;
 let browserDockLastSyncKey = '';
 let browserDockDragging = false;
 const BROWSER_DOCK_WIDTH_KEY = 'anywhere-browser-dock-width';
@@ -302,10 +302,10 @@ let preferredRailWidth = RAIL_DEFAULT_WIDTH;
 const RENAME_MAX_LENGTH = 80;
 const DBLCLICK_WINDOW_MS = 380;
 const DBLCLICK_MAX_DISTANCE = 8;
-let inlineRename = null;
-let lastThreadClick = { id: null, ts: 0, x: 0, y: 0 };
+let inlineRename: any = null;
+let lastThreadClick: { id: string | null; ts: number; x: number; y: number } = { id: null, ts: 0, x: 0, y: 0 };
 let renameRequestSeq = 0;
-const pendingRenameTitles = new Map();
+const pendingRenameTitles = new Map<string, any>();
 let suppressNextRenameButtonClick = false;
 
 const MIME_EXT = {
@@ -344,7 +344,7 @@ function fitAllModelSelects() {
   fitSelectWidth($('effort-select'));
 }
 
-const isStandalonePwa = () => Boolean(window.matchMedia?.('(display-mode: standalone)').matches || window.navigator.standalone === true);
+const isStandalonePwa = () => Boolean(window.matchMedia?.('(display-mode: standalone)').matches || (window.navigator as any).standalone === true);
 const isIOSBrowser = () => /iP(?:hone|ad|od)/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const isMobileBrowser = () => Boolean(
   /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|MicroMessenger/i.test(navigator.userAgent) ||
@@ -468,7 +468,7 @@ async function runUpdateAction(fn) {
   try {
     const snap = await fn();
     if (snap && typeof snap === 'object') updateState = snap;
-  } catch (err) {
+  } catch (err: any) {
     if (updateState) updateState = { ...updateState, status: 'error', error: err?.message || 'UPDATE_CHECK_FAILED' };
     else updateState = { supported: true, status: 'error', error: err?.message || 'UPDATE_CHECK_FAILED' };
   } finally {
@@ -758,7 +758,7 @@ const connecting = d => d && !d.disabled && !d.online && d.id === state?.deviceI
 const status = d => !online ? '状态未知' : !d ? '未连接' : d.disabled ? '已停用' : d.online ? '在线' : connecting(d) ? '连接中' : '离线';
 const deviceName = d => d ? d.name + ' · ' + d.id.slice(0, 6) : '未知设备';
 const lastSeen = d => d.lastSeen ? '最近在线 ' + new Date(d.lastSeen).toLocaleString('zh-CN', { hour12: false }) : '暂无在线记录';
-const activeDialog = () => document.querySelector('dialog[open]');
+const activeDialog = (): any => document.querySelector('dialog[open]');
 function availableEngines() {
   if (Array.isArray(state?.engines) && state.engines.length) return state.engines;
   return state?.chatEngine && state.chatEngine !== 'mock' ? [state.chatEngine] : [];
@@ -845,7 +845,7 @@ function normalizeSelectionForState(raw) {
   const rawAgent = cleanEngineValue(raw?.agent);
   const rawModel = cleanTextOption(raw?.model);
   const rawEffort = cleanTextOption(raw?.effort);
-  let agent = null;
+  let agent: any = null;
   if (engines.length === 1) {
     agent = engines[0];
     if (rawAgent && rawAgent !== agent) return { agent: null, model: null, effort: null };
@@ -1321,7 +1321,7 @@ function keyFor(id = selected, workspace = projectId) {
   return 'device-draft:' + state.user.id + ':' + (id || 'new:' + workspace);
 }
 function draftAt(key) {
-  try { return JSON.parse(sessionStorage.getItem(key)) || {}; } catch { return {}; }
+  try { return JSON.parse(sessionStorage.getItem(key || '') || 'null') || {}; } catch { return {}; }
 }
 function saveDraft(key, entry) {
   if (!key) return;
@@ -1674,7 +1674,7 @@ async function steerQueuedItem(sessionId, queueId) {
     render();
     ensureStream({ immediate: true });
     void refresh(false);
-  } catch (err) {
+  } catch (err: any) {
     notify(message(err));
   }
 }
@@ -1686,7 +1686,7 @@ async function removeQueuedItem(sessionId, queueId) {
     if (target && Array.isArray(res?.pendingMessages)) target.pendingMessages = res.pendingMessages;
     renderQueuedMessages();
     controls();
-  } catch (err) {
+  } catch (err: any) {
     notify(message(err));
   }
 }
@@ -1706,7 +1706,7 @@ async function recallQueuedItem(sessionId, item) {
     }
     renderQueuedMessages();
     controls();
-  } catch (err) {
+  } catch (err: any) {
     notify(message(err));
   }
 }
@@ -1726,7 +1726,7 @@ async function flushQueuedForSession(sessionId) {
     }
     render();
     void refresh(false);
-  } catch (err) {
+  } catch (err: any) {
     notify(message(err));
   }
 }
@@ -1971,7 +1971,7 @@ async function openExternalUrl(rawUrl) {
   return true;
 }
 
-const previewState = { items: [], index: 0, zoom: 0 };
+const previewState: { items: any[]; index: number; zoom: number } = { items: [], index: 0, zoom: 0 };
 
 function applyPreviewZoom() {
   const img = $('image-preview-img');
@@ -2019,7 +2019,7 @@ function renderCurrentPreviewItem() {
   applyPreviewZoom();
 }
 
-function openImagePreview({ url, name, size = 0, mime = '', items = null, index = 0 }) {
+function openImagePreview({ url, name, size = 0, mime = '', items = null, index = 0 }: any) {
   const list = Array.isArray(items) && items.length ? items.filter(x => x?.url) : (url ? [{ url, name, size, mime }] : []);
   if (!list.length) return;
   previewState.items = list;
@@ -2059,9 +2059,9 @@ async function copyCurrentPreviewImage() {
     const canvas = document.createElement('canvas');
     canvas.width = img.naturalWidth;
     canvas.height = img.naturalHeight;
-    const ctx2d = canvas.getContext('2d');
+    const ctx2d = canvas.getContext('2d')!;
     ctx2d.drawImage(img, 0, 0);
-    const pngBlob = await new Promise((resolve, reject) => canvas.toBlob(b => (b ? resolve(b) : reject(Error('BLOB_FAILED'))), 'image/png'));
+    const pngBlob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(b => (b ? resolve(b) : reject(Error('BLOB_FAILED'))), 'image/png'));
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
     flashCopied($('img-copy-btn'));
     showRemoteToast('已复制图片到剪贴板');
@@ -2163,7 +2163,7 @@ function drawer(open) {
   if (!isOpen && inlineRename?.source === 'sidebar') finishInlineRename({ commit: true });
   $('app').classList.toggle('drawer', isOpen);
   $('rail-scrim').hidden = !isOpen;
-  document.querySelector('.workspace').inert = isOpen;
+  (document.querySelector('.workspace') as any).inert = isOpen;
   if (isOpen) $('hide-rail').focus();
   scheduleBrowserDockSync(true);
 }
@@ -2214,7 +2214,7 @@ function showDialog(id) {
   dialog.showModal();
   scheduleBrowserDockSync(true);
 }
-function loginView(localName, restore = false, detail, serverUrl) {
+function loginView(localName?: any, restore: any = false, detail?: any, serverUrl?: any) {
   if (state || !$('app').hidden) {
     finishInlineRename({ commit: false });
     pendingRenameTitles.clear();
@@ -2376,7 +2376,7 @@ function initRailResizer() {
   resizer.addEventListener('keydown', e => {
     if (narrow.matches || $('app').classList.contains('folded')) return;
     const step = e.shiftKey ? 48 : 16;
-    let next = null;
+    let next: any = null;
     if (e.key === 'ArrowLeft') next = preferredRailWidth - step;
     else if (e.key === 'ArrowRight') next = preferredRailWidth + step;
     else if (e.key === 'Home') next = RAIL_MIN_WIDTH;
@@ -2504,7 +2504,7 @@ async function commitSessionRename(sessionId, rawTitle, { deferSidebar = false }
     if (state) render();
     void refresh(false);
     return true;
-  } catch (error) {
+  } catch (error: any) {
     if (pendingRenameTitles.get(sessionId)?.seq === seq) {
       pendingRenameTitles.delete(sessionId);
       const current = sessionById(sessionId);
@@ -2572,7 +2572,7 @@ function startInlineRename(sessionId, source = 'sidebar') {
   input.autocomplete = 'off';
   input.spellcheck = false;
   input.setAttribute('aria-label', '重命名会话');
-  let hostEl = null;
+  let hostEl: any = null;
   if (source === 'sidebar') {
     const row = $('sessions')?.querySelector('button.thread-row[data-session="' + CSS.escape(sessionId) + '"]');
     if (!row) return false;
@@ -2634,7 +2634,7 @@ function sidebar() {
     state.devices.map(d => [d.id, d.name, d.online]), [...groups], [...unfolded]]);
   if (fingerprint === sidebarKey) return;
   sidebarKey = fingerprint;
-  const focus = document.activeElement?.closest('#sessions button')?.dataset;
+  const focus = (document.activeElement?.closest('#sessions button') as any)?.dataset;
   const parts = document.createDocumentFragment();
   const projects = [...state.projects].sort((a, b) => Number(isLocal(b)) - Number(isLocal(a)));
   const labels = projects.map(p => p.label);
@@ -2723,7 +2723,7 @@ function deviceBrowserSummary(deviceId) {
   const pl = deviceId === state?.deviceId && state?.localPlugins
     ? state.localPlugins
     : state?.projects?.find(p => p.deviceId === deviceId && p.plugins)?.plugins;
-  const tags = [];
+  const tags: any[] = [];
   if (b?.builtin?.enabled) tags.push('内置浏览器');
   if (pl?.enabledCount > 0) tags.push(`${pl.enabledCount} 个插件`);
   return tags.join(' + ');
@@ -2881,7 +2881,7 @@ async function fetchQuota(force = false) {
   try {
     quotaData = await action('quota', force ? { refresh: true } : {});
     quotaError = '';
-  } catch (err) {
+  } catch (err: any) {
     if (String(err.message).includes('LOGIN_REQUIRED')) { loginView(); return; }
     quotaError = message(err);
   } finally {
@@ -3042,7 +3042,7 @@ async function fetchAdminUsage(refreshQuota = false) {
     adminUsage = data;
     lastUsageSyncAt = Date.now();
     $('fleet-error').hidden = true;
-  } catch (error) {
+  } catch (error: any) {
     if (stamp !== generation || reqId !== usageReqSeq) return;
     if (String(error?.message || '').includes('LOGIN_REQUIRED')) { loginView(); return; }
     $('fleet-error').hidden = false;
@@ -3059,7 +3059,7 @@ function usageTone(usedPercent) {
   return '';
 }
 function renderUsage() {
-  for (const btn of document.querySelectorAll('.usage-range-btn')) {
+  for (const btn of document.querySelectorAll('.usage-range-btn') as any) {
     const active = btn.dataset.range === usageRange;
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-pressed', String(active));
@@ -3184,7 +3184,7 @@ function renderUsage() {
     aiBar.append(aiFill);
     if (ai.turns > 0) {
       const tokDetail = element('small', `输入 ${formatTokenCount(ai.inputTokens)} · 输出 ${formatTokenCount(ai.outputTokens)} · 缓存 ${formatTokenCount(ai.cachedTokens)}`);
-      const parts = [];
+      const parts: any[] = [];
       if (ai.codexTurns) parts.push(`Codex ${ai.codexTurns} 轮`);
       if (ai.antigravityTurns) parts.push(`Antigravity ${ai.antigravityTurns} 轮`);
       if (ai.toolCalls) parts.push(`${formatCount(ai.toolCalls)} 次工具`);
@@ -3319,7 +3319,7 @@ function renderModelControls() {
 
 function formatSelectionSummary(sel, { includeEngine = true } = {}) {
   if (!sel?.agent) return '';
-  const parts = [];
+  const parts: any[] = [];
   if (includeEngine) parts.push(engineLabel(sel.agent));
   if (sel.model) {
     const found = modelsForEngine(sel.agent).find(m => m.id === sel.model);
@@ -3380,7 +3380,7 @@ function resolveSessionContext(s) {
   const eng = activeEngine();
   const liveCtx = liveContextBySession.get(s.id);
   const serverCtx = s.contextUsage && typeof s.contextUsage.used === 'number' ? s.contextUsage : null;
-  let picked = null;
+  let picked: any = null;
   if (liveCtx && serverCtx) {
     picked = (liveCtx.updatedAt ?? 0) >= (serverCtx.updatedAt ?? 0) ? liveCtx : serverCtx;
   } else {
@@ -3552,7 +3552,7 @@ async function triggerCompactContext() {
     }
     await refresh();
     if (selected === s.id) void syncHistory({ forceCheck: true });
-  } catch (err) {
+  } catch (err: any) {
     compactStatusKind = 'error';
     compactStatusText = message(err);
   } finally {
@@ -3615,7 +3615,7 @@ function controls() {
         : hintKey === 'steer-interrupt'
           ? ['Enter 中断并插队', 'Alt + Enter 排队', 'Shift + Enter 换行']
           : ['Enter 发送', 'Shift + Enter 换行', '支持粘贴或拖入文件/图片'];
-      const nodes = [];
+      const nodes: any[] = [];
       parts.forEach((part, idx) => {
         if (idx > 0) nodes.push(element('span', '·'));
         nodes.push(document.createTextNode(part));
@@ -3705,7 +3705,7 @@ function versionMeta() {
   const primary = native ? (state?.clientVersion || state?.appVersion) : (state?.appVersion || null);
   const shortUi = state?.uiVersion ? String(state.uiVersion).slice(0, 7) : '';
   const badge = primary ? 'v' + primary : (shortUi ? '#' + shortUi : '');
-  const parts = [];
+  const parts: any[] = [];
   if (native) {
     if (state?.clientVersion) parts.push('客户端 v' + state.clientVersion);
     if (state?.appVersion && state.appVersion !== state.clientVersion) parts.push('服务端 v' + state.appVersion);
@@ -3808,18 +3808,19 @@ function drawHistory(next, fromStart = false, { force = false, scrollToBottom = 
   const hasEventsSelection = Boolean(selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(events));
   if (!force && native && (selectingEvents || (document.activeElement !== $('draft') && hasEventsSelection))) return false;
   if (force && !selectingEvents && hasEventsSelection) {
-    try { selection.removeAllRanges(); } catch {}
+    try { selection?.removeAllRanges(); } catch {}
   }
   const activeEl = document.activeElement;
-  let focusRestore = null;
-  if (activeEl?.classList?.contains('q-other-input') && events.contains(activeEl)) {
-    const qCard = activeEl.closest('.ai-question-card');
-    if (qCard?.dataset.questionId && activeEl.dataset.qid) {
+  let focusRestore: any = null;
+  const activeInput: any = activeEl;
+  if (activeInput?.classList?.contains('q-other-input') && events.contains(activeInput)) {
+    const qCard: any = activeInput.closest('.ai-question-card');
+    if (qCard?.dataset.questionId && activeInput.dataset.qid) {
       focusRestore = {
         questionId: qCard.dataset.questionId,
-        qid: activeEl.dataset.qid,
-        start: activeEl.selectionStart,
-        end: activeEl.selectionEnd,
+        qid: activeInput.dataset.qid,
+        start: activeInput.selectionStart,
+        end: activeInput.selectionEnd,
       };
     }
   }
@@ -3929,7 +3930,8 @@ async function syncHistory({ forceCheck = false, manualRetry = false } = {}) {
     target.historyEpoch === epoch;
   if (alreadySynced) { ensureStream(); return; }
 
-  const run = (async () => {
+  let run: Promise<any>;
+  run = (async () => {
     const userId = state?.user?.id;
     // Step 1: Hydrate from IndexedDB asynchronously if we have no in-memory rows yet.
     if (historySource === 'none' && !rows.length && userId != null && (target.lastSeq > 0 || forceCheck)) {
@@ -4033,7 +4035,7 @@ async function syncHistory({ forceCheck = false, manualRetry = false } = {}) {
           let page;
           try {
             page = await action('history', { sessionId: target.id, afterSeq: cursor }, { signal: ac.signal });
-          } catch (err) {
+          } catch (err: any) {
             if (String(err?.message).includes('INVALID_CURSOR')) {
               await fetchAndApplyTail();
               fellBackToTail = true;
@@ -4050,7 +4052,7 @@ async function syncHistory({ forceCheck = false, manualRetry = false } = {}) {
             break;
           }
           working = merged.state;
-          cursor = working.throughSeq;
+          cursor = working?.throughSeq ?? cursor;
           if (!page.more) break;
           if (rounds >= 6) {
             await fetchAndApplyTail();
@@ -4063,7 +4065,7 @@ async function syncHistory({ forceCheck = false, manualRetry = false } = {}) {
           if (!working.events.length && userId != null) void sessionCache.delete(userId, target.id);
         }
       }
-    } catch (error) {
+    } catch (error: any) {
       if (generation !== stamp || tab !== 'chat' || selected !== target.id) return;
       if (error.message === 'REQUEST_ABORTED') return;
       if (error.message.includes('LOGIN_REQUIRED')) { loginView(); return; }
@@ -4112,7 +4114,7 @@ async function loadOlderHistory() {
       await syncHistory({ forceCheck: true });
       return;
     }
-    if (merged.status === 'merged' && merged.prependedCount > 0) {
+    if (merged.status === 'merged' && (merged.prependedCount ?? 0) > 0) {
       const view = $('timeline');
       const prevHeight = view.scrollHeight;
       const prevTop = view.scrollTop;
@@ -4130,7 +4132,7 @@ async function loadOlderHistory() {
     } else {
       hasOlder = false;
     }
-  } catch (error) {
+  } catch (error: any) {
     if (generation === stamp && String(error.message).includes('LOGIN_REQUIRED')) { loginView(); return; }
   } finally {
     if (generation === stamp) {
@@ -4144,7 +4146,7 @@ async function sync({ forceAdmin = false } = {}) {
   const version = generation;
   let latest;
   try { latest = await action('state'); }
-  catch (error) {
+  catch (error: any) {
     if (version !== generation) return;
     if (error.message.includes('LOGIN_REQUIRED')) { loginView(); return; }
     syncFailures++;
@@ -4219,7 +4221,7 @@ async function sync({ forceAdmin = false } = {}) {
         if (users) { adminUsers = users; lastAdminUsersSyncAt = doneAt; }
         if (usageRes) { adminUsage = usageRes; lastUsageSyncAt = doneAt; }
         renderUsers(); renderFleet(); renderUsage(); $('fleet-error').hidden = true;
-      } catch (error) {
+      } catch (error: any) {
         if (stamp !== generation || tab !== 'admin') return;
         if (error.message.includes('LOGIN_REQUIRED')) { loginView(); return; }
         $('fleet-error').hidden = false;
@@ -4262,7 +4264,7 @@ async function perform(fn, { refreshState = true } = {}) {
   try {
     await fn();
     if (refreshState) await refresh(true);
-  } catch (error) {
+  } catch (error: any) {
     const field = activeDialog()?.querySelector('.dialog-error');
     if (!state) $('login-error').textContent = message(error);
     else if (field) field.textContent = message(error);
@@ -4384,7 +4386,7 @@ function renderMemoryPanel(scope, workspaceId, data) {
     return card;
   }));
 }
-async function loadMemoryPanel(scope, workspaceId = null) {
+async function loadMemoryPanel(scope, workspaceId: any = null) {
   const prefix = scope === 'user' ? 'user' : 'project';
   const el = memoryPanelEls(prefix);
   const token = scope === 'user' ? ++userMemoryToken : ++projectMemoryToken;
@@ -4395,7 +4397,7 @@ async function loadMemoryPanel(scope, workspaceId = null) {
     if ((scope === 'user' ? userMemoryToken : projectMemoryToken) !== token) return;
     if (scope === 'workspace' && $('project').value !== workspaceId) return;
     renderMemoryPanel(scope, workspaceId, data);
-  } catch (err) {
+  } catch (err: any) {
     if ((scope === 'user' ? userMemoryToken : projectMemoryToken) !== token) return;
     el.quota.textContent = '';
     el.list.replaceChildren(element('p', message(err), 'inline-error'));
@@ -4432,18 +4434,18 @@ function openUserMemoryDialog() {
   void loadMemoryPanel('user', null);
 }
 function selectedDefaultModelMode() {
-  const checked = document.querySelector('input[name="default-model-mode"]:checked');
+  const checked: any = document.querySelector('input[name="default-model-mode"]:checked');
   return checked?.value === 'fixed' || checked?.value === 'none' || checked?.value === 'last' ? checked.value : 'last';
 }
 function renderDefaultModelDialogMode() {
   const mode = selectedDefaultModelMode();
-  for (const card of document.querySelectorAll('#default-model-dialog .pref-option')) {
+  for (const card of document.querySelectorAll('#default-model-dialog .pref-option') as any) {
     card.classList.toggle('selected', card.dataset.mode === mode);
   }
   $('pref-fixed-fields').hidden = mode !== 'fixed';
   $('default-model-error').textContent = '';
 }
-function syncDefaultModelDialogFields(preferred = null) {
+function syncDefaultModelDialogFields(preferred: any = null) {
   const engines = availableEngines();
   const multiEngine = engines.length > 1;
   const engField = $('pref-default-engine-field');
@@ -4492,7 +4494,7 @@ function openDefaultModelDialog() {
   const lastNormalized = normalizeSelectionForState(lastRaw);
   const engines = availableEngines();
 
-  for (const input of document.querySelectorAll('input[name="default-model-mode"]')) {
+  for (const input of document.querySelectorAll('input[name="default-model-mode"]') as any) {
     input.checked = input.value === pref.mode;
   }
   const lastText = formatSelectionSummary(lastNormalized, { includeEngine: engines.length > 1 || !lastNormalized.model });
@@ -4676,7 +4678,7 @@ function uploadAttachmentWeb(sessionId, item, onProgress) {
     };
     xhr.onload = () => {
       item.xhr = null;
-      let data = {};
+      let data: any = {};
       try { data = JSON.parse(xhr.responseText || '{}'); } catch {}
       if (xhr.status >= 200 && xhr.status < 300 && data.id) {
         onProgress(100);
@@ -4776,7 +4778,7 @@ async function uploadPendingItem(item, sessionId) {
   item.progress = 2;
   item.error = '';
   refreshUi();
-  let ticker = null;
+  let ticker: any = null;
   const run = (async () => {
     try {
       let uploaded;
@@ -4810,7 +4812,7 @@ async function uploadPendingItem(item, sessionId) {
       item.error = '';
       refreshUi();
       return uploaded;
-    } catch (err) {
+    } catch (err: any) {
       if (err.message === 'UPLOAD_ABORTED' || item.aborted || item.kind === 'local_ref') return null;
       item.status = 'error';
       item.error = message(err);
@@ -4819,7 +4821,7 @@ async function uploadPendingItem(item, sessionId) {
       return null;
     } finally {
       if (ticker) clearInterval(ticker);
-      if (item.uploadPromise === run) item.uploadPromise = null;
+      if (item.uploadPromise === run!) item.uploadPromise = null;
     }
   })();
   item.uploadPromise = run;
@@ -4838,12 +4840,12 @@ function retryAttachment(item) {
     controls();
   }
 }
-function attachLocalFiles(files, { pasted = false, localPathsByName = null } = {}) {
+function attachLocalFiles(files, { pasted = false, localPathsByName = null }: any = {}) {
   const list = [...(files || [])].filter(Boolean);
   if (!list.length) return;
   const targetSession = selected;
-  const addedUploads = [];
-  const addedRefs = [];
+  const addedUploads: any[] = [];
+  const addedRefs: any[] = [];
   for (const file of list) {
     if (pendingAttachments.length + addedRefs.length >= 16) {
       notify('最多可同时附加 16 个文件或路径。');
@@ -4949,7 +4951,7 @@ function releaseOptimisticUploadPreviews(optItem) {
 }
 async function deliverOptimisticItem(sessionId, optItem, isQueuedTarget) {
   try {
-    const attIds = [];
+    const attIds: any[] = [];
     for (const att of optItem.uploadAtts ?? []) {
       if (att.kind === 'local_ref') continue;
       if (att.id) {
@@ -5025,9 +5027,9 @@ async function deliverOptimisticItem(sessionId, optItem, isQueuedTarget) {
     }
     ensureStream({ immediate: true });
     if (!sent?.userEvent && selected === sessionId) {
-      void syncHistory(sessionId, { forceCheck: true });
+      void syncHistory({ forceCheck: true });
     }
-  } catch (err) {
+  } catch (err: any) {
     optItem.status = 'failed';
     optItem.error = message(err);
     renderOptimisticView(sessionId);
@@ -5075,7 +5077,7 @@ function dismissOptimisticItem(sessionId, requestId, isQueued = false) {
   if (removed) releaseOptimisticUploadPreviews(removed);
   renderOptimisticView(sessionId);
 }
-async function sendMessage(requestedMode = null) {
+async function sendMessage(requestedMode: any = null) {
   const p = project(), originalKey = keyFor();
   const rawText = $('draft').value;
   const stagedAtts = [...pendingAttachments];
@@ -5111,7 +5113,7 @@ async function sendMessage(requestedMode = null) {
 
   if (!sessionId) {
     const title = entry.title || newTitle(text), createId = entry.createId || crypto.randomUUID();
-    const options = {};
+    const options: Record<string, any> = {};
     const eng = activeEngine();
     const resolvedAgent = eng && eng !== 'mock' ? eng : null;
     if (resolvedAgent) options.agent = resolvedAgent;
@@ -5142,7 +5144,7 @@ async function sendMessage(requestedMode = null) {
       groups.set(s.workspaceId, true);
       render();
       ensureStream({ immediate: true });
-    } catch (err) {
+    } catch (err: any) {
       // 创建会话失败时无损还原草稿和附件
       if (!$('draft').value.trim()) $('draft').value = rawText;
       pendingAttachments = [...stagedAtts, ...pendingAttachments].slice(0, 16);
@@ -5203,7 +5205,7 @@ async function sendMessage(requestedMode = null) {
   }
   void enqueueSessionSend(sessionId, () => deliverOptimisticItem(sessionId, optItem, isQueuedTarget));
 }
-function requestSend(sendMode = null) {
+function requestSend(sendMode: any = null) {
   if (busy || $('send').hidden) return;
   const missing = pendingSelectionMissing();
   if (missing) {
@@ -5273,7 +5275,7 @@ async function savePassword() {
   if (password === current) throw Error('PASSWORD_UNCHANGED');
   try {
     await action('changePassword', { current, password });
-  } catch (error) {
+  } catch (error: any) {
     if (error.message.includes('LOGIN_REQUIRED')) loginView();
     if (error.message.includes('INCORRECT_CURRENT_PASSWORD')) {
       $('current-password').value = '';
@@ -5286,7 +5288,7 @@ async function savePassword() {
   }
   if (state?.user.id === userId) showAccount('密码已更改。');
 }
-function showAdmin(initialSubTab) {
+function showAdmin(initialSubTab?: any) {
   if (!state?.user.isAdmin || busy) return;
   if (initialSubTab) adminTab = initialSubTab;
   showAdminFeedback();
@@ -5401,7 +5403,7 @@ $('admin-tab-usage').onclick = () => {
   adminTab = 'usage'; renderAdminTabs(); renderUsage();
   void fetchAdminUsage(false);
 };
-for (const btn of document.querySelectorAll('.usage-range-btn')) {
+for (const btn of document.querySelectorAll('.usage-range-btn') as any) {
   btn.onclick = () => {
     if (!btn.dataset.range || btn.dataset.range === usageRange) return;
     usageRange = btn.dataset.range; usageKey = null; renderUsage(); void fetchAdminUsage(false);
@@ -5468,7 +5470,7 @@ $('default-model-menu').onclick = () => openDefaultModelDialog();
 $('default-model-btn').onclick = () => openDefaultModelDialog();
 $('cancel-default-model').onclick = () => $('default-model-dialog').close();
 $('default-model-form').onsubmit = saveDefaultModelDialog;
-for (const input of document.querySelectorAll('input[name="default-model-mode"]')) {
+for (const input of document.querySelectorAll('input[name="default-model-mode"]') as any) {
   input.onchange = () => renderDefaultModelDialogMode();
 }
 $('pref-default-engine').onchange = () => { $('default-model-error').textContent = ''; syncDefaultModelDialogFields(); };
@@ -5656,7 +5658,7 @@ $('file-input').onchange = () => {
   if (files?.length) attachLocalFiles(files, { pasted: false });
 };
 $('draft').addEventListener('paste', e => {
-  const files = [];
+  const files: any[] = [];
   for (const item of e.clipboardData?.items ?? []) {
     if (item.kind === 'file') {
       const file = item.getAsFile();
@@ -5688,8 +5690,8 @@ $('draft').addEventListener('paste', e => {
       for (const cf of clipFiles) {
         if (cf?.name && !byName.has(cf.name)) byName.set(cf.name, cf);
       }
-      const uploadImageFiles = [];
-      const refEntries = [];
+      const uploadImageFiles: any[] = [];
+      const refEntries: any[] = [];
       for (const cf of clipFiles) {
         const isImg = /^image\//.test(cf.mime || '');
         const matchingBlob = files.find(f => f.name === cf.name && /^image\//.test(f.type || ''));
@@ -5768,8 +5770,8 @@ async function writeClipboard(text) {
     return false;
   }
 }
-let hoverTarget = null, hoverShowTimer = null, hoverHideTimer = null;
-function positionFloatingBox(box, x, y, preferAboveRect = null) {
+let hoverTarget: any = null, hoverShowTimer: any = null, hoverHideTimer: any = null;
+function positionFloatingBox(box, x, y, preferAboveRect: any = null) {
   box.style.left = '8px';
   box.style.top = '8px';
   const bw = box.offsetWidth || 220;
@@ -5860,7 +5862,7 @@ function handleRichContextMenu(e) {
   e.stopPropagation();
   hideLinkHover();
   const menu = $('link-context-menu');
-  const items = [];
+  const items: any[] = [];
   const addItem = (label, iconName, onPick) => {
     const btn = element('button', undefined, 'link-menu-item');
     btn.type = 'button';
@@ -5934,7 +5936,7 @@ function getQuestionDraft(questionId) {
 function buildQuestionAnswers(meta, draft) {
   const out = {};
   for (const q of meta?.questions ?? []) {
-    const parts = [];
+    const parts: any[] = [];
     const seen = new Set();
     for (const v of draft.picked[q.id] ?? []) {
       const s = String(v ?? '').trim();
@@ -6037,7 +6039,7 @@ async function submitQuestionCard(card, { skipped = false } = {}) {
     scrollTimelineToBottom($('timeline'), { pin: true });
     void syncHistory({ forceCheck: true });
     void refresh();
-  } catch (err) {
+  } catch (err: any) {
     draft.submitting = false;
     for (const el of card.querySelectorAll('.q-option, .q-other-input')) el.disabled = false;
     syncQuestionCardControls(card, questionId);
@@ -6315,10 +6317,11 @@ $('scroll-bottom-btn').onclick = () => {
   $('scroll-bottom-btn').classList.remove('has-new');
   updateScrollBottomBtn();
 };
-document.addEventListener('pointerdown', e => {
-  if (!$('link-context-menu').hidden && !e.target.closest('#link-context-menu')) hideLinkMenu();
-  if (!$('link-hover-card').hidden && !e.target.closest('#link-hover-card, .md-file, a.md-link')) hideLinkHover();
-  if (ctxPopoverOpen && !e.target.closest('#ctx-popover, #ctx-meter-btn')) closeCtxPopover(true);
+document.addEventListener('pointerdown', (e: any) => {
+  const t = e.target;
+  if (!$('link-context-menu').hidden && !t?.closest?.('#link-context-menu')) hideLinkMenu();
+  if (!$('link-hover-card').hidden && !t?.closest?.('#link-hover-card, .md-file, a.md-link')) hideLinkHover();
+  if (ctxPopoverOpen && !t?.closest?.('#ctx-popover, #ctx-meter-btn')) closeCtxPopover(true);
 });
 document.addEventListener('keydown', e => {
   if ($('image-preview-dialog').open) {
@@ -6459,8 +6462,8 @@ async function refreshBrowserStatus() {
       };
     }
     renderBrowserDialog();
-  } catch (err) {
-    setBrowserFeedback(msg(err), true);
+  } catch (err: any) {
+    setBrowserFeedback(message(err), true);
   }
 }
 
@@ -6483,8 +6486,8 @@ async function runBrowserAction(fn, okText = '') {
     if (res && res.settings) browserStatus = res;
     if (okText) setBrowserFeedback(okText, false);
     return res;
-  } catch (err) {
-    setBrowserFeedback(msg(err), true);
+  } catch (err: any) {
+    setBrowserFeedback(message(err), true);
   } finally {
     browserBusy = false;
     renderBrowserDialog();
@@ -6563,8 +6566,8 @@ function switchPluginsTab(nextTab) {
 
 function syncPluginFormTransportUI() {
   const isHttp = $('plugin-f-transport').value === 'http';
-  for (const el of document.querySelectorAll('#plugins-edit-form .plugin-stdio-only')) el.hidden = isHttp;
-  for (const el of document.querySelectorAll('#plugins-edit-form .plugin-http-only')) el.hidden = !isHttp;
+  for (const el of document.querySelectorAll('#plugins-edit-form .plugin-stdio-only') as any) el.hidden = isHttp;
+  for (const el of document.querySelectorAll('#plugins-edit-form .plugin-http-only') as any) el.hidden = !isHttp;
 }
 
 function resetPluginForm() {
@@ -6614,7 +6617,7 @@ function parsePluginArgsInput(raw) {
   if (text.includes('\n')) {
     return text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   }
-  const out = [];
+  const out: any[] = [];
   const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
   let m;
   while ((m = re.exec(text))) {
@@ -6722,7 +6725,7 @@ function renderInstalledPlugins() {
     toggleInput.checked = Boolean(plugin.enabled);
     toggleInput.disabled = pluginsBusy;
     toggleInput.setAttribute('aria-label', `开关插件 ${plugin.name}`);
-    toggleInput.onchange = e => {
+    toggleInput.onchange = (e: any) => {
       const nextOn = Boolean(e.target.checked);
       if (nextOn && plugin.risk === 'high') {
         const ok = confirm(`「${plugin.name}」属于高权限插件（可直接操作你的屏幕、鼠标与键盘）。\n请确保你在电脑旁看管，随时可点击关闭或「全部停用」终止进程。\n\n确定启用吗？`);
@@ -6824,7 +6827,7 @@ function renderInstalledPlugins() {
           cb.type = 'checkbox';
           cb.checked = Boolean(t.enabled);
           cb.disabled = pluginsBusy || Boolean(t.blockedByReadOnly);
-          cb.onchange = e => {
+          cb.onchange = (e: any) => {
             const on = Boolean(e.target.checked);
             void runPluginAction(async () => {
               const res = await action('pluginsSetToolEnabled', { pluginId: plugin.id, toolName: t.name, enabled: on });
@@ -6900,7 +6903,7 @@ function renderPresetsAndRegistry() {
     if (pluginsRegistrySearching) {
       regBox.replaceChildren(element('p', '正在查询官方 MCP Registry…', 'plugin-hint'));
     } else if (pluginsRegistryError) {
-      regBox.replaceChildren(element('p', msg(pluginsRegistryError), 'plugin-err'));
+      regBox.replaceChildren(element('p', message({ message: pluginsRegistryError }), 'plugin-err'));
     } else if (!pluginsRegistryResults.length) {
       regBox.replaceChildren(element('p', '输入关键词搜索开源 MCP Server（来自 registry.modelcontextprotocol.io），支持一键带入安装。', 'plugin-hint'));
     } else {
@@ -6920,7 +6923,7 @@ function renderPresetsAndRegistry() {
         addBtn.type = 'button';
         addBtn.disabled = pluginsBusy;
         addBtn.onclick = () => {
-          const rawSlug = String(item.registryName || item.name || 'mcp').split('/').pop().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[^a-z0-9]+/, '').slice(0, 20) || 'mcp-plugin';
+          const rawSlug = String(item.registryName || item.name || 'mcp').split('/').pop()!.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[^a-z0-9]+/, '').slice(0, 20) || 'mcp-plugin';
           loadPluginIntoForm({
             id: rawSlug,
             name: item.name,
@@ -6965,8 +6968,8 @@ async function refreshPluginsStatus() {
     pluginsStatus = await action('pluginsStatus');
     if (pluginsStatus?.summary && state) state.localPlugins = pluginsStatus.summary;
     renderPluginsDialog();
-  } catch (err) {
-    setPluginsFeedback(msg(err), true);
+  } catch (err: any) {
+    setPluginsFeedback(message(err), true);
   }
 }
 
@@ -6990,8 +6993,8 @@ async function runPluginAction(fn) {
       pluginsStatus = nextStatus;
       if (state) state.localPlugins = nextStatus.summary;
     }
-  } catch (err) {
-    setPluginsFeedback(msg(err), true);
+  } catch (err: any) {
+    setPluginsFeedback(message(err), true);
   } finally {
     pluginsBusy = false;
     renderPluginsDialog();
@@ -7086,7 +7089,7 @@ $('plugins-registry-form').onsubmit = async e => {
       pluginsRegistryResults = [];
       pluginsRegistryError = res?.error || 'REGISTRY_UNAVAILABLE';
     }
-  } catch (err) {
+  } catch (err: any) {
     pluginsRegistryResults = [];
     pluginsRegistryError = err?.message || 'REGISTRY_UNAVAILABLE';
   } finally {
@@ -7382,7 +7385,7 @@ $('stop').onclick = () => {
   if (turn) void perform(() => action('stop', { sessionId: selected, turnId: turn.id, requestId: crypto.randomUUID() }));
 };
 for (const dialog of document.querySelectorAll('dialog')) {
-  dialog.querySelector('.dialog-close').onclick = () => { if (!busy) dialog.close(); };
+  (dialog.querySelector('.dialog-close') as any).onclick = () => { if (!busy) dialog.close(); };
   dialog.addEventListener('close', () => scheduleBrowserDockSync(true));
   dialog.addEventListener('cancel', e => { if (busy) e.preventDefault(); });
   dialog.addEventListener('click', e => {

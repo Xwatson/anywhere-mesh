@@ -404,7 +404,9 @@ export async function startServer(config) {
       const [name, type] = assets.get(path)!;
       const contentType = type.startsWith('text/') || type.includes('json') ? type + '; charset=utf-8' : type;
       res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-store' });
-      res.end(readFileSync(new URL('./ui/' + name, import.meta.url))); return;
+      const localUi = new URL('./ui/' + name, import.meta.url);
+      const assetUrl = existsSync(localUi) ? localUi : new URL('../../dist/ui/' + name, import.meta.url);
+      res.end(readFileSync(assetUrl)); return;
     }
     if (path === '/api/auth/login' && req.method === 'POST') {
       const signed = directory.login(await body(req), req.socket.remoteAddress);

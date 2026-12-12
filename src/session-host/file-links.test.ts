@@ -11,7 +11,7 @@ import { grantFor } from '../execution/grants.ts';
 import { SessionHost } from './runtime.ts';
 import { AntigravityTurns } from './antigravity-turns.ts';
 import { sanitizeHostPlaceholderLinks } from './file-links.ts';
-import { renderLive, renderThread } from '../account-devices/ui/thread.js';
+import { renderLive, renderThread } from '../account-devices/ui/thread.ts';
 
 class MiniNode {
   localName: string;

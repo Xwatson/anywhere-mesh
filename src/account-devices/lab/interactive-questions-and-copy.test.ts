@@ -18,7 +18,7 @@ import { grantFor } from '../../execution/grants.ts';
 import { SessionHost } from '../../session-host/runtime.ts';
 import { CodexTurns } from '../../session-host/codex-turns.ts';
 import { AntigravityTurns } from '../../session-host/antigravity-turns.ts';
-import { extractLegacyQuestionPrompt, renderThread } from '../ui/thread.js';
+import { extractLegacyQuestionPrompt, renderThread } from '../ui/thread.ts';
 
 const require = createRequire(import.meta.url);
 const contract = require('../contract.cjs');

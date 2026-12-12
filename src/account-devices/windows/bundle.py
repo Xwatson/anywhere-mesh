@@ -3,17 +3,25 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import os
+import shutil
+import subprocess
 import sys
 import tarfile
 import zipfile
 
 ws_archive, dc_archive, output = map(Path, sys.argv[1:])
 root = Path(__file__).resolve().parents[3]
-modules = root / "src"
+raw_modules = root / "src"
+node_bin = os.environ.get("NODE_BIN") or shutil.which("node")
+if not node_bin:
+    raise SystemExit("node executable not found; required to compile TypeScript runtime")
+subprocess.run([node_bin, str(root / "scripts/build-runtime.ts")], cwd=str(root), check=True)
+modules = root / "dist" / "src"
 WS_INTEGRITY = "sha512-Ydggc987+RO0AnWtZ/7Wq9FtNvcrL1b/RO0ud9mWjUPgDrsAAwQSF51sm2hm1XofbU/4jkpGEsLFsZZxU+1DOg=="
 lock = root / "package-lock.json"
 ws_integrity = json.loads(lock.read_text())["packages"]["node_modules/ws"]["integrity"] if lock.exists() else WS_INTEGRITY
-vendor = json.loads((modules / "desktop-commander/vendor/provenance.json").read_text())
+vendor = json.loads((raw_modules / "desktop-commander/vendor/provenance.json").read_text())
 if "sha512-" + base64.b64encode(hashlib.sha512(ws_archive.read_bytes()).digest()).decode() != ws_integrity:
     raise SystemExit("ws archive checksum mismatch")
 if hashlib.sha256(dc_archive.read_bytes()).hexdigest() != vendor["sha256"]:
@@ -39,7 +47,7 @@ with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as bundle:
     for module, names in files.items():
         for name in names:
             path = modules / module / name
-            add(path.relative_to(root).as_posix(), path.read_bytes())
+            add(f"src/{module}/{name}", path.read_bytes())
     with tarfile.open(ws_archive, "r:gz") as tar:
         for member in tar.getmembers():
             path = Path(member.name)

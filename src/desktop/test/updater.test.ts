@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
+import { stripTypeScriptTypes } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_UPDATE_PUBLIC_KEY,
@@ -1065,8 +1066,8 @@ test('snapshot exposes canInstallReason for macOS translocation, readonly, dev m
 });
 
 test('UI localUpdateImpact ignores remote machine active turns and warns non-blockingly about local tasks & bg processes', () => {
-  const appPath = resolve(repoRoot, 'src/account-devices/ui/app.js');
-  const appSrc = readFileSync(appPath, 'utf8');
+  const appPath = resolve(repoRoot, 'src/account-devices/ui/app.ts');
+  const appSrc = stripTypeScriptTypes(readFileSync(appPath, 'utf8'));
   const start = appSrc.indexOf('function localUpdateImpact()');
   const end = appSrc.indexOf('function formatUpdateTime(ts)');
   assert.ok(start > 0 && end > start, 'localUpdateImpact block must exist in ui/app.js');

@@ -73,6 +73,7 @@ mkdir -p "$tools/node_modules"
 cp -R "$stage/$node_dist/lib/node_modules/npm" "$tools/node_modules/npm"
 install -m 755 "$(find "$stage/easytier" -type f -name easytier-core)" "$tools/easytier-core"
 
+"$tools/node" scripts/build-runtime.ts
 version=$("$tools/node" -p 'require("./package.json").version')
 python3 - "$resources/app" "$stage/ws-8.22.0.tgz" "$version" <<'PY'
 import base64
@@ -93,8 +94,8 @@ if integrity != manifest["WS_INTEGRITY"]:
 
 for module, filenames in manifest["APP_FILES"].items():
     for filename in filenames:
-        source = Path("src") / module / filename
-        target = app / source
+        source = Path("dist/src") / module / filename
+        target = app / "src" / module / filename
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
 

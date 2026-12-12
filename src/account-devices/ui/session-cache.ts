@@ -237,7 +237,7 @@ export function trimRecordForCache(
       schemaVersion: CACHE_SCHEMA_VERSION,
     };
   }
-  const keptRev = [];
+  const keptRev: any[] = [];
   let bytes = 0;
   for (let i = normalized.length - 1; i >= 0; i--) {
     const row = normalized[i];
@@ -281,7 +281,7 @@ export function createSessionCache({
   indexedDBImpl = typeof indexedDB !== 'undefined' ? indexedDB : null,
 } = {}) {
   const memory = new Map();
-  let dbPromise = null;
+  let dbPromise: Promise<any> | null = null;
 
   function touchMemory(key, value) {
     memory.delete(key);
@@ -322,7 +322,7 @@ export function createSessionCache({
 
   async function pruneDb(db) {
     if (!db) return;
-    await new Promise(resolve => {
+    await new Promise<void>(resolve => {
       try {
         const tx = db.transaction('sessions', 'readwrite');
         const store = tx.objectStore('sessions');
@@ -403,7 +403,7 @@ export function createSessionCache({
       touchMemory(key, entry);
       const db = await openDb();
       if (!db) return entry;
-      await new Promise(resolve => {
+      await new Promise<void>(resolve => {
         try {
           const tx = db.transaction('sessions', 'readwrite');
           tx.objectStore('sessions').put(entry);
@@ -424,7 +424,7 @@ export function createSessionCache({
       memory.delete(key);
       const db = await openDb();
       if (!db) return;
-      await new Promise(resolve => {
+      await new Promise<void>(resolve => {
         try {
           const tx = db.transaction('sessions', 'readwrite');
           tx.objectStore('sessions').delete(key);
@@ -447,7 +447,7 @@ export function createSessionCache({
       }
       const db = await openDb();
       if (!db) return;
-      await new Promise(resolve => {
+      await new Promise<void>(resolve => {
         try {
           const tx = db.transaction('sessions', 'readwrite');
           const curReq = tx.objectStore('sessions').openCursor();
@@ -477,7 +477,7 @@ export function createSessionCache({
       }
       const db = await openDb();
       if (!db) return;
-      await new Promise(resolve => {
+      await new Promise<void>(resolve => {
         try {
           const tx = db.transaction('sessions', 'readwrite');
           const curReq = tx.objectStore('sessions').openCursor();
@@ -519,11 +519,11 @@ function normalizeSeq(value) {
 export function createSidebarStatusTracker({
   storage = undefined,
   storageKeyPrefix = DEFAULT_SIDEBAR_STATUS_PREFIX,
-} = {}) {
-  let currentUserId = null;
-  let activeIds = new Set();
-  let unreadDoneIds = new Set();
-  let seenSeq = new Map();
+}: any = {}) {
+  let currentUserId: string | null = null;
+  let activeIds = new Set<string>();
+  let unreadDoneIds = new Set<string>();
+  let seenSeq = new Map<string, number>();
 
   function getStorage() {
     return storage === undefined ? resolveDefaultStorage() : storage;
@@ -559,7 +559,7 @@ export function createSidebarStatusTracker({
       }
       if (parsed?.seenSeq && typeof parsed.seenSeq === 'object' && !Array.isArray(parsed.seenSeq)) {
         for (const [id, seq] of Object.entries(parsed.seenSeq)) {
-          if (typeof id === 'string' && id && Number.isSafeInteger(seq) && seq >= 0) {
+          if (typeof id === 'string' && id && typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0) {
             seenSeq.set(id, seq);
           }
         }
@@ -588,7 +588,7 @@ export function createSidebarStatusTracker({
   }
 
   return {
-    syncSessions(userId, sessions, { viewingSessionId = null, compactingSessionId = null } = {}) {
+    syncSessions(userId, sessions, { viewingSessionId = null, compactingSessionId = null }: any = {}) {
       if (!ensureUser(userId) || !Array.isArray(sessions)) return;
       let dirty = false;
       const validIds = new Set();
@@ -600,7 +600,7 @@ export function createSidebarStatusTracker({
         const isViewing = Boolean(viewingSessionId && viewingSessionId === s.id);
         const wasActive = activeIds.has(s.id);
         const hasSeen = seenSeq.has(s.id);
-        const prevSeq = hasSeen ? seenSeq.get(s.id) : null;
+        const prevSeq = hasSeen ? (seenSeq.get(s.id) ?? 0) : 0;
 
         if (inProgress) {
           if (!wasActive) { activeIds.add(s.id); dirty = true; }
@@ -650,11 +650,11 @@ export function createSidebarStatusTracker({
       if (dirty) persist();
     },
 
-    markRead(userId, sessionId, lastSeq = null) {
+    markRead(userId, sessionId, lastSeq: number | null = null) {
       if (!sessionId || !ensureUser(userId)) return;
       let dirty = false;
       if (unreadDoneIds.delete(sessionId)) dirty = true;
-      if (Number.isSafeInteger(lastSeq) && lastSeq >= 0) {
+      if (typeof lastSeq === 'number' && Number.isSafeInteger(lastSeq) && lastSeq >= 0) {
         const prev = seenSeq.get(sessionId);
         const next = prev == null ? lastSeq : Math.max(prev, lastSeq);
         if (prev !== next) {
@@ -665,12 +665,12 @@ export function createSidebarStatusTracker({
       if (dirty) persist();
     },
 
-    markEndedAndRead(userId, sessionId, lastSeq = null) {
+    markEndedAndRead(userId, sessionId, lastSeq: number | null = null) {
       if (!sessionId || !ensureUser(userId)) return;
       let dirty = false;
       if (activeIds.delete(sessionId)) dirty = true;
       if (unreadDoneIds.delete(sessionId)) dirty = true;
-      if (Number.isSafeInteger(lastSeq) && lastSeq >= 0) {
+      if (typeof lastSeq === 'number' && Number.isSafeInteger(lastSeq) && lastSeq >= 0) {
         const prev = seenSeq.get(sessionId);
         const next = prev == null ? lastSeq : Math.max(prev, lastSeq);
         if (prev !== next) {
@@ -690,7 +690,7 @@ export function createSidebarStatusTracker({
       if (dirty) persist();
     },
 
-    getIndicator(session, { compactingSessionId = null, optimisticSending = false } = {}) {
+    getIndicator(session, { compactingSessionId = null, optimisticSending = false }: any = {}) {
       if (!session || typeof session.id !== 'string') return 'idle';
       if (session.activeTurn?.queued) return 'queued';
       if (

@@ -35,7 +35,11 @@ if [[ -f "$SCRIPT_DIR/../resources/app/src/account-devices/linux-agent.mjs" ]]; 
   DEFAULT_CA="$APP_ROOT/resources/tools/ca.crt"
 else
   REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-  AGENT_JS="$REPO_ROOT/src/account-devices/linux-agent.mjs"
+  if [[ -f "$REPO_ROOT/src/account-devices/linux-agent.mjs" ]]; then
+    AGENT_JS="$REPO_ROOT/src/account-devices/linux-agent.mjs"
+  else
+    AGENT_JS="$REPO_ROOT/src/account-devices/linux-agent.ts"
+  fi
   NODE_BIN="${ANYWHERE_MESH_NODE:-$(command -v node)}"
   DEFAULT_EASYTIER="${ANYWHERE_MESH_EASYTIER:-$(command -v easytier-core 2>/dev/null || true)}"
   DEFAULT_CA="${ANYWHERE_MESH_CA:-${XDG_DATA_HOME:-$HOME/.local/share}/AnywhereMesh/ca.crt}"

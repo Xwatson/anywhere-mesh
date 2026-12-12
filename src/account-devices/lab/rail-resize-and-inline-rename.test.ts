@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { stripTypeScriptTypes } from 'node:module';
 
 const indexHtml = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
 const styleCss = readFileSync(new URL('../ui/style.css', import.meta.url), 'utf8');
-const appSrc = readFileSync(new URL('../ui/app.js', import.meta.url), 'utf8');
+const appSrc = stripTypeScriptTypes(readFileSync(new URL('../ui/app.ts', import.meta.url), 'utf8'));
 
 class FakeClassList {
   el: any;

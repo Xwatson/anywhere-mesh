@@ -8,7 +8,8 @@ const MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
 
 export function utf8ToBase64(text) {
   const str = String(text ?? '');
-  if (typeof Buffer !== 'undefined') return Buffer.from(str, 'utf8').toString('base64');
+  const B = (globalThis as any).Buffer;
+  if (typeof B !== 'undefined') return B.from(str, 'utf8').toString('base64');
   const bytes = new TextEncoder().encode(str);
   let bin = '';
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
@@ -47,7 +48,7 @@ export function buildLineDiff(oldText, newText, { contextLines = 3, maxRows = 40
 
   const aMid = a.slice(prefix, a.length - suffix);
   const bMid = b.slice(prefix, b.length - suffix);
-  const rawOps = [];
+  const rawOps: any[] = [];
 
   for (let i = 0; i < prefix; i++) rawOps.push({ kind: 'ctx', oldLine: i + 1, newLine: i + 1, text: a[i] });
 
@@ -100,7 +101,7 @@ export function buildLineDiff(oldText, newText, { contextLines = 3, maxRows = 40
     for (let k = lo; k <= hi; k++) keep[k] = 1;
   }
 
-  const rows = [];
+  const rows: any[] = [];
   let skipping = false;
   for (let idx = 0; idx < rawOps.length; idx++) {
     if (additions === 0 && deletions === 0 ? idx < 20 : keep[idx]) {
@@ -122,8 +123,8 @@ export function buildLineDiff(oldText, newText, { contextLines = 3, maxRows = 40
 
 export function parsePatchSections(patchText, { maxRows = 450 } = {}) {
   const lines = String(patchText ?? '').replace(/\r\n/g, '\n').split('\n');
-  const files = [];
-  let current = null;
+  const files: any[] = [];
+  let current: any = null;
   let totalAdd = 0, totalDel = 0, totalRows = 0;
   let truncated = false;
 
@@ -215,17 +216,17 @@ const BIG_OPS = new Set(['sum', 'prod', 'coprod', 'int', 'iint', 'iiint', 'oint'
 const FUNC_NAMES = new Set(['sin', 'cos', 'tan', 'cot', 'sec', 'csc', 'arcsin', 'arccos', 'arctan', 'sinh', 'cosh', 'tanh', 'log', 'ln', 'exp', 'lim', 'limsup', 'liminf', 'max', 'min', 'sup', 'inf', 'det', 'dim', 'gcd', 'lcm', 'Pr', 'mod', 'bmod', 'pmod', 'arg', 'deg', 'hom', 'ker', 'rank']);
 const BLACKBOARD = { R: 'ℝ', N: 'ℕ', Z: 'ℤ', Q: 'ℚ', C: 'ℂ', F: '𝔽', E: '𝔼', P: 'ℙ', H: 'ℍ' };
 
-function ml(tag, text, attrs) {
+function ml(tag: string, text?: any, attrs?: any): any {
   const node = document.createElementNS(MATHML_NS, tag);
   if (attrs) {
-    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
   }
   if (text !== undefined) node.textContent = text;
   return node;
 }
 
 function tokenizeLatex(src) {
-  const tokens = [];
+  const tokens: any[] = [];
   let i = 0;
   while (i < src.length) {
     const ch = src[i];
@@ -263,8 +264,8 @@ function tokenizeLatex(src) {
   return tokens;
 }
 
-function parseLatexExpr(tokens, state, displayMode, stopPred = null) {
-  const items = [];
+function parseLatexExpr(tokens, state, displayMode, stopPred: any = null) {
+  const items: any[] = [];
   while (state.i < tokens.length) {
     const tok = tokens[state.i];
     if (stopPred && stopPred(tok)) break;
@@ -292,7 +293,7 @@ function parseLatexExpr(tokens, state, displayMode, stopPred = null) {
   return row;
 }
 
-function wrapScripts(tag, base, a, b) {
+function wrapScripts(tag: string, base: any, a: any, b?: any): any {
   const el = ml(tag);
   el.append(base, a);
   if (b) el.append(b);
@@ -307,7 +308,7 @@ function readRawGroupText(tokens, state) {
   }
   state.i++;
   let depth = 1;
-  const parts = [];
+  const parts: any[] = [];
   while (state.i < tokens.length && depth > 0) {
     const t = tokens[state.i++];
     if (t.type === '{') depth++;
@@ -350,7 +351,7 @@ function parseLatexAtom(tokens, state, displayMode) {
     return row;
   }
   if (cmd === 'sqrt') {
-    let idx = null;
+    let idx: any = null;
     if (tokens[state.i]?.type === '[') {
       state.i++;
       idx = parseLatexExpr(tokens, state, false, t => t.type === ']');
@@ -507,7 +508,7 @@ function measureTextPx(text, fontSize = 13) {
 
 function wrapLabelLines(label, maxChars = 22) {
   const raw = String(label || '').replace(/<br\s*\/?>/gi, '\n').replace(/\\n/g, '\n');
-  const out = [];
+  const out: any[] = [];
   for (const seg of raw.split('\n')) {
     const s = seg.trim();
     if (!s) continue;
@@ -557,7 +558,7 @@ function parseNodeToken(raw) {
   return null;
 }
 
-function layoutAndRenderGraph({ nodes, edges, subgraphs = [], direction = 'TD' }) {
+function layoutAndRenderGraph({ nodes, edges, subgraphs = [], direction = 'TD' }: any) {
   if (!nodes.size) return null;
   const horiz = direction === 'LR' || direction === 'RL';
   const reversed = direction === 'RL' || direction === 'BT';
@@ -579,7 +580,7 @@ function layoutAndRenderGraph({ nodes, edges, subgraphs = [], direction = 'TD' }
 
   // Assign layers (DAG longest path with cycle protection)
   const ids = [...nodes.keys()];
-  const adj = new Map(ids.map(id => [id, []]));
+  const adj = new Map<any, any[]>(ids.map(id => [id, []]));
   const indeg = new Map(ids.map(id => [id, 0]));
   for (const e of edges) {
     if (e.from === e.to) continue;
@@ -590,7 +591,7 @@ function layoutAndRenderGraph({ nodes, edges, subgraphs = [], direction = 'TD' }
   const queue = ids.filter(id => (indeg.get(id) ?? 0) === 0);
   if (!queue.length) queue.push(ids[0]);
   const visited = new Set();
-  const order = [];
+  const order: any[] = [];
   while (queue.length) {
     const u = queue.shift();
     if (visited.has(u)) continue;
@@ -600,7 +601,7 @@ function layoutAndRenderGraph({ nodes, edges, subgraphs = [], direction = 'TD' }
       if (!visited.has(v)) {
         layer.set(v, Math.max(layer.get(v) ?? 0, (layer.get(u) ?? 0) + 1));
         indeg.set(v, (indeg.get(v) ?? 1) - 1);
-        if (indeg.get(v) <= 0) queue.push(v);
+        if ((indeg.get(v) ?? 0) <= 0) queue.push(v);
       }
     }
   }
@@ -621,7 +622,7 @@ function layoutAndRenderGraph({ nodes, edges, subgraphs = [], direction = 'TD' }
     for (const id of ids) layer.set(id, maxLayer - (layer.get(id) ?? 0));
   }
 
-  const groups = Array.from({ length: maxLayer + 1 }, () => []);
+  const groups: any[][] = Array.from({ length: maxLayer + 1 }, () => []);
   for (const id of order) groups[layer.get(id) ?? 0].push(nodes.get(id));
 
   const GAP_MAJOR = horiz ? 72 : 58;
@@ -766,9 +767,9 @@ function renderMermaidFlowchart(lines) {
   const header = lines[0].match(/^(?:flowchart|graph)\s+(TD|TB|BT|RL|LR)\b/i);
   const direction = (header?.[1] || 'TD').toUpperCase();
   const nodes = new Map();
-  const edges = [];
-  const subgraphs = [];
-  const sgStack = [];
+  const edges: any[] = [];
+  const subgraphs: any[] = [];
+  const sgStack: any[] = [];
 
   const upsert = tok => {
     if (!tok) return null;
@@ -810,7 +811,7 @@ function renderMermaidFlowchart(lines) {
 
     // Split chained edges on a single line (e.g. A[Start] --> B{Check} -->|Yes| C[Done])
     let rest = line;
-    const segments = [];
+    const segments: any[] = [];
     while (rest) {
       const m = rest.match(EDGE_RE);
       if (!m) { segments.push({ node: rest.trim() }); break; }
@@ -845,11 +846,11 @@ function renderMermaidFlowchart(lines) {
 }
 
 function renderMermaidSequence(lines) {
-  const actors = [];
+  const actors: any[] = [];
   const actorById = new Map();
-  const events = [];
+  const events: any[] = [];
 
-  const ensureActor = (id, label) => {
+  const ensureActor = (id: any, label?: any) => {
     const cleanId = id.trim();
     if (!cleanId) return null;
     if (!actorById.has(cleanId)) {
@@ -953,10 +954,10 @@ function renderMermaidSequence(lines) {
 
 function renderMermaidState(lines) {
   const nodes = new Map();
-  const edges = [];
+  const edges: any[] = [];
   let dotCount = 0;
 
-  const upsert = (rawId, label) => {
+  const upsert = (rawId: any, label?: any) => {
     const id = rawId.trim();
     if (id === '[*]') {
       const dotId = `__dot_${++dotCount}`;
@@ -985,7 +986,7 @@ function renderMermaidState(lines) {
 
 function renderMermaidPie(lines) {
   let title = '';
-  const slices = [];
+  const slices: any[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].replace(/%%.*$/, '').trim();
     if (!line) continue;

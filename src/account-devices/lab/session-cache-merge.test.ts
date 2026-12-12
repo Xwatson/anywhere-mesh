@@ -13,7 +13,7 @@ import {
   mergeOlderPage,
   mergeServerTail,
   trimRecordForCache,
-} from '../ui/session-cache.js';
+} from '../ui/session-cache.ts';
 
 function makeRow(seq, type = 'user_message', extra = {}) {
   if (type === 'user_message') return { seq, ts: seq * 1000, event: { type, text: `msg ${seq}`, ...extra } };
@@ -41,7 +41,7 @@ test('decideSyncPlan distinguishes empty, up-to-date, incremental, large-gap tai
   // Huge forward gap -> tail_merge
   const huge = decideSyncPlan(local, { ...baseTarget, lastSeq: 500 });
   assert.equal(huge.action, 'tail_merge');
-  assert.ok(huge.beforeSeq >= 501);
+  assert.ok((huge.beforeSeq ?? 0) >= 501);
 
   // Epoch changed -> reset tail
   const reset = decideSyncPlan(local, { ...baseTarget, historyEpoch: 'ep2', lastSeq: 10 });
@@ -110,7 +110,7 @@ test('mergeIncrementalPage preserves older history on SSE overlap, detects gaps,
     throughSeq: 13,
   });
   assert.equal(overlap.status, 'merged');
-  assert.deepEqual(overlap.added.map(r => r.seq), [13]);
+  assert.deepEqual(overlap.added!.map(r => r.seq), [13]);
   assert.deepEqual(overlap.state.events.map(r => r.seq), [10, 11, 12, 13]);
   assert.equal(overlap.state.firstSeq, 10);
   assert.equal(overlap.state.hasOlder, true);
@@ -242,7 +242,7 @@ test('createSessionCache persists to IndexedDB backend and hydrates cold memory 
                     return r;
                   },
                   index() {
-                    return { openCursor() { const r = {}; queueMicrotask(() => { r.result = null; r.onsuccess?.(); }); return r; } };
+                    return { openCursor() { const r: Record<string, any> = {}; queueMicrotask(() => { r.result = null; r.onsuccess?.(); }); return r; } };
                   },
                   openCursor() {
                     const r: Record<string, any> = {};

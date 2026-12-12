@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { renderThread, renderLive } from '../ui/thread.js';
-import { buildLineDiff, parsePatchSections, renderMathNode, renderMermaidToSvg, svgToDataUrl } from '../ui/rich-render.js';
+import { renderThread, renderLive } from '../ui/thread.ts';
+import { buildLineDiff, parsePatchSections, renderMathNode, renderMermaidToSvg, svgToDataUrl } from '../ui/rich-render.ts';
 import { SessionHost } from '../../session-host/runtime.ts';
 import { linuxWorkspace } from '../linux-workspace.ts';
 

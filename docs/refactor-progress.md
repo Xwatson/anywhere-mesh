@@ -13,8 +13,9 @@
 
 ## 里程碑清单
 
-### Phase 0（已完成于 main `1e99d3b`）
+### Phase 0（已完成于 main `1e99d3b`，并已补充断连/重启自愈 `d1fc501`）
 - [x] 无人值守模式（`options.autonomous`、长任务工具预算、自动续跑、`>=75%` 自动压缩、安全刹车、前端开关、测试与美区热更发布）
+- [x] 无人值守断连与宿主重启自愈（美区 `/etc/needrestart/conf.d/99-anywhere-wan.conf` 排除自动重启、`runtime.ts` 断连自动重连恢复 + 连续断连上限刹车 + 关机重启后延迟续跑）
 
 ### Phase 1：TypeScript 工具链搭建 + 底层核心模块迁移与增强
 - [x] **1.1 TS 工具链与脚本**：安装 `typescript`、`@types/node`；新增 `tsconfig.json`、`tsconfig.ui.json`、统一构建脚本 `scripts/build-client.mjs` / `scripts/build-ui.mjs`；验证 `tsc --noEmit` 与 Node 24 直跑 `.ts` 测试。

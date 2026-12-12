@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import vm from 'node:vm';
+import { stripTypeScriptTypes } from 'node:module';
 import { SessionStore } from '../../session-host/store.ts';
-import { createTimelineAutoScroll, fmtDuration, formatTokenCount, formatTurnEndFullTime, formatTurnEndTime, highlightCode, renderLive, renderThread } from '../ui/thread.js';
+import { createTimelineAutoScroll, fmtDuration, formatTokenCount, formatTurnEndFullTime, formatTurnEndTime, highlightCode, renderLive, renderThread } from '../ui/thread.ts';
 
 test('SessionStore.pageBefore loads tail 16 messages aligned on user_message and paginates backward losslessly', t => {
   const dir = mkdtempSync(join(tmpdir(), 'anywhere-paginate-'));
@@ -320,7 +321,7 @@ test('createTimelineAutoScroll stays pinned by default across large height/resiz
 });
 
 test('app.js wires createTimelineAutoScroll with ResizeObserver and media load auto-follow', () => {
-  const appJs = readFileSync(new URL('../ui/app.js', import.meta.url), 'utf8');
+  const appJs = stripTypeScriptTypes(readFileSync(new URL('../ui/app.ts', import.meta.url), 'utf8'));
   assert.match(appJs, /createTimelineAutoScroll/);
   assert.match(appJs, /timelineResizeObserver\s*=\s*new ResizeObserver/);
   assert.match(appJs, /area\.addEventListener\('load'/);
@@ -345,7 +346,7 @@ test('fmtDuration formats sub-second, seconds, minutes, and hours concisely with
 });
 
 test('formatTurnEndTime and formatTurnEndFullTime convert server UTC timestamps to client local timezone', () => {
-  const threadUrl = new URL('../ui/thread.js', import.meta.url).href;
+  const threadUrl = new URL('../ui/thread.ts', import.meta.url).href;
   const runInTz = tz => {
     const script = `
       const { formatTurnEndTime, formatTurnEndFullTime } = await import(process.argv[1]);
@@ -488,7 +489,7 @@ test('renderThread renders client-local end time followed by compact duration in
 
 test('cached-session history sync indicator is rendered at the bottom of #timeline below #events', () => {
   const html = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
-  const appJs = readFileSync(new URL('../ui/app.js', import.meta.url), 'utf8');
+  const appJs = stripTypeScriptTypes(readFileSync(new URL('../ui/app.ts', import.meta.url), 'utf8'));
 
   const timelineIdx = html.indexOf('id="timeline"');
   const loadOlderIdx = html.indexOf('id="load-older"');
@@ -823,7 +824,7 @@ test('renderThread renders turn_notice banner with latest-only continue button a
 
 test('new chat requires explicit engine, model, and effort selection while preserving legacy existing-session defaults', () => {
   const html = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
-  const appSrc = readFileSync(new URL('../ui/app.js', import.meta.url), 'utf8');
+  const appSrc = stripTypeScriptTypes(readFileSync(new URL('../ui/app.ts', import.meta.url), 'utf8'));
 
   assert.ok(!html.includes('发给 Codex'), 'index.html should not hardcode 发给 Codex');
   assert.match(html, /<span id="engine" class="engine" hidden>.*<span id="engine-name">AI<\/span><\/span>/);
@@ -832,8 +833,8 @@ test('new chat requires explicit engine, model, and effort selection while prese
   const helperEnd = appSrc.indexOf('function notify(text = \'\')');
   const renderStart = appSrc.indexOf('function renderModelControls()');
   const renderEnd = appSrc.indexOf('const CTX_RING_CIRCUMFERENCE');
-  assert.ok(helperStart > 0 && helperEnd > helperStart, 'engine/pending helper block must exist in ui/app.js');
-  assert.ok(renderStart > 0 && renderEnd > renderStart, 'renderModelControls block must exist in ui/app.js');
+  assert.ok(helperStart > 0 && helperEnd > helperStart, 'engine/pending helper block must exist in ui/app.ts');
+  assert.ok(renderStart > 0 && renderEnd > renderStart, 'renderModelControls block must exist in ui/app.ts');
 
   const snippet = appSrc.slice(helperStart, helperEnd) + '\n' + appSrc.slice(renderStart, renderEnd) +
     '\n;({ availableEngines, resetPendingSelection, activeEngine, engineLabel, modelsForEngine, pendingSelectionMissing, renderModelControls });';
@@ -1202,7 +1203,7 @@ test('renderLive keeps thinking-body pinned to bottom during streaming while res
 
 test('new chat default preference supports last selection, fixed model/engine, and none with dialog controls', async () => {
   const html = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8');
-  const appSrc = readFileSync(new URL('../ui/app.js', import.meta.url), 'utf8');
+  const appSrc = stripTypeScriptTypes(readFileSync(new URL('../ui/app.ts', import.meta.url), 'utf8'));
   assert.ok(html.includes('id="default-model-dialog"'), 'index.html must include default-model-dialog');
   assert.ok(html.includes('id="default-model-menu"'), 'index.html must include account menu item');
   assert.ok(html.includes('id="default-model-btn"'), 'index.html must include composer quick preference button');
@@ -1547,7 +1548,7 @@ test('GPT-6.3 Astra efforts (none, ultra, persistent) are accepted by store/cont
     effort: 'invalid-effort',
   }), /INVALID_FIELDS/);
 
-  const appSrc = readFileSync(new URL('../ui/app.js', import.meta.url), 'utf8');
+  const appSrc = stripTypeScriptTypes(readFileSync(new URL('../ui/app.ts', import.meta.url), 'utf8'));
   assert.match(appSrc, /EFFORT_LABELS\s*=\s*\{[^}]*none:\s*'关闭'[^}]*ultra:\s*'超高'[^}]*persistent:\s*'持久'/);
 });
 

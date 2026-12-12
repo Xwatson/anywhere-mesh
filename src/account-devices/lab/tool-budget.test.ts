@@ -23,7 +23,7 @@ import {
   resolveToolBudget,
   summarizeCallArgs,
 } from '../../session-host/tool-budget.ts';
-import { isRenderableEvent } from '../ui/session-cache.js';
+import { isRenderableEvent } from '../ui/session-cache.ts';
 
 function httpPostUnix(socketPath, token, payload): Promise<any> {
   return new Promise<any>((resolve, reject) => {

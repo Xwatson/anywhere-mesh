@@ -1,6 +1,6 @@
-import { buildLineDiff, parsePatchSections, renderMathNode, renderMermaidToSvg, svgToDataUrl } from './rich-render.js';
+import { buildLineDiff, parsePatchSections, renderMathNode, renderMermaidToSvg, svgToDataUrl } from './rich-render.ts';
 
-export function element(tag, text, className) {
+export function element(tag: string, text?: any, className?: string): any {
   const result = document.createElement(tag);
   if (text !== undefined) result.textContent = text;
   if (className) result.className = className;
@@ -70,7 +70,7 @@ function resolveWorkspacePath(relPath, workspaceRoot) {
   return base + sep + parts.join(sep);
 }
 
-function parseFileUrl(rawUrl, ctx = null) {
+function parseFileUrl(rawUrl, ctx: any = null) {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== 'file:') return null;
@@ -89,7 +89,7 @@ function parseFileUrl(rawUrl, ctx = null) {
   }
 }
 
-function parseRelativeFileTarget(rawTarget, ctx = null) {
+function parseRelativeFileTarget(rawTarget, ctx: any = null) {
   if (/^conversation:\/\//i.test(rawTarget) || rawTarget.startsWith('#')) {
     return { path: rawTarget, lineRange: '', stripped: false, rawUrl: '' };
   }
@@ -174,7 +174,7 @@ function findMarkdownLink(text, startIdx) {
 
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|ico|bmp|avif)$/i;
 
-function extractWorkspaceRelativeImagePath(rawTarget, ctx = null) {
+function extractWorkspaceRelativeImagePath(rawTarget, ctx: any = null) {
   let target = String(rawTarget || '').trim();
   if (!target) return null;
   target = target.split('#')[0].split('?')[0];
@@ -198,7 +198,7 @@ function extractWorkspaceRelativeImagePath(rawTarget, ctx = null) {
   return p;
 }
 
-function renderLinkNode(rawLabel, rawTarget, ctx = null) {
+function renderLinkNode(rawLabel, rawTarget, ctx: any = null) {
   const cleanLabel = unwrapCodeLabel(rawLabel);
   if (/^file:\/\//i.test(rawTarget)) {
     const info = parseFileUrl(rawTarget, ctx);
@@ -284,7 +284,7 @@ function makeInteractiveImageFigure({ src, alt, name, size = 0, mime = '', wsImg
   return fig;
 }
 
-function renderImageNode(rawAlt, rawTarget, ctx = null) {
+function renderImageNode(rawAlt, rawTarget, ctx: any = null) {
   const alt = rawAlt.trim() || '图片';
   if (/^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|avif|x-icon|svg\+xml);base64,[A-Za-z0-9+/=]+$/i.test(rawTarget)) {
     const mime = rawTarget.slice(5, rawTarget.indexOf(';')).toLowerCase();
@@ -426,7 +426,7 @@ function findRefLink(text, startIdx, linkDefs) {
   return null;
 }
 
-function inline(parent, text, allowLinks = true, ctx = null) {
+function inline(parent, text, allowLinks = true, ctx: any = null) {
   let cursor = 0;
   let plainStart = 0;
   const flushPlain = end => {
@@ -665,7 +665,7 @@ function splitTableRow(line) {
   let s = line.trim();
   if (s.startsWith('|')) s = s.slice(1);
   if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
-  const cells = [];
+  const cells: any[] = [];
   let cur = '';
   let i = 0;
   while (i < s.length) {
@@ -702,7 +702,7 @@ function parseTableSeparator(line) {
   if (!line || !line.includes('|')) return null;
   const cells = splitTableRow(line);
   if (!cells.length) return null;
-  const aligns = [];
+  const aligns: any[] = [];
   for (const cell of cells) {
     if (!/^:?-{1,}:?$/.test(cell)) return null;
     const left = cell.startsWith(':');
@@ -1145,7 +1145,7 @@ export function highlightCode(codeEl, text, rawLang = '') {
 function makeCodeBlock(codeLines, lang = '', infoMeta = '') {
   const rawCode = codeLines.join('\n');
   const normLang = String(lang || '').toLowerCase().trim();
-  let previewDataUrl = null;
+  let previewDataUrl: any = null;
   let previewKind = '';
   if (normLang === 'svg') {
     previewDataUrl = svgToDataUrl(rawCode);
@@ -1255,7 +1255,7 @@ function extractDefinitions(rawText) {
   const rawLines = rawText.split(/\r?\n/);
   const linkDefs = new Map();
   const footnotes = new Map();
-  const kept = [];
+  const kept: any[] = [];
   let fenceChar = '', fenceLen = 0;
   for (let i = 0; i < rawLines.length; i++) {
     const line = rawLines[i];
@@ -1286,7 +1286,7 @@ function extractDefinitions(rawText) {
   return { lines: kept, linkDefs, footnotes };
 }
 
-function renderBlocks(container, text, ctx = null, isRoot = true) {
+function renderBlocks(container, text, ctx: any = null, isRoot = true) {
   let lines;
   let effectiveCtx = ctx;
   if (isRoot) {
@@ -1299,8 +1299,8 @@ function renderBlocks(container, text, ctx = null, isRoot = true) {
     lines = text.split(/\r?\n/);
   }
   let i = 0;
-  let paragraph = [];
-  let listStack = [];
+  let paragraph: any[] = [];
+  let listStack: any[] = [];
 
   function flushParagraph() {
     if (!paragraph.length) return;
@@ -1327,7 +1327,7 @@ function renderBlocks(container, text, ctx = null, isRoot = true) {
       const infoParts = fenceMatch[2].trim().split(/\s+/);
       const lang = infoParts[0] || '';
       const infoMeta = infoParts.slice(1).join(' ');
-      const codeLines = [];
+      const codeLines: any[] = [];
       i++;
       while (i < lines.length) {
         const trimmed = lines[i].trim();
@@ -1488,7 +1488,7 @@ function renderBlocks(container, text, ctx = null, isRoot = true) {
     if (/^\s*>/.test(line)) {
       flushParagraph();
       closeLists();
-      const quoteLines = [];
+      const quoteLines: any[] = [];
       while (i < lines.length && /^\s*>/.test(lines[i])) {
         quoteLines.push(lines[i].replace(/^\s*>\s?/, ''));
         i++;
@@ -1599,7 +1599,7 @@ function renderBlocks(container, text, ctx = null, isRoot = true) {
   }
 }
 
-function formatted(text, ctx = null) {
+function formatted(text, ctx: any = null) {
   const body = element('div', undefined, 'answer');
   renderBlocks(body, text, ctx);
   return body;
@@ -1785,9 +1785,9 @@ function toolStep(event, expanded, liveOutput, { sessionId = '', isWeb = false }
   const subject = event.input?.path ?? (Array.isArray(event.input?.paths) ? event.input.paths.join(', ').slice(0, 56) : null) ?? event.input?.fromPath ?? event.input?.url ?? event.input?.ref ?? event.input?.selector ?? event.input?.processId ?? event.input?.attachment ?? event.input?.key ?? event.input?.pattern ?? event.input?.command?.slice(0, 56) ?? '';
   const status = event.status === 'failed' ? '失败' : event.status === 'running' ? '进行中' : '';
 
-  let editDiff = null;
-  let patchParsed = null;
-  let diffBadge = null;
+  let editDiff: any = null;
+  let patchParsed: any = null;
+  let diffBadge: any = null;
   if (event.name === 'workspace_edit_file' && typeof event.input?.oldText === 'string' && typeof event.input?.newText === 'string') {
     editDiff = buildLineDiff(event.input.oldText, event.input.newText);
     if (editDiff.additions || editDiff.deletions) diffBadge = { add: editDiff.additions, del: editDiff.deletions };
@@ -1910,7 +1910,7 @@ export function extractLegacyQuestionPrompt(text) {
   let inFence = false;
   let fenceChar = '';
   let fenceLen = 0;
-  const runs = [];
+  const runs: any[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const fence = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
@@ -2105,7 +2105,7 @@ function makeAssistantActions(text) {
 }
 
 function engineDisplayName(engine) {
-  return engine === 'antigravity' ? 'Antigravity' : engine === 'codex' ? 'Codex' : '助手';
+  return engine === 'antigravity' ? 'Antigravity' : engine === 'codex' ? 'Codex' : engine === 'claude' ? 'Claude' : '助手';
 }
 
 function isQuestionComplete(questions, draft) {
@@ -2118,7 +2118,7 @@ function isQuestionComplete(questions, draft) {
   });
 }
 
-function makeQuestionCard(prompt, { answerEvent = null, superseded = false, hasActiveTurn = false, draft = null } = {}) {
+function makeQuestionCard(prompt: any, { answerEvent = null, superseded = false, hasActiveTurn = false, draft = null }: any = {}) {
   const questions = Array.isArray(prompt?.questions) ? prompt.questions : [];
   const mode = prompt?.mode || (prompt?.engine === 'codex' ? 'live' : 'next_turn');
   const resolved = Boolean(answerEvent) || (mode !== 'live' && superseded) || (mode === 'live' && !hasActiveTurn);
@@ -2276,7 +2276,7 @@ function makeQuestionCard(prompt, { answerEvent = null, superseded = false, hasA
   return card;
 }
 
-export function renderThread(container, rows, { sessionId, isWeb = false, liveToolOutput = new Map(), hasActiveTurn = false, questionDrafts = new Map(), questionMeta = null, workspaceRoot = '', now = Date.now() } = {}) {
+export function renderThread(container: any, rows: any, { sessionId, isWeb = false, liveToolOutput = new Map(), hasActiveTurn = false, questionDrafts = new Map(), questionMeta = null, workspaceRoot = '', now = Date.now() }: any = {}) {
   const renderCtx = (workspaceRoot || sessionId || isWeb) ? { workspaceRoot, sessionId, isWeb } : null;
   const latest = new Map();
   const questionAnswers = new Map();
@@ -2471,7 +2471,7 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
           output.append(element('p', event.error || '本次回复中断。', 'turn-error'));
         }
       }
-      const parts = [];
+      const parts: any[] = [];
       if (event.model) parts.push(event.model);
       if (event.toolCalls?.total) parts.push(`${event.toolCalls.total} 次工具`);
       if (event.usage?.inputTokens || event.usage?.outputTokens) {
@@ -2484,7 +2484,7 @@ export function renderThread(container, rows, { sessionId, isWeb = false, liveTo
       if (durText) parts.push(`用时 ${durText}`);
       if (parts.length) {
         const metaEl = element('p', parts.join(' · '), 'turn-meta');
-        const titleParts = [];
+        const titleParts: any[] = [];
         if (endTs) titleParts.push(`结束 ${formatTurnEndFullTime(endTs)}`);
         if (event.durationMs) {
           const fullDur = fmtDuration(event.durationMs, { precise: true });
@@ -2688,14 +2688,14 @@ export function createTimelineAutoScroll(view, {
   repinGapPx = TIMELINE_REPIN_GAP_PX,
   upIntentCooldownMs = TIMELINE_UP_INTENT_COOLDOWN_MS,
   now = () => Date.now(),
-} = {}) {
+}: any = {}) {
   let followBottom = true;
   let pendingScrollBottom = false;
   let lastScrollTop = 0;
   let lastScrollDirection = 'none';
   let draggingScrollbar = false;
   let touchActive = false;
-  let touchLastY = null;
+  let touchLastY: any = null;
   let lastUpIntentAt = 0;
   let smoothToBottom = false;
 
