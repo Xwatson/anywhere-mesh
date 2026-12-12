@@ -21,6 +21,7 @@ const routes = {
   chooseAttachment: ['sessionId'], uploadAttachment: ['sessionId','name','mime','dataBase64'],
   fetchAttachment: ['sessionId','attachmentId'],
   fetchWorkspaceImage: ['sessionId','path'],
+  workspaceInspect: ['workspaceId','action'],
   openExternal: ['url'],
   saveImageFile: ['name','mime','dataBase64'],
   readClipboardFiles: [],
@@ -52,6 +53,7 @@ const optional = {
   browserUpdateSettings: ['builtin'],
   browserDockSync: ['open','covered','bounds'],
   browserDockNavigate: ['url','tabId'],
+  workspaceInspect: ['path','query','depth','offset','length','staged'],
   pluginsSearchRegistry: ['query'],
 };
 const AGENTS = new Set(['codex','antigravity','claude']);
@@ -194,6 +196,16 @@ function validate(method, p = {}) {
   }
   if (method === 'fetchWorkspaceImage') {
     if (typeof p.path !== 'string' || !p.path.trim() || p.path.length > 1024 || /[\0\r\n]/.test(p.path)) throw Error('INVALID_FIELDS');
+  }
+  if (method === 'workspaceInspect') {
+    if (!['tree', 'read', 'searchFiles', 'gitStatus', 'gitDiff'].includes(p.action)) throw Error('INVALID_FIELDS');
+    if ('path' in p && (typeof p.path !== 'string' || p.path.length > 512 || /[\0\r\n]/.test(p.path))) throw Error('INVALID_FIELDS');
+    if ((p.action === 'read' || p.action === 'gitDiff') && (typeof p.path !== 'string' || !p.path.trim())) throw Error('INVALID_FIELDS');
+    if (p.action === 'searchFiles' && (typeof p.query !== 'string' || !p.query.trim() || p.query.length > 120)) throw Error('INVALID_FIELDS');
+    if ('depth' in p && (!Number.isInteger(p.depth) || p.depth < 1 || p.depth > 3)) throw Error('INVALID_FIELDS');
+    if ('offset' in p && (!Number.isInteger(p.offset) || p.offset < 0 || p.offset > 1000000)) throw Error('INVALID_FIELDS');
+    if ('length' in p && (!Number.isInteger(p.length) || p.length < 1 || p.length > 500)) throw Error('INVALID_FIELDS');
+    if ('staged' in p && typeof p.staged !== 'boolean') throw Error('INVALID_FIELDS');
   }
   if (method === 'saveImageFile') {
     const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml', 'image/bmp', 'image/x-icon', 'image/avif']);

@@ -14,6 +14,8 @@ import { PROJECT_DOC_CANDIDATES, extractProjectDocsFromReadResult, normalizeMemo
 import { formatAnswersForPrompt, normalizeSubmittedAnswers } from './questions.ts';
 import { AUTONOMOUS_DONE_MARKER } from './tool-budget.ts';
 import type { EngineName, TurnEngine } from './engines/types.ts';
+import { inspectWorkspaceWithExecutor } from './workspace-inspect.ts';
+import type { WorkspaceInspectParams } from './workspace-inspect.ts';
 
 const WORKSPACE_IMAGE_MIMES: Record<string, string> = Object.freeze({
   '.png': 'image/png',
@@ -953,6 +955,31 @@ export class SessionHost extends EventEmitter {
       if (!bytes.length || bytes.length > 10 * 1024 * 1024) fail('FILE_TOO_LARGE');
       const finalMime = imgItem.mimeType && TOOL_IMAGE_EXT[imgItem.mimeType.toLowerCase()] ? imgItem.mimeType.toLowerCase() : mime;
       return { name: basename(rel), path: rel, mime: finalMime, size: bytes.length, bytes };
+    });
+  }
+
+  async inspectWorkspace(workspaceId: string, params: WorkspaceInspectParams) {
+    const w = this.workspace(workspaceId);
+    return await this.withWorkspaceLock(w.id, async () => {
+      const info = await this.broker(w, 'workspace');
+      if (!info?.confirmed || info.phase !== 'ready' || info.grant?.revoked || !['read', 'edit', 'execute'].includes(info.grant?.mode)) {
+        fail('LOCAL_PERMISSION_REQUIRED');
+      }
+      const binding = {
+        accountId: w.grant.accountId,
+        deviceId: w.grant.deviceId,
+        workspaceId: w.id,
+        grantVersion: info.grant.grantVersion,
+        turnId: randomUUID(),
+        turnEpoch: 1,
+        sessionId: randomUUID(),
+      };
+      const executor = new WorkspaceExecutor({
+        journal: this.store,
+        binding,
+        control: (m, p) => this.broker(w, m, p),
+      });
+      return await inspectWorkspaceWithExecutor({ executor, info, params });
     });
   }
 

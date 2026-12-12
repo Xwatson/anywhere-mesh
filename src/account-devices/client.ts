@@ -854,6 +854,16 @@ export class DeviceClient {
     if (method === 'setUserAdmin') return this.api('POST', '/api/admin/users/' + p.userId + '/role', { isAdmin: p.isAdmin });
     if (method === 'deleteUser') return this.api('DELETE', '/api/admin/users/' + p.userId);
     if (method === 'create') { if (this.locals.has(p.workspaceId)) this.local(p.workspaceId); return this.api('POST', '/api/sessions', p); }
+    if (method === 'workspaceInspect') {
+      const payload: Record<string, any> = { action: p.action };
+      if ('path' in p) payload.path = p.path;
+      if ('query' in p) payload.query = p.query;
+      if ('depth' in p) payload.depth = p.depth;
+      if ('offset' in p) payload.offset = p.offset;
+      if ('length' in p) payload.length = p.length;
+      if ('staged' in p) payload.staged = p.staged;
+      return this.api('POST', '/api/workspaces/' + p.workspaceId + '/inspect', payload);
+    }
     const base = '/api/sessions/' + p.sessionId;
     if (method === 'renameSession') return this.api('PATCH', base, { title: p.title });
     if (method === 'deleteSession') return this.api('DELETE', base);

@@ -624,6 +624,14 @@ export async function startServer(config) {
         json(res, 200, host.deleteMemory(scope, workspaceId, key)); return;
       }
     }
+    const wsInspect = path.match(/^\/api\/workspaces\/([a-f0-9-]{36})\/inspect$/);
+    if (req.method === 'POST' && wsInspect) {
+      const b = await body(req);
+      fields(b, ['action'], ['path', 'query', 'depth', 'offset', 'length', 'staged']);
+      const w = host.workspace(wsInspect[1]);
+      if (!online.has(w.grant.deviceId)) throw Error('DEVICE_OFFLINE');
+      json(res, 200, await host.inspectWorkspace(w.id, b)); return;
+    }
     if (req.method === 'POST' && path === '/api/sessions') {
       const input = await body(req); fields(input, ['workspaceId', 'title', 'requestId'], ['options']);
       const w = host.workspace(input.workspaceId);
