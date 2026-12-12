@@ -30,6 +30,7 @@ if (process.argv[3] === '--bootstrap') {
     ...config,
     mcpPath: fileURLToPath(new URL('./mcp.mjs', import.meta.url)),
     antigravityMcpBridge: config.antigravityMcpBridge || fileURLToPath(new URL('./agy-mcp-bridge.mjs', import.meta.url)),
+    claudeMcpBridge: config.claudeMcpBridge || config.antigravityMcpBridge || fileURLToPath(new URL('./agy-mcp-bridge.mjs', import.meta.url)),
   });
   console.log('Remote test session host ready on '+config.host+':'+app.port);
   let closing = false;

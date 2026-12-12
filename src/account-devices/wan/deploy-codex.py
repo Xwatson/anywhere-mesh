@@ -19,6 +19,9 @@ service = "anywhere-wan-host.service"
 control = lambda *args: subprocess.run(["systemctl", *args], check=True)
 files = ("server.mjs", "mcp.mjs", "agy-mcp-bridge.mjs", "ui/app.js", "ui/index.html", "ui/thread.js", "ui/rich-render.js", "ui/session-cache.js", "ui/style.css", "ui/manifest.webmanifest", "ui/sw.js", "ui/icon.svg", "ui/icon-192.png", "ui/icon-512.png")
 has_agy = all((stage / name).exists() for name in ("anywhere-wan-agy.socket", "anywhere-wan-agy@.service", "agy-service.py"))
+has_claude_stage = all((stage / name).exists() for name in ("anywhere-wan-claude.socket", "anywhere-wan-claude@.service", "claude-service.py"))
+claude_bin_present = any(Path(p).is_file() for p in ("/home/desktop/.local/bin/claude", "/usr/local/bin/claude")) or bool(shutil.which("claude"))
+has_claude = has_claude_stage and claude_bin_present
 sha = hashlib.sha256()
 for name in files:
     sha.update((stage / name).read_bytes())
@@ -51,6 +54,10 @@ if has_agy:
     for name in ("anywhere-wan-agy.socket", "anywhere-wan-agy@.service"):
         install(stage / name, unitdir / name)
     install(stage / "agy-service.py", prefix / "bin/agy-service.py")
+if has_claude:
+    for name in ("anywhere-wan-claude.socket", "anywhere-wan-claude@.service"):
+        install(stage / name, unitdir / name)
+    install(stage / "claude-service.py", prefix / "bin/claude-service.py")
 cfg = json.loads(Path("/etc/anywhere-wan/host.json").read_text())
 cfg.update(codexSocket="/run/anywhere-wan-codex.sock", codexCwd="/var/lib/anywhere-wan-codex")
 if has_agy:
@@ -59,6 +66,14 @@ if has_agy:
         antigravityCwd="/var/lib/anywhere-wan-agy",
         antigravityMcpBridge=str(release / "agy-mcp-bridge.mjs"),
         antigravityMcpDir="/run/anywhere-wan-mcp",
+        nodePath=str(prefix / "bin/node-v24.21.0"),
+    )
+if has_claude:
+    cfg.update(
+        claudeSocket="/run/anywhere-wan-claude.sock",
+        claudeCwd="/var/lib/anywhere-wan-claude",
+        claudeMcpBridge=str(release / "agy-mcp-bridge.mjs"),
+        claudeMcpDir="/run/anywhere-wan-mcp",
         nodePath=str(prefix / "bin/node-v24.21.0"),
     )
 # Only public server identity is needed by the app. EasyTier retains the network keys.
@@ -82,11 +97,19 @@ dropdir = unitdir / (service + ".d")
 dropdir.mkdir(exist_ok=True)
 override = dropdir / "50-codex.conf"
 old = override.read_bytes() if override.exists() else None
-sockets = "anywhere-wan-codex.socket anywhere-wan-agy.socket" if has_agy else "anywhere-wan-codex.socket"
-mcp_runtime = "RuntimeDirectory=anywhere-wan-mcp\nRuntimeDirectoryMode=0755\n" if has_agy else ""
+socket_list = ["anywhere-wan-codex.socket"]
+desc_engines = ["Codex"]
+if has_agy:
+    socket_list.append("anywhere-wan-agy.socket")
+    desc_engines.append("Antigravity")
+if has_claude:
+    socket_list.append("anywhere-wan-claude.socket")
+    desc_engines.append("Claude")
+sockets = " ".join(socket_list)
+mcp_runtime = "RuntimeDirectory=anywhere-wan-mcp\nRuntimeDirectoryMode=0755\n" if (has_agy or has_claude) else ""
 override.write_text(
     f"[Unit]\nWants={sockets}\nAfter={sockets}\n"
-    f"Description=Anywhere WAN authenticated session host with Codex{' and Antigravity' if has_agy else ''}\n"
+    f"Description=Anywhere WAN authenticated session host with {', '.join(desc_engines)}\n"
     f"[Service]\n{mcp_runtime}ExecStart=\nExecStart={prefix}/bin/node-v24.21.0 {release}/server.mjs {config}\n"
 )
 try:
@@ -94,6 +117,8 @@ try:
     control("enable", "--now", "anywhere-wan-codex.socket")
     if has_agy:
         control("enable", "--now", "anywhere-wan-agy.socket")
+    if has_claude:
+        control("enable", "--now", "anywhere-wan-claude.socket")
     control("restart", service)
     subprocess.run(["curl", "-fsS", "--retry", "12", "--retry-all-errors", "--retry-delay", "1", "--max-time", "4",
                     "--cacert", "/etc/anywhere-wan/ca.crt", "-o", "/dev/null", "https://127.0.0.1:18443/"], check=True)

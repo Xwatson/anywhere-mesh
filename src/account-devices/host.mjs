@@ -29,6 +29,7 @@ export async function startServer(config) {
   const network = config.windowsNetwork ? new NetworkLeases(config.windowsNetwork) : null;
   const CodexTurns = config.codexSocket ? (await import('../session-host/codex-turns.ts')).CodexTurns : null;
   const AntigravityTurns = config.antigravitySocket ? (await import('../session-host/antigravity-turns.ts')).AntigravityTurns : null;
+  const ClaudeTurns = config.claudeSocket ? (await import('../session-host/claude-turns.ts')).ClaudeTurns : null;
   const accounts = new Map(), projects = new Map(), opening = new Map(), online = new Map(), streams = new Set();
   const launchLimiter = new TurnLaunchLimiter(config.launchLimiter);
   const workspaceLocks = new Map();
@@ -54,6 +55,13 @@ export async function startServer(config) {
         bridgePath: config.antigravityMcpBridge,
         nodePath: config.nodePath,
         mcpDir: config.antigravityMcpDir,
+        toolBudget: config.toolBudget,
+        autonomousToolBudget: config.autonomousToolBudget,
+      });
+      if (ClaudeTurns) host.claude = new ClaudeTurns(host, config.claudeSocket, config.claudeCwd, {
+        bridgePath: config.claudeMcpBridge ?? config.antigravityMcpBridge,
+        nodePath: config.nodePath,
+        mcpDir: config.claudeMcpDir ?? config.antigravityMcpDir,
         toolBudget: config.toolBudget,
         autonomousToolBudget: config.autonomousToolBudget,
       });
@@ -115,6 +123,7 @@ export async function startServer(config) {
       const tasks = [];
       if (host.codex) tasks.push(host.codex.readQuota());
       if (host.antigravity) tasks.push(host.antigravity.readQuota());
+      if (host.claude) tasks.push(host.claude.readQuota());
       const engines = tasks.length ? await Promise.all(tasks) : [];
       const snapshot = { fetchedAt: Date.now(), engines };
       const hasOk = engines.some(e => e.status === 'ok');
@@ -131,8 +140,8 @@ export async function startServer(config) {
     return quotaInFlight;
   }
   function scheduleQuotaObserve(engine, host) {
-    if (closing || !engine || (engine !== 'codex' && engine !== 'antigravity')) return;
-    if ((engine === 'codex' && !host?.codex) || (engine === 'antigravity' && !host?.antigravity)) return;
+    if (closing || !engine || (engine !== 'codex' && engine !== 'antigravity' && engine !== 'claude')) return;
+    if ((engine === 'codex' && !host?.codex) || (engine === 'antigravity' && !host?.antigravity) || (engine === 'claude' && !host?.claude)) return;
     if (quotaObserveTimers.has(engine)) return;
     const scheduledAt = Date.now();
     const timer = setTimeout(() => {
@@ -502,7 +511,7 @@ export async function startServer(config) {
         const users = directory.listUsers();
         usageStats.backfillFromStateDir(config.stateDir, users.map(u => u.id), uid => accounts.get(uid)?.store?.db);
         let quotaSnapshot = quotaCache;
-        if (refreshQuota || (!quotaSnapshot && (CodexTurns || AntigravityTurns))) {
+        if (refreshQuota || (!quotaSnapshot && (CodexTurns || AntigravityTurns || ClaudeTurns))) {
           try {
             quotaSnapshot = await readQuota(account(user.id), refreshQuota);
           } catch {}
@@ -555,14 +564,17 @@ export async function startServer(config) {
       const engines = [];
       if (host.codex) engines.push('codex');
       if (host.antigravity) engines.push('antigravity');
-      const [codexModels, agyModels] = await Promise.all([
+      if (host.claude) engines.push('claude');
+      const [codexModels, agyModels, claudeModels] = await Promise.all([
         host.codex ? host.codex.listModels().catch(() => null) : null,
         host.antigravity ? host.antigravity.listModels().catch(() => null) : null,
+        host.claude ? host.claude.listModels().catch(() => null) : null,
       ]);
       const engineModels = {};
       if (codexModels?.models) engineModels.codex = codexModels.models;
       if (agyModels?.models) engineModels.antigravity = agyModels.models;
-      const fallbackModels = codexModels?.models ?? agyModels?.models ?? null;
+      if (claudeModels?.models) engineModels.claude = claudeModels.models;
+      const fallbackModels = codexModels?.models ?? agyModels?.models ?? claudeModels?.models ?? null;
       const payload = {
         user, deviceId, uiVersion,
         ...(appVersion ? { appVersion } : {}),

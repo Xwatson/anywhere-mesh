@@ -1,0 +1,13 @@
+[Unit]
+Description=Private Claude Code CLI stream-json transport for the Anywhere lab host
+
+[Socket]
+ListenStream=/run/anywhere-wan-claude.sock
+Accept=yes
+SocketUser=anywhere-wan
+SocketMode=0600
+MaxConnections=32
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

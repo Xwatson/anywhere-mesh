@@ -53,7 +53,7 @@ const optional = {
   browserDockNavigate: ['url','tabId'],
   pluginsSearchRegistry: ['query'],
 };
-const AGENTS = new Set(['codex','antigravity']);
+const AGENTS = new Set(['codex','antigravity','claude']);
 const EFFORTS = new Set(['none','minimal','low','medium','high','xhigh','max','ultra','persistent']);
 const UUID_RE = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/;

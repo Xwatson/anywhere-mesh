@@ -1,0 +1,28 @@
+[Unit]
+Description=Anywhere lab Claude Code CLI conversation
+
+[Service]
+User=desktop
+Group=desktop
+Environment=HOME=/home/desktop
+Environment=PATH=/home/desktop/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=DISABLE_AUTOUPDATER=1
+Environment=CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+ExecStart=/usr/bin/python3 /opt/anywhere-wan/bin/claude-service.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+WorkingDirectory=/var/lib/anywhere-wan-claude
+StateDirectory=anywhere-wan-claude
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=-/home/desktop/.claude -/home/desktop/.claude.json -/run/anywhere-wan-mcp
+BindReadOnlyPaths=/home/desktop/.local /opt/anywhere-wan
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+UMask=0077
+KillMode=control-group
+RuntimeMaxSec=7500
+TimeoutStopSec=10

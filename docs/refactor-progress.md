@@ -40,14 +40,14 @@
     - `agy-mcp-bridge.ts` 增加 `tools/list` JSON Schema 规范化与 `BackpressureWriter` 背压控制。
 
 ### Phase 3：零 SDK 依赖 Claude CLI（Claude Code）完整引擎支持
-- [ ] **3.1 服务端隔离脚本与 systemd 单元**：
+- [x] **3.1 服务端隔离脚本与 systemd 单元**：
   - `src/account-devices/wan/claude-service.py`（通过 `--print --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio --strict-mcp-config --disallowedTools ...` 锁定服务端内置本地工具）
   - `anywhere-wan-claude.socket` & `anywhere-wan-claude@.service`（`ProtectSystem=strict`、`ProtectHome=tmpfs`、`KillMode=control-group`）
   - `deploy-codex.py` 可选自动识别并启用 Claude socket（无账号/未安装 `claude` 时不影响现有服务）
-- [ ] **3.2 Claude 引擎驱动** (`src/session-host/engines/claude/`):
+- [x] **3.2 Claude 引擎驱动** (`src/session-host/engines/claude/`):
   - `claude-stream-client.ts`：零 SDK 依赖的双向 `stream-json` 客户端（支持 `control_request`/`control_response`、`initialize`、`interrupt`、`set_model`、`can_use_tool`、`get_context_usage`）
   - `claude-turns.ts`：复用 `mcp-bridge-server.ts` + stdio bridge；硬拦截所有非 `mcp__anywhere_workspace__*` 工具；支持 `AskUserQuestion` 单回合问答、流式 text/thinking delta、`--resume` 会话续接、工具集变更重放、上下文压缩与无人值守模式
-- [ ] **3.3 宿主与前端注册 Claude 引擎** + **高保真 Scripted Mock Claude CLI 端到端测试**（基于 Orca 真实协议帧结构验证全链路）。
+- [x] **3.3 宿主与前端注册 Claude 引擎** + **高保真 Scripted Mock Claude CLI 端到端测试**（基于 Orca 真实协议帧结构验证全链路）。
 
 ### Phase 4：`src/account-devices/`、`src/desktop/` 与前端 `src/account-devices/ui/*.ts` 全量 TS 迁移
 - [ ] **4.1 `src/account-devices/` 服务端与三端客户端核心迁移至 `.ts`**（auth、auth-db、directory、host、client、remembered-login、server-config、network-leases、usage-stats、linux-*、windows/*.ts、wan/*.ts、codex/*.ts、lab/*.test.ts）
