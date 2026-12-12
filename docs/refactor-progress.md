@@ -51,24 +51,24 @@
 - [x] **3.3 宿主与前端注册 Claude 引擎** + **高保真 Scripted Mock Claude CLI 端到端测试**（基于 Orca 真实协议帧结构验证全链路）。
 
 ### Phase 4：`src/account-devices/`、`src/desktop/` 与前端 `src/account-devices/ui/*.ts` 全量 TS 迁移
-- [ ] **4.1 `src/account-devices/` 服务端与三端客户端核心迁移至 `.ts`**（auth、auth-db、directory、host、client、remembered-login、server-config、network-leases、usage-stats、linux-*、windows/*.ts、wan/*.ts、codex/*.ts、lab/*.test.ts）
-- [ ] **4.2 `src/desktop/` 迁移至 `.ts`**（含 Electron 无边框窗口控制 IPC：`windowControl` 与 `window_state` 实时推送）
-- [ ] **4.3 前端 `src/account-devices/ui/*.js` 全面迁移至 `.ts`**（`app.ts`、`thread.ts`、`rich-render.ts`、`session-cache.ts`、`sw.ts`）并配置 `esbuild` 轻量构建输出到 `ui/dist/`（或编译覆盖目标）+ 更新 `build.sh`、`package-linux.py`、`package-installer.py`、`package-macos.sh`、`publish-update.py`。
+- [x] **4.1 `src/account-devices/` 服务端与三端客户端核心迁移至 `.ts`**（auth、auth-db、directory、host、client、remembered-login、server-config、network-leases、usage-stats、linux-*、windows/*.ts、wan/*.ts、codex/*.ts、lab/*.test.ts）
+- [x] **4.2 `src/desktop/` 迁移至 `.ts`**（含 Electron 无边框窗口控制 IPC：`windowControl` 与 `window_state` 实时推送）
+- [x] **4.3 前端 `src/account-devices/ui/*.js` 全面迁移至 `.ts`**（`app.ts`、`thread.ts`、`rich-render.ts`、`session-cache.ts`、`sw.ts`）并配置 `esbuild` 轻量构建输出到 `dist/ui/` 与 `dist/src/` + 更新 `build.sh`、`package-linux.py`、`windows/bundle.py`、`package-macos.sh`、`publish-update.py`、`linux/agent.sh`。
 
 ### Phase 5：参考 Orca 设计语言全面升级 UI + 自定义无边框窗口标题栏
-- [ ] **5.1 Electron 自定义无边框窗口栏**：
+- [x] **5.1 Electron 自定义无边框窗口栏**：
   - 去掉 Electron 默认原生标题栏和最小化/最大化/关闭按钮（全平台统一无边框 `frame: false` + macOS 隐藏原生交通灯）；
-  - 前端实现 36px 贯通顶部标题栏（`-webkit-app-region: drag` 拖拽、双击最大化/还原、右端精致 SVG 最小化/最大化还原/关闭按钮；Web 浏览器自动隐藏）。
-- [ ] **5.2 参考 Orca 视觉体系重构三栏布局**：
-  - 采用 Orca 标志性的安静外框（`--shell-frame`）+ 中间浮动圆角细边主卡片（Pane Card）+ 统一浅色/深色低饱和度高对比度 CSS tokens；
+  - 前端实现 36px 贯通顶部标题栏（`-webkit-app-region: drag` 拖拽、双击最大化/还原、主题切换、右端精致 SVG 最小化/最大化还原/关闭按钮；Web 浏览器自动隐藏）。
+- [x] **5.2 参考 Orca 视觉体系重构三栏布局**：
+  - 采用 Orca 标志性的安静外框（`--shell-frame`）+ 中间浮动圆角细边主卡片（Pane Card）+ 统一浅色/深色低饱和度高对比度 CSS tokens（支持跟随系统与手动一键切换）；
   - **左侧栏**：紧凑分组、项目快捷新建、引擎与运行/未读/无人值守状态徽章、图标化底部工具栏、平滑宽度拖拽；
   - **中间会话区域**：优化排版层级与行距、精简顶部面包屑与会话操作、精致气泡/思考块/工具调用胶囊/输入栏浮动卡片；
   - **右侧工具区域**：统一可折叠/可拖拽调宽的右侧 Dock（多标签图标切换：**内置浏览器** / **本地插件与工具** / **记忆与上下文**），与左侧栏及中间卡片视觉无缝衔接；
   - **全面图标化改造**：扩充统一 stroke 风格的 SVG 图标库，为所有合适按钮、标签、弹窗头、引擎徽章补齐图标。
-- [ ] **5.3 视觉实测与 UI 测试更新**：通过测试与内置浏览器截图验证浅色/深色、宽屏/窄屏及窗口控制交互。
+- [x] **5.3 视觉实测与 UI 测试更新**：通过单元测试与内置 Chromium 浏览器浅色/深色实测截图验证布局与交互。
 
 ### Phase 6：全量验证与收尾
-- [ ] `npm run typecheck` (`tsc --noEmit`) 零报错
-- [ ] 全仓库 `node --test` 全量通过
-- [ ] `npm run build:ui`、`npm run build:client`、`bash src/account-devices/wan/build.sh` 全链路构建校验通过
-- [ ] 核对 `git status`、更新本进度单并输出完整验收汇报（末尾标记 `[AUTONOMOUS_DONE]`）
+- [x] `npm run typecheck` (`tsc -p tsconfig.json --noEmit && tsc -p tsconfig.ui.json --noEmit`) 零报错
+- [x] 全仓库 `npm test`（219 tests: 217 pass / 0 fail / 2 Windows-only skip）全量通过
+- [x] `npm run build:ui`、`npm run build:client`、`bash src/account-devices/wan/build.sh` 全链路构建校验通过
+- [x] 核对 `git status`、更新本进度单并输出完整验收汇报（末尾标记 `[AUTONOMOUS_DONE]`）
