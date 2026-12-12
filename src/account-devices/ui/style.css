@@ -1564,7 +1564,7 @@ body.has-titlebar #rail-theme-btn {
 
 /* Center floating Pane Card */
 .workspace {
-  margin: var(--shell-card-inset) var(--shell-card-inset) var(--shell-card-inset) 0;
+  margin: var(--shell-card-inset) var(--shell-card-inset) 4px 0;
   border-radius: var(--shell-card-radius);
   border: 1px solid var(--line);
   background: var(--canvas);
@@ -2295,17 +2295,19 @@ body.has-titlebar #topbar-attention-btn {
 .thread-pin-btn {
   display: inline-grid;
   place-items: center;
-  width: 20px;
+  width: 0;
   height: 20px;
   border-radius: 5px;
   flex: none;
+  overflow: hidden;
   color: var(--subtle);
   opacity: 0;
-  transition: opacity .12s ease, color .12s ease, background-color .12s ease;
+  transition: width .12s ease, opacity .12s ease, color .12s ease, background-color .12s ease;
 }
 .thread-row:hover .thread-pin-btn,
 .thread-row:focus-within .thread-pin-btn,
 .thread-pin-btn.pinned {
+  width: 20px;
   opacity: 1;
 }
 .thread-pin-btn:hover {
@@ -2601,7 +2603,7 @@ body.has-titlebar #topbar-attention-btn {
   white-space: pre;
   overflow-x: auto;
 }
-.dock-diff-line { display: block; padding: 0 8px; margin: 0 -8px; }
+.dock-diff-line { display: block; min-width: max-content; padding: 0 12px; margin: 0 -12px; }
 .dock-diff-line.add { background: var(--syn-add-bg); color: var(--syn-add); }
 .dock-diff-line.del { background: var(--syn-del-bg); color: var(--syn-del); }
 .dock-diff-line.hunk { color: var(--syn-hunk); font-weight: 600; }

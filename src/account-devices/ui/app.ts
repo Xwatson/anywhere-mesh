@@ -2194,7 +2194,7 @@ function select(id, { forceReload = false, resetPending = false } = {}) {
     resetHistory();
     if (changed) clearPendingAttachments();
     if ((changed || resetPending) && id === null) resetPendingSelection();
-    if (changed) closeCtxPopover(true);
+    if (changed) { closeCtxPopover(true); closeThreadSearch(); closeDockFilePreview(); }
   }
   selected = id;
   const s = thread();
