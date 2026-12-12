@@ -16,14 +16,22 @@
     "src/workspace"
   ],
   "scripts": {
-    "test": "node --test src/**/*.test.mjs",
-    "build:wan": "bash src/account-devices/wan/build.sh"
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.ui.json --noEmit",
+    "typecheck:node": "tsc -p tsconfig.json --noEmit",
+    "typecheck:ui": "tsc -p tsconfig.ui.json --noEmit",
+    "build:ui": "node scripts/build-runtime.ts --ui",
+    "build:client": "node scripts/build-runtime.ts --client",
+    "build:wan": "bash src/account-devices/wan/build.sh",
+    "test": "node scripts/run-tests.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.1",
     "ws": "^8.22.0"
   },
   "devDependencies": {
-    "esbuild": "^0.28.2"
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
   }
 }
