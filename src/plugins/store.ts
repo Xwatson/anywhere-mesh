@@ -10,7 +10,41 @@ const VALID_RISKS = new Set(['low', 'medium', 'high']);
 const VALID_ACCESS = new Set(['full', 'read']);
 export const MAX_PLUGINS = 32;
 
-export function sanitizePluginId(raw, existingIds = new Set()) {
+export interface PluginConfig {
+  id: string;
+  name: string;
+  description: string;
+  category: 'browser' | 'computer-use' | 'general';
+  risk: 'low' | 'medium' | 'high';
+  enabled: boolean;
+  transport: 'stdio' | 'http';
+  command: string;
+  args: string[];
+  cwd: string;
+  env: Record<string, string>;
+  url: string;
+  headers: Record<string, string>;
+  access: 'full' | 'read';
+  disabledTools: string[];
+  timeoutMs: number;
+  setupHint: string;
+  homepage: string;
+  presetId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SecretProtection {
+  seal(buf: Buffer): Buffer;
+  open(buf: Buffer): Buffer;
+}
+
+export interface PluginStoreOptions {
+  secretProtection?: SecretProtection | null;
+  onChange?: ((next: PluginConfig | null, prev: PluginConfig | null) => void) | null;
+}
+
+export function sanitizePluginId(raw: unknown, existingIds: Set<string> = new Set()): string {
   let base = String(raw || '')
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
@@ -27,9 +61,12 @@ export function sanitizePluginId(raw, existingIds = new Set()) {
   return `p-${randomUUID().slice(0, 8)}`;
 }
 
-function normalizeStringMap(raw, { maxEntries = 32, maxKey = 128, maxVal = 4096 } = {}) {
+function normalizeStringMap(
+  raw: unknown,
+  { maxEntries = 32, maxKey = 128, maxVal = 4096 } = {},
+): Record<string, string> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const out = {};
+  const out: Record<string, string> = {};
   const entries = Object.entries(raw);
   if (entries.length > maxEntries) fail('PLUGIN_CONFIG_TOO_LARGE');
   for (const [k, v] of entries) {
@@ -43,58 +80,72 @@ function normalizeStringMap(raw, { maxEntries = 32, maxKey = 128, maxVal = 4096 
   return out;
 }
 
-function normalizeHttpUrl(raw) {
+function normalizeHttpUrl(raw: unknown): string {
   if (typeof raw !== 'string' || !raw.trim() || raw.trim().length > 2048) fail('INVALID_PLUGIN_URL');
-  let u;
-  try { u = new URL(raw.trim()); } catch { fail('INVALID_PLUGIN_URL'); }
+  let u: URL;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    fail('INVALID_PLUGIN_URL');
+  }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') fail('INVALID_PLUGIN_URL');
   return u.href;
 }
 
-export function normalizePluginConfig(input, existing = null) {
+export function normalizePluginConfig(input: any, existing: PluginConfig | null = null): PluginConfig {
   if (!input || typeof input !== 'object' || Array.isArray(input)) fail('INVALID_PLUGIN_CONFIG');
   const rawId = input.id !== undefined ? String(input.id).trim().toLowerCase() : existing?.id;
   if (!rawId || !PLUGIN_ID_RE.test(rawId)) fail('INVALID_PLUGIN_ID');
 
-  const transport = input.transport !== undefined
-    ? String(input.transport).toLowerCase()
-    : (existing?.transport ?? (input.url ? 'http' : 'stdio'));
-  const normalizedTransport = transport === 'streamable-http' || transport === 'streamable_http' || transport === 'sse'
-    ? 'http'
-    : transport;
+  const transport =
+    input.transport !== undefined
+      ? String(input.transport).toLowerCase()
+      : (existing?.transport ?? (input.url ? 'http' : 'stdio'));
+  const normalizedTransport =
+    transport === 'streamable-http' || transport === 'streamable_http' || transport === 'sse' ? 'http' : transport;
   if (!VALID_TRANSPORTS.has(normalizedTransport)) fail('INVALID_PLUGIN_TRANSPORT');
 
   const name = String(input.name ?? existing?.name ?? rawId).trim().slice(0, 64) || rawId;
   const description = String(input.description ?? existing?.description ?? '').trim().slice(0, 280);
-  const category = VALID_CATEGORIES.has(input.category) ? input.category : (existing?.category ?? 'general');
-  const risk = VALID_RISKS.has(input.risk) ? input.risk : (existing?.risk ?? (category === 'computer-use' ? 'high' : category === 'browser' ? 'medium' : 'low'));
-  const access = VALID_ACCESS.has(input.access) ? input.access : (existing?.access ?? 'full');
+  const category = (VALID_CATEGORIES.has(input.category) ? input.category : (existing?.category ?? 'general')) as PluginConfig['category'];
+  const risk = (
+    VALID_RISKS.has(input.risk)
+      ? input.risk
+      : (existing?.risk ?? (category === 'computer-use' ? 'high' : category === 'browser' ? 'medium' : 'low'))
+  ) as PluginConfig['risk'];
+  const access = (VALID_ACCESS.has(input.access) ? input.access : (existing?.access ?? 'full')) as PluginConfig['access'];
   const enabled = typeof input.enabled === 'boolean' ? input.enabled : Boolean(existing?.enabled ?? false);
-  const timeoutMs = input.timeoutMs !== undefined
-    ? Math.min(120000, Math.max(5000, Math.round(Number(input.timeoutMs) || 60000)))
-    : (existing?.timeoutMs ?? 60000);
+  const timeoutMs =
+    input.timeoutMs !== undefined
+      ? Math.min(120000, Math.max(5000, Math.round(Number(input.timeoutMs) || 60000)))
+      : (existing?.timeoutMs ?? 60000);
   const setupHint = String(input.setupHint ?? existing?.setupHint ?? '').trim().slice(0, 600);
   const homepage = String(input.homepage ?? existing?.homepage ?? '').trim().slice(0, 400);
-  const presetId = input.presetId !== undefined ? (input.presetId ? String(input.presetId).slice(0, 64) : null) : (existing?.presetId ?? null);
+  const presetId =
+    input.presetId !== undefined ? (input.presetId ? String(input.presetId).slice(0, 64) : null) : (existing?.presetId ?? null);
 
-  let disabledTools = Array.isArray(input.disabledTools)
+  let disabledTools: string[] = Array.isArray(input.disabledTools)
     ? input.disabledTools
-    : (Array.isArray(existing?.disabledTools) ? existing.disabledTools : []);
-  disabledTools = [...new Set(disabledTools.map(x => String(x || '').trim()).filter(x => x && x.length <= 128))].slice(0, 256);
+    : Array.isArray(existing?.disabledTools)
+      ? existing.disabledTools
+      : [];
+  disabledTools = [
+    ...new Set(disabledTools.map((x) => String(x || '').trim()).filter((x) => x && x.length <= 128)),
+  ].slice(0, 256);
 
   let command = '';
-  let args = [];
+  let args: string[] = [];
   let cwd = '';
-  let env = {};
+  let env: Record<string, string> = {};
   let url = '';
-  let headers = {};
+  let headers: Record<string, string> = {};
 
   if (normalizedTransport === 'stdio') {
     command = String(input.command ?? existing?.command ?? '').trim();
     if (!command || command.length > 512 || /[\r\n\0]/.test(command)) fail('INVALID_PLUGIN_COMMAND');
     const rawArgs = input.args !== undefined ? input.args : (existing?.args ?? []);
     if (!Array.isArray(rawArgs) || rawArgs.length > 64) fail('INVALID_PLUGIN_ARGS');
-    args = rawArgs.map(a => {
+    args = rawArgs.map((a: unknown) => {
       const s = String(a);
       if (s.length > 1024 || /[\r\n\0]/.test(s)) fail('INVALID_PLUGIN_ARGS');
       return s;
@@ -115,7 +166,7 @@ export function normalizePluginConfig(input, existing = null) {
     category,
     risk,
     enabled,
-    transport: normalizedTransport,
+    transport: normalizedTransport as PluginConfig['transport'],
     command,
     args,
     cwd,
@@ -133,7 +184,7 @@ export function normalizePluginConfig(input, existing = null) {
   };
 }
 
-function inferCategoryAndRisk(id, entry) {
+function inferCategoryAndRisk(id: string, entry: any): { category: PluginConfig['category']; risk: PluginConfig['risk'] } {
   const hay = `${id} ${entry.command || ''} ${(entry.args || []).join(' ')} ${entry.url || ''}`.toLowerCase();
   if (/computer-use|windows-mcp|macos-mcp|desktop-automation|pyautogui|nut\.js|xdotool|cua/.test(hay)) {
     return { category: 'computer-use', risk: 'high' };
@@ -144,57 +195,69 @@ function inferCategoryAndRisk(id, entry) {
   return { category: 'general', risk: 'low' };
 }
 
-export function parseMcpJsonImport(rawText, existingIds = new Set()) {
+export function parseMcpJsonImport(rawText: string, existingIds: Set<string> = new Set()): PluginConfig[] {
   if (typeof rawText !== 'string' || !rawText.trim() || rawText.length > 128 * 1024) {
     fail('INVALID_PLUGIN_JSON');
   }
-  let parsed;
-  try { parsed = JSON.parse(rawText); } catch { fail('INVALID_PLUGIN_JSON'); }
+  let parsed: any;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    fail('INVALID_PLUGIN_JSON');
+  }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) fail('INVALID_PLUGIN_JSON');
 
   const used = new Set(existingIds);
-  const candidates = [];
+  const candidates: PluginConfig[] = [];
 
-  const mapSource = parsed.mcpServers && typeof parsed.mcpServers === 'object' && !Array.isArray(parsed.mcpServers)
-    ? parsed.mcpServers
-    : (parsed.servers && typeof parsed.servers === 'object' && !Array.isArray(parsed.servers) ? parsed.servers : null);
+  const mapSource =
+    parsed.mcpServers && typeof parsed.mcpServers === 'object' && !Array.isArray(parsed.mcpServers)
+      ? parsed.mcpServers
+      : parsed.servers && typeof parsed.servers === 'object' && !Array.isArray(parsed.servers)
+        ? parsed.servers
+        : null;
 
   if (mapSource) {
-    for (const [key, entry] of Object.entries(mapSource)) {
+    for (const [key, entry] of Object.entries<any>(mapSource)) {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
       const id = sanitizePluginId(key, used);
       used.add(id);
       const inferred = inferCategoryAndRisk(id, entry);
-      const transport = entry.url || entry.serverUrl || entry.type === 'http' || entry.type === 'streamable-http' ? 'http' : 'stdio';
-      candidates.push(normalizePluginConfig({
-        id,
-        name: String(entry.name || key).slice(0, 64),
-        description: String(entry.description || '').slice(0, 280),
-        category: entry.category || inferred.category,
-        risk: entry.risk || inferred.risk,
-        enabled: false,
-        transport,
-        ...(transport === 'stdio'
-          ? { command: entry.command, args: Array.isArray(entry.args) ? entry.args : [], cwd: entry.cwd || '', env: entry.env || {} }
-          : { url: entry.url || entry.serverUrl, headers: entry.headers || {} }),
-      }));
+      const transport =
+        entry.url || entry.serverUrl || entry.type === 'http' || entry.type === 'streamable-http' ? 'http' : 'stdio';
+      candidates.push(
+        normalizePluginConfig({
+          id,
+          name: String(entry.name || key).slice(0, 64),
+          description: String(entry.description || '').slice(0, 280),
+          category: entry.category || inferred.category,
+          risk: entry.risk || inferred.risk,
+          enabled: false,
+          transport,
+          ...(transport === 'stdio'
+            ? { command: entry.command, args: Array.isArray(entry.args) ? entry.args : [], cwd: entry.cwd || '', env: entry.env || {} }
+            : { url: entry.url || entry.serverUrl, headers: entry.headers || {} }),
+        }),
+      );
     }
   } else if (parsed.command || parsed.url || parsed.serverUrl) {
     const id = sanitizePluginId(parsed.id || parsed.name || 'custom-mcp', used);
     const inferred = inferCategoryAndRisk(id, parsed);
     const transport = parsed.url || parsed.serverUrl ? 'http' : 'stdio';
-    candidates.push(normalizePluginConfig({
-      id,
-      name: String(parsed.name || id).slice(0, 64),
-      description: String(parsed.description || '').slice(0, 280),
-      category: parsed.category || inferred.category,
-      risk: parsed.risk || inferred.risk,
-      enabled: false,
-      transport,
-      ...(transport === 'stdio'
-        ? { command: parsed.command, args: Array.isArray(parsed.args) ? parsed.args : [], cwd: parsed.cwd || '', env: parsed.env || {} }
-        : { url: parsed.url || parsed.serverUrl, headers: parsed.headers || {} }),
-    }));
+    candidates.push(
+      normalizePluginConfig({
+        id,
+        name: String(parsed.name || id).slice(0, 64),
+        description: String(parsed.description || '').slice(0, 280),
+        category: parsed.category || inferred.category,
+        risk: parsed.risk || inferred.risk,
+        enabled: false,
+        transport,
+        ...(transport === 'stdio'
+          ? { command: parsed.command, args: Array.isArray(parsed.args) ? parsed.args : [], cwd: parsed.cwd || '', env: parsed.env || {} }
+          : { url: parsed.url || parsed.serverUrl, headers: parsed.headers || {} }),
+      }),
+    );
   }
 
   if (!candidates.length) fail('INVALID_PLUGIN_JSON');
@@ -203,7 +266,12 @@ export function parseMcpJsonImport(rawText, existingIds = new Set()) {
 }
 
 export class PluginStore {
-  constructor(stateDir, { secretProtection = null, onChange = null } = {}) {
+  file: string | null;
+  secretProtection: SecretProtection | null;
+  onChange: ((next: PluginConfig | null, prev: PluginConfig | null) => void) | null;
+  plugins: Map<string, PluginConfig>;
+
+  constructor(stateDir: string | null | undefined, { secretProtection = null, onChange = null }: PluginStoreOptions = {}) {
     this.file = stateDir ? join(stateDir, 'plugins.json') : null;
     this.secretProtection = secretProtection;
     this.onChange = onChange;
@@ -211,7 +279,7 @@ export class PluginStore {
     this.load();
   }
 
-  sealSecrets(plugin) {
+  sealSecrets(plugin: PluginConfig): Record<string, any> {
     const hasEnv = Object.keys(plugin.env || {}).length > 0;
     const hasHeaders = Object.keys(plugin.headers || {}).length > 0;
     if (!this.secretProtection || (!hasEnv && !hasHeaders)) {
@@ -226,7 +294,7 @@ export class PluginStore {
     }
   }
 
-  openSecrets(raw) {
+  openSecrets(raw: any): any {
     if (!raw || typeof raw !== 'object') return raw;
     if (!raw.sealedSecrets || !this.secretProtection) {
       const { sealedSecrets: _ignored, ...rest } = raw;
@@ -237,8 +305,8 @@ export class PluginStore {
       const { sealedSecrets: _ignored, ...rest } = raw;
       return {
         ...rest,
-        env: opened.env && typeof opened.env === 'object' ? opened.env : (rest.env || {}),
-        headers: opened.headers && typeof opened.headers === 'object' ? opened.headers : (rest.headers || {}),
+        env: opened.env && typeof opened.env === 'object' ? opened.env : rest.env || {},
+        headers: opened.headers && typeof opened.headers === 'object' ? opened.headers : rest.headers || {},
       };
     } catch {
       const { sealedSecrets: _ignored, ...rest } = raw;
@@ -246,7 +314,7 @@ export class PluginStore {
     }
   }
 
-  load() {
+  load(): void {
     this.plugins.clear();
     if (!this.file || !existsSync(this.file)) return;
     try {
@@ -262,12 +330,12 @@ export class PluginStore {
     } catch {}
   }
 
-  persist() {
+  persist(): void {
     if (!this.file) return;
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
     const serialized = {
       version: 1,
-      plugins: [...this.plugins.values()].map(p => this.sealSecrets(p)),
+      plugins: [...this.plugins.values()].map((p) => this.sealSecrets(p)),
     };
     const tmp = `${this.file}.${randomUUID().slice(0, 8)}.tmp`;
     try {
@@ -278,17 +346,17 @@ export class PluginStore {
     }
   }
 
-  list() {
-    return [...this.plugins.values()].map(p => structuredClone(p));
+  list(): PluginConfig[] {
+    return [...this.plugins.values()].map((p) => structuredClone(p));
   }
 
-  get(id) {
+  get(id: string): PluginConfig | null {
     const hit = this.plugins.get(id);
     return hit ? structuredClone(hit) : null;
   }
 
-  upsert(input) {
-    const existing = input?.id ? this.plugins.get(String(input.id).trim().toLowerCase()) ?? null : null;
+  upsert(input: any): PluginConfig {
+    const existing = input?.id ? (this.plugins.get(String(input.id).trim().toLowerCase()) ?? null) : null;
     if (!existing && this.plugins.size >= MAX_PLUGINS) fail('PLUGIN_LIMIT_EXCEEDED');
     const next = normalizePluginConfig(input, existing);
     this.plugins.set(next.id, next);
@@ -297,7 +365,7 @@ export class PluginStore {
     return structuredClone(next);
   }
 
-  patch(id, patchObj) {
+  patch(id: string, patchObj: Partial<PluginConfig>): PluginConfig {
     const existing = this.plugins.get(id);
     if (!existing) fail('PLUGIN_NOT_FOUND');
     const next = normalizePluginConfig({ ...existing, ...patchObj, id: existing.id }, existing);
@@ -307,7 +375,7 @@ export class PluginStore {
     return structuredClone(next);
   }
 
-  remove(id) {
+  remove(id: string): PluginConfig {
     const existing = this.plugins.get(id);
     if (!existing) fail('PLUGIN_NOT_FOUND');
     this.plugins.delete(id);
@@ -316,7 +384,7 @@ export class PluginStore {
     return structuredClone(existing);
   }
 
-  disableAll() {
+  disableAll(): boolean {
     let changed = false;
     for (const [id, p] of this.plugins.entries()) {
       if (p.enabled) {

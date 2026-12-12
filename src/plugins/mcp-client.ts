@@ -1,31 +1,87 @@
 import { spawn } from 'node:child_process';
+import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import type { Interface as ReadlineInterface } from 'node:readline';
 import { fail } from '../execution/protocol.ts';
-import { buildEnrichedPath, findExecutableOnPath } from './presets.mjs';
+import { buildEnrichedPath, findExecutableOnPath } from './presets.ts';
+import type { PluginConfig } from './store.ts';
 
 const MAX_LOG_LINES = 100;
 const STARTUP_TIMEOUT_MS = 90000;
 
-function prependPathDir(dir, pathStr, platform = process.platform) {
+export interface PluginLogEntry {
+  ts: number;
+  text: string;
+}
+
+export interface PluginClientSnapshot {
+  status: 'idle' | 'starting' | 'ready' | 'error';
+  lastError: string | null;
+  toolCount: number;
+  serverInfo: any;
+  instructions: string;
+  pid: number | null;
+}
+
+export interface McpPluginClient {
+  config: PluginConfig;
+  tools: any[];
+  logs: PluginLogEntry[];
+  status: 'idle' | 'starting' | 'ready' | 'error';
+  lastError: string | null;
+  serverInfo: any;
+  instructions: string;
+  configFingerprint?: string;
+  snapshot(): PluginClientSnapshot;
+  ensureStarted(): Promise<any[]>;
+  callTool(name: string, args?: Record<string, any>, opts?: { signal?: AbortSignal | null }): Promise<any>;
+  close(resetStatus?: boolean): void;
+}
+
+export interface McpClientOptions {
+  toolsDir?: string | null;
+  onLog?: ((line: string) => void) | null;
+  onStateChange?: ((snap: PluginClientSnapshot) => void) | null;
+}
+
+function prependPathDir(dir: string | null | undefined, pathStr: string, platform: NodeJS.Platform = process.platform): string {
   if (!dir) return pathStr;
   const sep = platform === 'win32' ? ';' : ':';
-  const keyOf = p => (platform === 'win32' ? p.toLowerCase() : p);
+  const keyOf = (p: string) => (platform === 'win32' ? p.toLowerCase() : p);
   const targetKey = keyOf(dir);
-  const parts = String(pathStr || '').split(sep).filter(p => p && keyOf(p) !== targetKey);
+  const parts = String(pathStr || '')
+    .split(sep)
+    .filter((p) => p && keyOf(p) !== targetKey);
   return [dir, ...parts].join(sep);
 }
 
-function quoteWinCmdArg(arg) {
+function quoteWinCmdArg(arg: unknown): string {
   const s = String(arg);
   if (!s.length) return '""';
   if (!/[\s"&|<>^()%!]/.test(s)) return s;
   return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
 }
 
-export function resolveStdioSpawn(config, { toolsDir = null, platform = process.platform, homeDir = undefined, env: processEnv = process.env } = {}) {
-  const mergedInputEnv = {
+export interface ResolvedStdioSpawn {
+  command: string;
+  args: string[];
+  env: Record<string, string | undefined>;
+  useShell?: boolean;
+  windowsVerbatimArguments?: boolean;
+}
+
+export function resolveStdioSpawn(
+  config: Partial<PluginConfig>,
+  {
+    toolsDir = null,
+    platform = process.platform,
+    homeDir = undefined,
+    env: processEnv = process.env,
+  }: { toolsDir?: string | null; platform?: NodeJS.Platform; homeDir?: string; env?: NodeJS.ProcessEnv } = {},
+): ResolvedStdioSpawn {
+  const mergedInputEnv: Record<string, string | undefined> = {
     ...processEnv,
     ...(config.env || {}),
   };
@@ -36,7 +92,7 @@ export function resolveStdioSpawn(config, { toolsDir = null, platform = process.
     ...(homeDir !== undefined ? { homeDir } : {}),
     env: mergedInputEnv,
   });
-  const makeEnv = pathStr => ({
+  const makeEnv = (pathStr: string): Record<string, string | undefined> => ({
     ...mergedInputEnv,
     PATH: pathStr,
     ...(platform === 'win32' ? { Path: pathStr } : {}),
@@ -57,25 +113,50 @@ export function resolveStdioSpawn(config, { toolsDir = null, platform = process.
   // and allow zero-install JS MCP servers.
   if (platform === 'win32') {
     if ((lower === 'npx' || lower === 'npx.cmd') && hasBundledNpx) {
-      return { command: bundledNode, args: [bundledNpxCli, ...args], env: makeEnv(prependPathDir(toolsDir, enrichedPath, platform)), useShell: false };
+      return {
+        command: bundledNode!,
+        args: [bundledNpxCli!, ...args],
+        env: makeEnv(prependPathDir(toolsDir, enrichedPath, platform)),
+        useShell: false,
+      };
     }
     if ((lower === 'npm' || lower === 'npm.cmd') && hasBundledNpm) {
-      return { command: bundledNode, args: [bundledNpmCli, ...args], env: makeEnv(prependPathDir(toolsDir, enrichedPath, platform)), useShell: false };
+      return {
+        command: bundledNode!,
+        args: [bundledNpmCli!, ...args],
+        env: makeEnv(prependPathDir(toolsDir, enrichedPath, platform)),
+        useShell: false,
+      };
     }
   }
 
   const resolved = findExecutableOnPath(cmd, enrichedPath, platform);
   if (!resolved) {
     if ((lower === 'npx' || lower === 'npx.cmd') && hasBundledNpx) {
-      return { command: bundledNode, args: [bundledNpxCli, ...args], env: makeEnv(prependPathDir(toolsDir, enrichedPath, platform)), useShell: false };
+      return {
+        command: bundledNode!,
+        args: [bundledNpxCli!, ...args],
+        env: makeEnv(prependPathDir(toolsDir, enrichedPath, platform)),
+        useShell: false,
+      };
     }
     if ((lower === 'npm' || lower === 'npm.cmd') && hasBundledNpm) {
-      return { command: bundledNode, args: [bundledNpmCli, ...args], env: makeEnv(prependPathDir(toolsDir, enrichedPath, platform)), useShell: false };
+      return {
+        command: bundledNode!,
+        args: [bundledNpmCli!, ...args],
+        env: makeEnv(prependPathDir(toolsDir, enrichedPath, platform)),
+        useShell: false,
+      };
     }
   }
   if (!resolved && (lower === 'node' || lower === 'node.exe')) {
-    const nodeBin = hasBundledNode ? bundledNode : process.execPath;
-    return { command: nodeBin, args, env: makeEnv(prependPathDir(dirname(nodeBin), enrichedPath, platform)), useShell: false };
+    const nodeBin = hasBundledNode ? bundledNode! : process.execPath;
+    return {
+      command: nodeBin,
+      args,
+      env: makeEnv(prependPathDir(dirname(nodeBin), enrichedPath, platform)),
+      useShell: false,
+    };
   }
 
   const finalCmd = resolved || cmd;
@@ -103,8 +184,31 @@ export function resolveStdioSpawn(config, { toolsDir = null, platform = process.
   return { command: finalCmd, args, env, windowsVerbatimArguments: false };
 }
 
-class StdioMcpClient {
-  constructor(config, { toolsDir = null, onLog = null, onStateChange = null } = {}) {
+interface PendingRpc {
+  resolve: (val: any) => void;
+  reject: (err: unknown) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+class StdioMcpClient implements McpPluginClient {
+  config: PluginConfig;
+  toolsDir: string | null;
+  onLog: ((line: string) => void) | null;
+  onStateChange: ((snap: PluginClientSnapshot) => void) | null;
+  child: ChildProcess | null;
+  rl: ReadlineInterface | null;
+  nextId: number;
+  pending: Map<number, PendingRpc>;
+  tools: any[];
+  serverInfo: any;
+  instructions: string;
+  logs: PluginLogEntry[];
+  status: 'idle' | 'starting' | 'ready' | 'error';
+  lastError: string | null;
+  startPromise: Promise<any[]> | null;
+  closing: boolean;
+
+  constructor(config: PluginConfig, { toolsDir = null, onLog = null, onStateChange = null }: McpClientOptions = {}) {
     this.config = config;
     this.toolsDir = toolsDir;
     this.onLog = onLog;
@@ -117,13 +221,13 @@ class StdioMcpClient {
     this.serverInfo = null;
     this.instructions = '';
     this.logs = [];
-    this.status = 'idle'; // 'idle' | 'starting' | 'ready' | 'error'
+    this.status = 'idle';
     this.lastError = null;
     this.startPromise = null;
     this.closing = false;
   }
 
-  pushLog(line) {
+  pushLog(line: string): void {
     const text = String(line || '').replace(/\r+$/, '');
     if (!text) return;
     this.logs.push({ ts: Date.now(), text: text.slice(0, 1000) });
@@ -131,13 +235,13 @@ class StdioMcpClient {
     this.onLog?.(text);
   }
 
-  setStatus(status, error = null) {
+  setStatus(status: 'idle' | 'starting' | 'ready' | 'error', error: string | null = null): void {
     this.status = status;
     this.lastError = error ? String(error).slice(0, 600) : null;
     this.onStateChange?.(this.snapshot());
   }
 
-  snapshot() {
+  snapshot(): PluginClientSnapshot {
     return {
       status: this.status,
       lastError: this.lastError,
@@ -148,7 +252,7 @@ class StdioMcpClient {
     };
   }
 
-  async ensureStarted() {
+  async ensureStarted(): Promise<any[]> {
     if (this.status === 'ready' && this.child && !this.child.killed) return this.tools;
     if (this.startPromise) return this.startPromise;
     this.closing = false;
@@ -156,7 +260,7 @@ class StdioMcpClient {
 
     this.startPromise = (async () => {
       const spec = resolveStdioSpawn(this.config, { toolsDir: this.toolsDir });
-      const spawnOpts = {
+      const spawnOpts: SpawnOptions = {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         env: spec.env,
@@ -168,19 +272,21 @@ class StdioMcpClient {
       this.child = child;
 
       let stderrBuf = '';
-      child.stderr.on('data', chunk => {
+      child.stderr!.on('data', (chunk: Buffer) => {
         stderrBuf += chunk.toString('utf8');
         const lines = stderrBuf.split(/\n/);
         stderrBuf = lines.pop() ?? '';
         for (const l of lines) this.pushLog(l);
       });
 
-      this.rl = createInterface({ input: child.stdout });
-      this.rl.on('line', line => {
+      this.rl = createInterface({ input: child.stdout! });
+      this.rl.on('line', (line) => {
         const trimmed = line.trim();
         if (!trimmed) return;
-        let msg;
-        try { msg = JSON.parse(trimmed); } catch {
+        let msg: any;
+        try {
+          msg = JSON.parse(trimmed);
+        } catch {
           this.pushLog(`[stdout] ${trimmed}`);
           return;
         }
@@ -190,7 +296,7 @@ class StdioMcpClient {
         this.pending.delete(msg.id);
         clearTimeout(entry.timer);
         if (msg.error) {
-          const err = Error(msg.error.message || `MCP error ${msg.error.code ?? ''}`.trim());
+          const err: any = Error(msg.error.message || `MCP error ${msg.error.code ?? ''}`.trim());
           err.code = 'PLUGIN_RPC_ERROR';
           entry.reject(err);
         } else {
@@ -198,7 +304,7 @@ class StdioMcpClient {
         }
       });
 
-      const failAll = reason => {
+      const failAll = (reason: string) => {
         if (stderrBuf.trim()) {
           this.pushLog(stderrBuf.trim());
           stderrBuf = '';
@@ -217,25 +323,33 @@ class StdioMcpClient {
         }
       };
 
-      child.once('error', err => {
-        const msg = err?.code === 'ENOENT'
-          ? `未找到可执行命令 "${this.config.command}"，请确认对应运行时（Node/npx 或 uv/uvx）已安装。`
-          : (err?.message || 'PLUGIN_SPAWN_ERROR');
+      child.once('error', (err: any) => {
+        const msg =
+          err?.code === 'ENOENT'
+            ? `未找到可执行命令 "${this.config.command}"，请确认对应运行时（Node/npx 或 uv/uvx）已安装。`
+            : err?.message || 'PLUGIN_SPAWN_ERROR';
         this.pushLog(`[spawn error] ${msg}`);
         failAll(msg);
       });
 
       child.once('exit', (code, signal) => {
-        const tail = this.logs.slice(-3).map(l => l.text).join(' | ');
+        const tail = this.logs
+          .slice(-3)
+          .map((l) => l.text)
+          .join(' | ');
         const reason = `插件进程已退出 (code=${code ?? 'null'}${signal ? `, signal=${signal}` : ''})${tail ? ': ' + tail.slice(-260) : ''}`;
         failAll(reason);
       });
 
-      const init = await this.request('initialize', {
-        protocolVersion: '2024-11-05',
-        capabilities: {},
-        clientInfo: { name: 'telra-plugins', version: '0.9.0' },
-      }, { timeoutMs: STARTUP_TIMEOUT_MS });
+      const init = await this.request(
+        'initialize',
+        {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'telra-plugins', version: '0.9.0' },
+        },
+        { timeoutMs: STARTUP_TIMEOUT_MS },
+      );
 
       this.serverInfo = init?.serverInfo ?? null;
       this.instructions = typeof init?.instructions === 'string' ? init.instructions.slice(0, 1200) : '';
@@ -243,7 +357,7 @@ class StdioMcpClient {
       await this.refreshTools();
       this.setStatus('ready', null);
       return this.tools;
-    })().catch(err => {
+    })().catch((err: any) => {
       const message = err?.message || 'PLUGIN_START_FAILED';
       this.close(false);
       this.setStatus('error', message);
@@ -253,9 +367,9 @@ class StdioMcpClient {
     return this.startPromise;
   }
 
-  async refreshTools() {
-    const allTools = [];
-    let cursor;
+  async refreshTools(): Promise<any[]> {
+    const allTools: any[] = [];
+    let cursor: string | null | undefined;
     for (let page = 0; page < 8; page++) {
       const res = await this.request('tools/list', cursor ? { cursor } : {}, { timeoutMs: 25000 });
       if (Array.isArray(res?.tools)) allTools.push(...res.tools);
@@ -266,15 +380,21 @@ class StdioMcpClient {
     return this.tools;
   }
 
-  notify(method, params) {
+  notify(method: string, params?: Record<string, any>): void {
     if (this.child && !this.child.killed && this.child.stdin?.writable) {
       try {
-        this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, ...(params !== undefined ? { params } : {}) }) + '\n');
+        this.child.stdin.write(
+          JSON.stringify({ jsonrpc: '2.0', method, ...(params !== undefined ? { params } : {}) }) + '\n',
+        );
       } catch {}
     }
   }
 
-  request(method, params = {}, { timeoutMs = this.config.timeoutMs || 60000, signal = null } = {}) {
+  request(
+    method: string,
+    params: Record<string, any> = {},
+    { timeoutMs = this.config.timeoutMs || 60000, signal = null }: { timeoutMs?: number; signal?: AbortSignal | null } = {},
+  ): Promise<any> {
     if (!this.child || this.child.killed || !this.child.stdin?.writable) {
       return Promise.reject(Error('PLUGIN_NOT_RUNNING'));
     }
@@ -299,12 +419,18 @@ class StdioMcpClient {
       }
       signal?.addEventListener?.('abort', onAbort, { once: true });
       this.pending.set(id, {
-        resolve: val => { signal?.removeEventListener?.('abort', onAbort); resolve(val); },
-        reject: err => { signal?.removeEventListener?.('abort', onAbort); reject(err); },
+        resolve: (val) => {
+          signal?.removeEventListener?.('abort', onAbort);
+          resolve(val);
+        },
+        reject: (err) => {
+          signal?.removeEventListener?.('abort', onAbort);
+          reject(err);
+        },
         timer,
       });
       try {
-        this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+        this.child!.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
       } catch (err) {
         this.pending.delete(id);
         clearTimeout(timer);
@@ -314,12 +440,12 @@ class StdioMcpClient {
     });
   }
 
-  async callTool(name, args = {}, { signal = null } = {}) {
+  async callTool(name: string, args: Record<string, any> = {}, { signal = null }: { signal?: AbortSignal | null } = {}): Promise<any> {
     await this.ensureStarted();
     return this.request('tools/call', { name, arguments: args }, { timeoutMs: this.config.timeoutMs || 60000, signal });
   }
 
-  close(resetStatus = true) {
+  close(resetStatus = true): void {
     this.closing = true;
     this.startPromise = null;
     for (const entry of this.pending.values()) {
@@ -327,14 +453,20 @@ class StdioMcpClient {
       entry.reject(Error('PLUGIN_CLOSED'));
     }
     this.pending.clear();
-    try { this.rl?.close(); } catch {}
+    try {
+      this.rl?.close();
+    } catch {}
     this.rl = null;
     const child = this.child;
     this.child = null;
     if (child && !child.killed) {
-      try { child.kill('SIGTERM'); } catch {}
+      try {
+        child.kill('SIGTERM');
+      } catch {}
       const killer = setTimeout(() => {
-        try { if (!child.killed) child.kill('SIGKILL'); } catch {}
+        try {
+          if (!child.killed) child.kill('SIGKILL');
+        } catch {}
       }, 2000);
       killer.unref?.();
     }
@@ -345,14 +477,14 @@ class StdioMcpClient {
   }
 }
 
-function parseSseJsonRpc(bodyText, expectedId) {
+function parseSseJsonRpc(bodyText: string, expectedId?: number): any {
   const events = bodyText.split(/\r?\n\r?\n/);
-  let lastValid = null;
+  let lastValid: any = null;
   for (const chunk of events) {
     const dataLines = chunk
       .split(/\r?\n/)
-      .filter(l => l.startsWith('data:'))
-      .map(l => l.slice(5).trimStart());
+      .filter((l) => l.startsWith('data:'))
+      .map((l) => l.slice(5).trimStart());
     if (!dataLines.length) continue;
     const raw = dataLines.join('\n').trim();
     if (!raw || raw === '[DONE]') continue;
@@ -365,8 +497,21 @@ function parseSseJsonRpc(bodyText, expectedId) {
   return lastValid;
 }
 
-class HttpMcpClient {
-  constructor(config, { onLog = null, onStateChange = null } = {}) {
+class HttpMcpClient implements McpPluginClient {
+  config: PluginConfig;
+  onLog: ((line: string) => void) | null;
+  onStateChange: ((snap: PluginClientSnapshot) => void) | null;
+  nextId: number;
+  sessionId: string | null;
+  tools: any[];
+  serverInfo: any;
+  instructions: string;
+  logs: PluginLogEntry[];
+  status: 'idle' | 'starting' | 'ready' | 'error';
+  lastError: string | null;
+  startPromise: Promise<any[]> | null;
+
+  constructor(config: PluginConfig, { onLog = null, onStateChange = null }: McpClientOptions = {}) {
     this.config = config;
     this.onLog = onLog;
     this.onStateChange = onStateChange;
@@ -381,7 +526,7 @@ class HttpMcpClient {
     this.startPromise = null;
   }
 
-  pushLog(line) {
+  pushLog(line: string): void {
     const text = String(line || '').trim();
     if (!text) return;
     this.logs.push({ ts: Date.now(), text: text.slice(0, 1000) });
@@ -389,13 +534,13 @@ class HttpMcpClient {
     this.onLog?.(text);
   }
 
-  setStatus(status, error = null) {
+  setStatus(status: 'idle' | 'starting' | 'ready' | 'error', error: string | null = null): void {
     this.status = status;
     this.lastError = error ? String(error).slice(0, 600) : null;
     this.onStateChange?.(this.snapshot());
   }
 
-  snapshot() {
+  snapshot(): PluginClientSnapshot {
     return {
       status: this.status,
       lastError: this.lastError,
@@ -406,14 +551,21 @@ class HttpMcpClient {
     };
   }
 
-  async postJsonRpc(payload, { timeoutMs = this.config.timeoutMs || 60000, signal = null, expectResponse = true } = {}) {
+  async postJsonRpc(
+    payload: Record<string, any>,
+    {
+      timeoutMs = this.config.timeoutMs || 60000,
+      signal = null,
+      expectResponse = true,
+    }: { timeoutMs?: number; signal?: AbortSignal | null; expectResponse?: boolean } = {},
+  ): Promise<any> {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeoutMs);
     const onExternalAbort = () => ac.abort();
     signal?.addEventListener?.('abort', onExternalAbort, { once: true });
 
     try {
-      const headers = {
+      const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
         ...(this.config.headers || {}),
@@ -435,17 +587,15 @@ class HttpMcpClient {
         throw Error(`MCP HTTP ${res.status}${text ? ': ' + text.slice(0, 180) : ''}`);
       }
       if (!expectResponse || !text.trim()) return null;
-      const msg = ctype.includes('text/event-stream')
-        ? parseSseJsonRpc(text, payload.id)
-        : JSON.parse(text);
+      const msg = ctype.includes('text/event-stream') ? parseSseJsonRpc(text, payload.id) : JSON.parse(text);
       if (!msg) throw Error('INVALID_HTTP_MCP_RESPONSE');
       if (msg.error) {
-        const err = Error(msg.error.message || `MCP error ${msg.error.code ?? ''}`.trim());
+        const err: any = Error(msg.error.message || `MCP error ${msg.error.code ?? ''}`.trim());
         err.code = 'PLUGIN_RPC_ERROR';
         throw err;
       }
       return msg.result;
-    } catch (err) {
+    } catch (err: any) {
       if (err?.name === 'AbortError') {
         throw Error(signal?.aborted ? 'PLUGIN_CALL_CANCELLED' : 'PLUGIN_HTTP_TIMEOUT');
       }
@@ -456,34 +606,42 @@ class HttpMcpClient {
     }
   }
 
-  async request(method, params = {}, opts = {}) {
+  async request(
+    method: string,
+    params: Record<string, any> = {},
+    opts: { timeoutMs?: number; signal?: AbortSignal | null } = {},
+  ): Promise<any> {
     const id = ++this.nextId;
     return this.postJsonRpc({ jsonrpc: '2.0', id, method, params }, { ...opts, expectResponse: true });
   }
 
-  async notify(method, params = {}) {
+  async notify(method: string, params: Record<string, any> = {}): Promise<void> {
     try {
       await this.postJsonRpc({ jsonrpc: '2.0', method, params }, { timeoutMs: 8000, expectResponse: false });
     } catch {}
   }
 
-  async ensureStarted() {
+  async ensureStarted(): Promise<any[]> {
     if (this.status === 'ready') return this.tools;
     if (this.startPromise) return this.startPromise;
     this.setStatus('starting', null);
     this.startPromise = (async () => {
-      const init = await this.request('initialize', {
-        protocolVersion: '2025-03-26',
-        capabilities: {},
-        clientInfo: { name: 'telra-plugins', version: '0.9.0' },
-      }, { timeoutMs: 25000 });
+      const init = await this.request(
+        'initialize',
+        {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'telra-plugins', version: '0.9.0' },
+        },
+        { timeoutMs: 25000 },
+      );
       this.serverInfo = init?.serverInfo ?? null;
       this.instructions = typeof init?.instructions === 'string' ? init.instructions.slice(0, 1200) : '';
       await this.notify('notifications/initialized', {});
       await this.refreshTools();
       this.setStatus('ready', null);
       return this.tools;
-    })().catch(err => {
+    })().catch((err: any) => {
       this.startPromise = null;
       this.setStatus('error', err?.message || 'PLUGIN_HTTP_CONNECT_FAILED');
       throw err;
@@ -491,9 +649,9 @@ class HttpMcpClient {
     return this.startPromise;
   }
 
-  async refreshTools() {
-    const allTools = [];
-    let cursor;
+  async refreshTools(): Promise<any[]> {
+    const allTools: any[] = [];
+    let cursor: string | null | undefined;
     for (let page = 0; page < 8; page++) {
       const res = await this.request('tools/list', cursor ? { cursor } : {}, { timeoutMs: 20000 });
       if (Array.isArray(res?.tools)) allTools.push(...res.tools);
@@ -504,12 +662,12 @@ class HttpMcpClient {
     return this.tools;
   }
 
-  async callTool(name, args = {}, { signal = null } = {}) {
+  async callTool(name: string, args: Record<string, any> = {}, { signal = null }: { signal?: AbortSignal | null } = {}): Promise<any> {
     await this.ensureStarted();
     return this.request('tools/call', { name, arguments: args }, { timeoutMs: this.config.timeoutMs || 60000, signal });
   }
 
-  close(resetStatus = true) {
+  close(resetStatus = true): void {
     this.startPromise = null;
     this.sessionId = null;
     if (resetStatus) {
@@ -519,7 +677,7 @@ class HttpMcpClient {
   }
 }
 
-export function createMcpPluginClient(config, opts = {}) {
+export function createMcpPluginClient(config: PluginConfig, opts: McpClientOptions = {}): McpPluginClient {
   if (config.transport === 'http') return new HttpMcpClient(config, opts);
   if (config.transport === 'stdio') return new StdioMcpClient(config, opts);
   fail('INVALID_PLUGIN_TRANSPORT');

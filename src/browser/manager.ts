@@ -1,14 +1,24 @@
 import http from 'node:http';
+import type { ChildProcess } from 'node:child_process';
 import { fail } from '../execution/protocol.ts';
 import { BROWSER_TOOL_NAMES } from '../workspace/catalog.ts';
-import { buildAccessibilitySnapshot } from './accessibility.mjs';
-import { CdpSession, findBrowserBinary, httpGetJson, launchDebugBrowser } from './cdp-client.mjs';
-import { BrowserSettingsStore } from './settings.mjs';
+import { buildAccessibilitySnapshot } from './accessibility.ts';
+import type { AccessibilityRefInfo } from './accessibility.ts';
+import { CdpSession, findBrowserBinary, httpGetJson, launchDebugBrowser } from './cdp-client.ts';
+import { BrowserSettingsStore } from './settings.ts';
+import type { BrowserSettings } from './settings.ts';
 
 const MAX_IMAGE_BASE64_BYTES = 240000;
 const MAX_LOGS = 100;
 
-const KEY_CODES = {
+interface KeyCodeEntry {
+  key?: string;
+  code: string;
+  keyCode: number;
+  text?: string;
+}
+
+const KEY_CODES: Record<string, KeyCodeEntry> = {
   Enter: { code: 'Enter', keyCode: 13, text: '\r' },
   Tab: { code: 'Tab', keyCode: 9 },
   Escape: { code: 'Escape', keyCode: 27 },
@@ -25,10 +35,13 @@ const KEY_CODES = {
   PageDown: { code: 'PageDown', keyCode: 34 },
 };
 
-function parseKeySpec(spec) {
-  const parts = String(spec || '').split('+').map(s => s.trim()).filter(Boolean);
+function parseKeySpec(spec: unknown) {
+  const parts = String(spec || '')
+    .split('+')
+    .map((s) => s.trim())
+    .filter(Boolean);
   let modifiers = 0;
-  let mainKey = parts.pop() || 'Enter';
+  const mainKey = parts.pop() || 'Enter';
   for (const mod of parts) {
     const lower = mod.toLowerCase();
     if (lower === 'alt' || lower === 'option') modifiers |= 1;
@@ -58,46 +71,49 @@ function parseKeySpec(spec) {
   };
 }
 
-function postLoopbackJson(urlStr, token, body, timeoutMs = 25000) {
+function postLoopbackJson(urlStr: string, token: string, body: unknown, timeoutMs = 25000): Promise<any> {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
     const raw = JSON.stringify(body);
-    const req = http.request({
-      hostname: u.hostname,
-      port: u.port,
-      path: u.pathname,
-      method: 'POST',
-      timeout: timeoutMs,
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(raw),
-        Authorization: 'Bearer ' + token,
+    const req = http.request(
+      {
+        hostname: u.hostname,
+        port: u.port,
+        path: u.pathname,
+        method: 'POST',
+        timeout: timeoutMs,
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(raw),
+          Authorization: 'Bearer ' + token,
+        },
       },
-    }, res => {
-      const chunks = [];
-      res.on('data', c => chunks.push(c));
-      res.on('end', () => {
-        try {
-          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          if (res.statusCode && res.statusCode >= 400) {
-            const err = Error(parsed?.error || `BUILTIN_BRIDGE_${res.statusCode}`);
-            err.code = parsed?.code || parsed?.error;
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (res.statusCode && res.statusCode >= 400) {
+              const err: any = Error(parsed?.error || `BUILTIN_BRIDGE_${res.statusCode}`);
+              err.code = parsed?.code || parsed?.error;
+              reject(err);
+            } else if (parsed?.error) {
+              const err: any = Error(parsed.error);
+              err.code = parsed.code || parsed.error;
+              reject(err);
+            } else {
+              resolve(parsed?.result ?? parsed);
+            }
+          } catch (err) {
             reject(err);
-          } else if (parsed?.error) {
-            const err = Error(parsed.error);
-            err.code = parsed.code || parsed.error;
-            reject(err);
-          } else {
-            resolve(parsed?.result ?? parsed);
           }
-        } catch (err) {
-          reject(err);
-        }
-      });
-    });
+        });
+      },
+    );
     req.on('error', reject);
     req.on('timeout', () => {
-      const err = Error('BUILTIN_BRIDGE_TIMEOUT');
+      const err: any = Error('BUILTIN_BRIDGE_TIMEOUT');
       err.code = 'BUILTIN_BRIDGE_TIMEOUT';
       req.destroy(err);
     });
@@ -105,26 +121,61 @@ function postLoopbackJson(urlStr, token, body, timeoutMs = 25000) {
   });
 }
 
-class ElectronBuiltinBackend {
-  constructor({ url, token }) {
+interface BuiltinBackend {
+  status(): Promise<Record<string, any>>;
+  listTabs(): Promise<any[]>;
+  newTab(url?: string, autoShow?: boolean): Promise<any>;
+  selectTab(tabId: string, autoShow?: boolean): Promise<any>;
+  closeTab(tabId: string): Promise<any>;
+  show?(): Promise<any>;
+  hide?(): Promise<any>;
+  reset?(): Promise<any>;
+  getLogs(tabId?: string, kind?: string, limit?: number): Promise<any>;
+  sendCdp(tabId: string | undefined, method: string, params?: Record<string, any>, opts?: { autoShow?: boolean }): Promise<any>;
+  close(): Promise<void>;
+}
+
+class ElectronBuiltinBackend implements BuiltinBackend {
+  url: string;
+  token: string;
+
+  constructor({ url, token }: { url: string; token: string }) {
     this.url = url;
     this.token = token;
   }
 
-  call(action, params = {}) {
+  call(action: string, params: Record<string, any> = {}): Promise<any> {
     return postLoopbackJson(this.url, this.token, { action, params });
   }
 
-  async status() { return this.call('status'); }
-  async listTabs() { return (await this.call('listTabs')).tabs ?? []; }
-  async newTab(url, autoShow) { return this.call('newTab', { url, autoShow }); }
-  async selectTab(tabId, autoShow) { return this.call('selectTab', { tabId, autoShow }); }
-  async closeTab(tabId) { return this.call('closeTab', { tabId }); }
-  async show() { return this.call('show'); }
-  async hide() { return this.call('hide'); }
-  async reset() { return this.call('reset'); }
-  async getLogs(tabId, kind, limit) { return this.call('getLogs', { tabId, kind, limit }); }
-  async sendCdp(tabId, method, params = {}, { autoShow = false } = {}) {
+  async status() {
+    return this.call('status');
+  }
+  async listTabs() {
+    return (await this.call('listTabs')).tabs ?? [];
+  }
+  async newTab(url?: string, autoShow?: boolean) {
+    return this.call('newTab', { url, autoShow });
+  }
+  async selectTab(tabId: string, autoShow?: boolean) {
+    return this.call('selectTab', { tabId, autoShow });
+  }
+  async closeTab(tabId: string) {
+    return this.call('closeTab', { tabId });
+  }
+  async show() {
+    return this.call('show');
+  }
+  async hide() {
+    return this.call('hide');
+  }
+  async reset() {
+    return this.call('reset');
+  }
+  async getLogs(tabId?: string, kind?: string, limit?: number) {
+    return this.call('getLogs', { tabId, kind, limit });
+  }
+  async sendCdp(tabId: string | undefined, method: string, params: Record<string, any> = {}, { autoShow = false } = {}) {
     return this.call('cdp', { tabId, method, params, autoShow });
   }
   async close() {
@@ -132,19 +183,35 @@ class ElectronBuiltinBackend {
   }
 }
 
-class CdpHttpBackend {
-  constructor({ kind, stateDir = null, launchHeadless = true }) {
+interface CdpTabSession {
+  cdp: CdpSession;
+  consoleLogs: any[];
+  networkLogs: any[];
+  reqMap: Map<string, { url: string; method: string; ts: number }>;
+}
+
+class CdpHttpBackend implements BuiltinBackend {
+  kind: string;
+  stateDir: string | null;
+  launchHeadless: boolean;
+  httpEndpoint: string | null;
+  browserName: string | null;
+  activeTabId: string | null;
+  sessions: Map<string, CdpTabSession>;
+  headlessProc: ChildProcess | null;
+
+  constructor({ kind, stateDir = null, launchHeadless = true }: { kind: string; stateDir?: string | null; launchHeadless?: boolean }) {
     this.kind = kind;
     this.stateDir = stateDir;
     this.launchHeadless = launchHeadless;
     this.httpEndpoint = null;
     this.browserName = null;
     this.activeTabId = null;
-    this.sessions = new Map(); // tabId -> { cdp, consoleLogs, networkLogs, reqMap }
+    this.sessions = new Map();
     this.headlessProc = null;
   }
 
-  async ensureEndpoint() {
+  async ensureEndpoint(): Promise<string> {
     if (this.httpEndpoint) {
       try {
         const tabs = await httpGetJson(`${this.httpEndpoint}/json/list`, { timeoutMs: 2000 });
@@ -162,17 +229,17 @@ class CdpHttpBackend {
     this.httpEndpoint = launched.httpEndpoint;
     this.browserName = launched.browser;
     this.headlessProc = launched.child;
-    return this.httpEndpoint;
+    return this.httpEndpoint!;
   }
 
-  async listTabs() {
+  async listTabs(): Promise<any[]> {
     const base = await this.ensureEndpoint();
     const list = await httpGetJson(`${base}/json/list`, { timeoutMs: 3000 });
-    const pages = (Array.isArray(list) ? list : []).filter(t => t && t.type === 'page' && t.webSocketDebuggerUrl);
-    if (pages.length && (!this.activeTabId || !pages.some(p => p.id === this.activeTabId))) {
+    const pages = (Array.isArray(list) ? list : []).filter((t: any) => t && t.type === 'page' && t.webSocketDebuggerUrl);
+    if (pages.length && (!this.activeTabId || !pages.some((p: any) => p.id === this.activeTabId))) {
       this.activeTabId = pages[0].id;
     }
-    return pages.map(p => ({
+    return pages.map((p: any) => ({
       id: p.id,
       title: p.title || '',
       url: p.url || '',
@@ -181,13 +248,13 @@ class CdpHttpBackend {
     }));
   }
 
-  async ensureSession(tabId) {
+  async ensureSession(tabId?: string): Promise<{ entry: CdpTabSession; tab: any }> {
     const tabs = await this.listTabs();
     if (!tabs.length) {
       const created = await this.newTab('about:blank');
       return this.ensureSession(created.id);
     }
-    const target = tabId ? tabs.find(t => t.id === tabId) : (tabs.find(t => t.id === this.activeTabId) ?? tabs[0]);
+    const target = tabId ? tabs.find((t) => t.id === tabId) : (tabs.find((t) => t.id === this.activeTabId) ?? tabs[0]);
     if (!target) fail('BROWSER_TAB_NOT_FOUND');
     this.activeTabId = target.id;
     let entry = this.sessions.get(target.id);
@@ -196,30 +263,35 @@ class CdpHttpBackend {
     const cdp = new CdpSession(target.wsUrl);
     await cdp.connect();
     entry = { cdp, consoleLogs: [], networkLogs: [], reqMap: new Map() };
-    const pushBounded = (arr, item) => {
+    const pushBounded = (arr: any[], item: any) => {
       arr.push(item);
       if (arr.length > MAX_LOGS) arr.splice(0, arr.length - MAX_LOGS);
     };
-    cdp.on('Runtime.consoleAPICalled', p => {
-      const text = (p.args ?? []).map(a => a.value !== undefined ? String(a.value) : (a.description || a.type || '')).join(' ');
-      pushBounded(entry.consoleLogs, { ts: Date.now(), level: p.type || 'log', text: text.slice(0, 600) });
+    const captured = entry;
+    cdp.on('Runtime.consoleAPICalled', (p) => {
+      const text = (p.args ?? [])
+        .map((a: any) => (a.value !== undefined ? String(a.value) : a.description || a.type || ''))
+        .join(' ');
+      pushBounded(captured.consoleLogs, { ts: Date.now(), level: p.type || 'log', text: text.slice(0, 600) });
     });
-    cdp.on('Log.entryAdded', p => {
+    cdp.on('Log.entryAdded', (p) => {
       const e = p.entry ?? {};
-      pushBounded(entry.consoleLogs, { ts: Date.now(), level: e.level || 'info', text: String(e.text || '').slice(0, 600), url: e.url });
+      pushBounded(captured.consoleLogs, { ts: Date.now(), level: e.level || 'info', text: String(e.text || '').slice(0, 600), url: e.url });
     });
-    cdp.on('Runtime.exceptionThrown', p => {
+    cdp.on('Runtime.exceptionThrown', (p) => {
       const ex = p.exceptionDetails ?? {};
       const text = ex.exception?.description || ex.text || 'Uncaught exception';
-      pushBounded(entry.consoleLogs, { ts: Date.now(), level: 'error', text: String(text).slice(0, 600) });
+      pushBounded(captured.consoleLogs, { ts: Date.now(), level: 'error', text: String(text).slice(0, 600) });
     });
-    cdp.on('Network.requestWillBeSent', p => {
-      if (p.requestId) entry.reqMap.set(p.requestId, { url: p.request?.url || '', method: p.request?.method || 'GET', ts: Date.now() });
+    cdp.on('Network.requestWillBeSent', (p) => {
+      if (p.requestId) {
+        captured.reqMap.set(p.requestId, { url: p.request?.url || '', method: p.request?.method || 'GET', ts: Date.now() });
+      }
     });
-    cdp.on('Network.responseReceived', p => {
-      const req = entry.reqMap.get(p.requestId);
+    cdp.on('Network.responseReceived', (p) => {
+      const req = captured.reqMap.get(p.requestId);
       const status = p.response?.status ?? 0;
-      pushBounded(entry.networkLogs, {
+      pushBounded(captured.networkLogs, {
         ts: Date.now(),
         method: req?.method || 'GET',
         status,
@@ -228,9 +300,9 @@ class CdpHttpBackend {
         ok: status < 400,
       });
     });
-    cdp.on('Network.loadingFailed', p => {
-      const req = entry.reqMap.get(p.requestId);
-      pushBounded(entry.networkLogs, {
+    cdp.on('Network.loadingFailed', (p) => {
+      const req = captured.reqMap.get(p.requestId);
+      pushBounded(captured.networkLogs, {
         ts: Date.now(),
         method: req?.method || 'GET',
         status: 0,
@@ -240,7 +312,7 @@ class CdpHttpBackend {
       });
     });
     cdp.on('__close__', () => {
-      if (this.sessions.get(target.id) === entry) this.sessions.delete(target.id);
+      if (this.sessions.get(target.id) === captured) this.sessions.delete(target.id);
     });
     await Promise.allSettled([
       cdp.send('Page.enable'),
@@ -250,11 +322,11 @@ class CdpHttpBackend {
       cdp.send('Network.enable'),
       cdp.send('Accessibility.enable'),
     ]);
-    this.sessions.set(target.id, entry);
-    return { entry, tab: target };
+    this.sessions.set(target.id, captured);
+    return { entry: captured, tab: target };
   }
 
-  async sendCdp(tabId, method, params = {}) {
+  async sendCdp(tabId: string | undefined, method: string, params: Record<string, any> = {}) {
     const { entry, tab } = await this.ensureSession(tabId);
     const result = await entry.cdp.send(method, params);
     return { tabId: tab.id, result };
@@ -263,7 +335,7 @@ class CdpHttpBackend {
   async newTab(url = 'about:blank') {
     const base = await this.ensureEndpoint();
     const targetUrl = encodeURIComponent(url || 'about:blank');
-    let created;
+    let created: any;
     try {
       created = await httpGetJson(`${base}/json/new?${targetUrl}`, { method: 'PUT', timeoutMs: 4000 });
     } catch {
@@ -274,26 +346,29 @@ class CdpHttpBackend {
     return { id: created.id, title: created.title || '', url: created.url || url, active: true };
   }
 
-  async selectTab(tabId) {
+  async selectTab(tabId: string) {
     const base = await this.ensureEndpoint();
     const tabs = await this.listTabs();
-    const hit = tabs.find(t => t.id === tabId);
+    const hit = tabs.find((t) => t.id === tabId);
     if (!hit) fail('BROWSER_TAB_NOT_FOUND');
     await httpGetJson(`${base}/json/activate/${encodeURIComponent(tabId)}`, { timeoutMs: 3000 }).catch(() => {});
     this.activeTabId = tabId;
     return { id: hit.id, title: hit.title, url: hit.url, active: true };
   }
 
-  async closeTab(tabId) {
+  async closeTab(tabId: string) {
     const base = await this.ensureEndpoint();
     const entry = this.sessions.get(tabId);
-    if (entry) { entry.cdp.close(); this.sessions.delete(tabId); }
+    if (entry) {
+      entry.cdp.close();
+      this.sessions.delete(tabId);
+    }
     await httpGetJson(`${base}/json/close/${encodeURIComponent(tabId)}`, { timeoutMs: 3000 }).catch(() => {});
     if (this.activeTabId === tabId) this.activeTabId = null;
     return { closed: tabId };
   }
 
-  async getLogs(tabId, kind = 'all', limit = 40) {
+  async getLogs(tabId?: string, kind = 'all', limit = 40) {
     const { entry, tab } = await this.ensureSession(tabId);
     const consoleLogs = kind === 'network' ? [] : entry.consoleLogs.slice(-limit);
     const networkLogs = kind === 'console' ? [] : entry.networkLogs.slice(-limit);
@@ -317,15 +392,39 @@ class CdpHttpBackend {
     this.sessions.clear();
     this.activeTabId = null;
     if (this.headlessProc) {
-      try { this.headlessProc.kill('SIGKILL'); } catch {}
+      try {
+        this.headlessProc.kill('SIGKILL');
+      } catch {}
       this.headlessProc = null;
       this.httpEndpoint = null;
     }
   }
 }
 
+export interface BrowserManagerOptions {
+  stateDir?: string | null;
+  builtinBridgeUrl?: string | null;
+  builtinBridgeToken?: string | null;
+  onSettingsChange?: ((next: BrowserSettings, prev: BrowserSettings) => void) | null;
+  initialSettings?: Record<string, any> | null;
+}
+
 export class BrowserManager {
-  constructor({ stateDir = null, builtinBridgeUrl = null, builtinBridgeToken = null, onSettingsChange = null, initialSettings = null } = {}) {
+  stateDir: string | null;
+  onSettingsChange: ((next: BrowserSettings, prev: BrowserSettings) => void) | null;
+  hasElectronBuiltin: boolean;
+  hasLocalChrome: boolean;
+  settingsStore: BrowserSettingsStore;
+  builtinBackend: BuiltinBackend | null;
+  refCaches: Map<string, Map<string, AccessibilityRefInfo>>;
+
+  constructor({
+    stateDir = null,
+    builtinBridgeUrl = null,
+    builtinBridgeToken = null,
+    onSettingsChange = null,
+    initialSettings = null,
+  }: BrowserManagerOptions = {}) {
     this.stateDir = stateDir;
     this.onSettingsChange = onSettingsChange;
     this.hasElectronBuiltin = Boolean(builtinBridgeUrl && builtinBridgeToken);
@@ -337,23 +436,24 @@ export class BrowserManager {
         this.onSettingsChange?.(next, prev);
       },
     });
-    this.builtinBackend = this.hasElectronBuiltin
-      ? new ElectronBuiltinBackend({ url: builtinBridgeUrl, token: builtinBridgeToken })
-      : this.hasLocalChrome
-        ? new CdpHttpBackend({ kind: 'builtin', stateDir, launchHeadless: true })
-        : null;
-    this.refCaches = new Map(); // `${target}:${tabId}` -> Map(ref -> { backendDOMNodeId, role, name })
+    this.builtinBackend =
+      this.hasElectronBuiltin && builtinBridgeUrl && builtinBridgeToken
+        ? new ElectronBuiltinBackend({ url: builtinBridgeUrl, token: builtinBridgeToken })
+        : this.hasLocalChrome
+          ? new CdpHttpBackend({ kind: 'builtin', stateDir, launchHeadless: true })
+          : null;
+    this.refCaches = new Map();
   }
 
-  getSettings() {
+  getSettings(): BrowserSettings {
     return this.settingsStore.get();
   }
 
-  updateSettings(patch) {
+  updateSettings(patch: unknown): BrowserSettings {
     return this.settingsStore.update(patch);
   }
 
-  builtinKind() {
+  builtinKind(): 'electron' | 'headless-chrome' | 'none' {
     if (this.hasElectronBuiltin) return 'electron';
     if (this.hasLocalChrome) return 'headless-chrome';
     return 'none';
@@ -371,7 +471,7 @@ export class BrowserManager {
     };
   }
 
-  supportedTools() {
+  supportedTools(): string[] {
     const pub = this.publicState();
     return pub.builtin.enabled ? [...BROWSER_TOOL_NAMES] : [];
   }
@@ -379,9 +479,10 @@ export class BrowserManager {
   async uiStatus() {
     const settings = this.settingsStore.get();
     const builtinAvailable = Boolean(this.builtinBackend);
-    const builtinRuntime = builtinAvailable && settings.builtin.enabled
-      ? await this.builtinBackend.status().catch(() => ({ connected: false }))
-      : { connected: false, tabCount: 0 };
+    const builtinRuntime =
+      builtinAvailable && settings.builtin.enabled
+        ? await this.builtinBackend!.status().catch(() => ({ connected: false }))
+        : { connected: false, tabCount: 0 };
     return {
       settings,
       builtin: {
@@ -394,24 +495,24 @@ export class BrowserManager {
   }
 
   async showBuiltinWindow() {
-    if (!this.hasElectronBuiltin) fail('BUILTIN_WINDOW_UNAVAILABLE');
+    if (!this.hasElectronBuiltin || !this.builtinBackend?.show) fail('BUILTIN_WINDOW_UNAVAILABLE');
     return this.builtinBackend.show();
   }
 
   async hideBuiltinWindow() {
-    if (!this.hasElectronBuiltin) fail('BUILTIN_WINDOW_UNAVAILABLE');
+    if (!this.hasElectronBuiltin || !this.builtinBackend?.hide) fail('BUILTIN_WINDOW_UNAVAILABLE');
     return this.builtinBackend.hide();
   }
 
   async resetBuiltinBrowser() {
     if (!this.builtinBackend) fail('BUILTIN_WINDOW_UNAVAILABLE');
     for (const k of [...this.refCaches.keys()]) if (k.startsWith('builtin:')) this.refCaches.delete(k);
-    if (this.hasElectronBuiltin) return this.builtinBackend.reset();
+    if (this.hasElectronBuiltin && this.builtinBackend.reset) return this.builtinBackend.reset();
     await this.builtinBackend.close();
     return { ok: true };
   }
 
-  resolveTarget(requestedTarget) {
+  resolveTarget(requestedTarget?: string): { target: 'builtin'; settings: BrowserSettings } {
     const s = this.settingsStore.get();
     const builtinOn = s.builtin.enabled && Boolean(this.builtinBackend);
     if (requestedTarget !== undefined && requestedTarget !== 'builtin') fail('INVALID_BROWSER_TARGET');
@@ -419,9 +520,15 @@ export class BrowserManager {
     return { target: 'builtin', settings: s };
   }
 
-  async resolveElementBox(backend, target, tabId, { ref, selector }, autoShow) {
-    const send = (method, params) => backend.sendCdp(tabId, method, params, { autoShow });
-    let objectId = null;
+  async resolveElementBox(
+    backend: BuiltinBackend,
+    target: string,
+    tabId: string | undefined,
+    { ref, selector }: { ref?: string; selector?: string },
+    autoShow: boolean,
+  ): Promise<{ objectId: string; box: any }> {
+    const send = (method: string, params: Record<string, any>) => backend.sendCdp(tabId, method, params, { autoShow });
+    let objectId: string | null = null;
     if (ref) {
       const cache = this.refCaches.get(`${target}:${tabId}`);
       const info = cache?.get(ref);
@@ -449,46 +556,76 @@ export class BrowserManager {
     return { objectId, box };
   }
 
-  async execute(tool, args = {}) {
+  async execute(tool: string, args: Record<string, any> = {}): Promise<Record<string, any>> {
     if (tool === 'browser_status') {
       const pub = this.publicState();
       const details = {
         builtin: pub.builtin.enabled
-          ? { ...pub.builtin, ...(await this.builtinBackend.status().catch(() => ({ connected: false }))) }
+          ? { ...pub.builtin, ...(await this.builtinBackend!.status().catch(() => ({ connected: false }))) }
           : pub.builtin,
       };
-      return { version: 1, ok: true, calls: 1, response: { content: [{ type: 'text', text: JSON.stringify(details, null, 2) }] } };
+      return {
+        version: 1,
+        ok: true,
+        calls: 1,
+        response: { content: [{ type: 'text', text: JSON.stringify(details, null, 2) }] },
+      };
     }
 
-    const { target, settings } = this.resolveTarget(args.target, tool);
-    const backend = this.builtinBackend;
+    const { target, settings } = this.resolveTarget(args.target);
+    const backend = this.builtinBackend!;
     const autoShow = Boolean(settings.builtin.autoShow);
 
     if (tool === 'browser_tabs') {
       const tabs = await backend.listTabs();
       return {
-        version: 1, ok: true, calls: 1,
-        response: { content: [{ type: 'text', text: JSON.stringify({ target, tabs: tabs.map(({ id, title, url, active }) => ({ id, title, url, active })) }, null, 2) }] },
+        version: 1,
+        ok: true,
+        calls: 1,
+        response: {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                { target, tabs: tabs.map(({ id, title, url, active }) => ({ id, title, url, active })) },
+                null,
+                2,
+              ),
+            },
+          ],
+        },
       };
     }
 
     if (tool === 'browser_tab_action') {
-      let result;
+      let result: any;
       if (args.action === 'new') result = await backend.newTab(args.url || 'about:blank', autoShow);
       else if (args.action === 'select') result = await backend.selectTab(args.tabId, autoShow);
       else if (args.action === 'close') {
         result = await backend.closeTab(args.tabId);
         this.refCaches.delete(`${target}:${args.tabId}`);
       } else fail('INVALID_FIELDS');
-      return { version: 1, ok: true, committed: true, calls: 1, response: { content: [{ type: 'text', text: JSON.stringify({ target, ...result }, null, 2) }] } };
+      return {
+        version: 1,
+        ok: true,
+        committed: true,
+        calls: 1,
+        response: { content: [{ type: 'text', text: JSON.stringify({ target, ...result }, null, 2) }] },
+      };
     }
 
     if (tool === 'browser_logs') {
       const logs = await backend.getLogs(args.tabId, args.kind ?? 'all', args.limit ?? 40);
-      return { version: 1, ok: true, calls: 1, response: { content: [{ type: 'text', text: JSON.stringify({ target, ...logs }, null, 2) }] } };
+      return {
+        version: 1,
+        ok: true,
+        calls: 1,
+        response: { content: [{ type: 'text', text: JSON.stringify({ target, ...logs }, null, 2) }] },
+      };
     }
 
-    const cdp = (method, params = {}, showNow = false) => backend.sendCdp(args.tabId, method, params, { autoShow: showNow });
+    const cdp = (method: string, params: Record<string, any> = {}, showNow = false) =>
+      backend.sendCdp(args.tabId, method, params, { autoShow: showNow });
 
     if (tool === 'browser_navigate') {
       const action = args.action ?? 'goto';
@@ -497,7 +634,13 @@ export class BrowserManager {
         const nav = await cdp('Page.navigate', { url: args.url }, autoShow);
         tabId = nav.tabId;
         if (nav.result?.errorText) {
-          return { version: 1, ok: false, committed: true, error: 'NAVIGATION_FAILED', response: { isError: true, content: [{ type: 'text', text: `Navigation failed: ${nav.result.errorText}` }] } };
+          return {
+            version: 1,
+            ok: false,
+            committed: true,
+            error: 'NAVIGATION_FAILED',
+            response: { isError: true, content: [{ type: 'text', text: `Navigation failed: ${nav.result.errorText}` }] },
+          };
         }
       } else if (action === 'reload') {
         tabId = (await cdp('Page.reload', {}, autoShow)).tabId;
@@ -526,11 +669,14 @@ export class BrowserManager {
             if (wantState.includes(v.readyState)) break;
           }
         } catch {}
-        await new Promise(r => setTimeout(r, 150));
+        await new Promise((r) => setTimeout(r, 150));
       }
       this.refCaches.delete(`${target}:${tabId}`);
       return {
-        version: 1, ok: true, committed: true, calls: 1,
+        version: 1,
+        ok: true,
+        committed: true,
+        calls: 1,
         response: { content: [{ type: 'text', text: JSON.stringify({ target, tabId, action, ...pageMeta }, null, 2) }] },
       };
     }
@@ -550,7 +696,9 @@ export class BrowserManager {
       });
       this.refCaches.set(`${target}:${tabId}`, snap.refMap);
       return {
-        version: 1, ok: true, calls: 1,
+        version: 1,
+        ok: true,
+        calls: 1,
         response: { content: [{ type: 'text', text: `[target=${target} tabId=${tabId} nodes=${snap.nodeCount}]\n${snap.text}` }] },
       };
     }
@@ -562,7 +710,7 @@ export class BrowserManager {
       });
       const tabId = metaRes.tabId;
       const meta = metaRes.result?.result?.value ?? { url: '', title: '' };
-      let clip;
+      let clip: Record<string, number> | undefined;
       if (args.selector) {
         const { box } = await this.resolveElementBox(backend, target, tabId, { selector: args.selector }, false);
         if (box && box.width > 0 && box.height > 0) {
@@ -594,7 +742,10 @@ export class BrowserManager {
         response: {
           content: [
             { type: 'image', data, mimeType: 'image/jpeg' },
-            { type: 'text', text: `Screenshot captured (${target}, tabId=${tabId}, ~${approxKb} KB): ${meta.title || '(untitled)'} (${meta.url})` },
+            {
+              type: 'text',
+              text: `Screenshot captured (${target}, tabId=${tabId}, ~${approxKb} KB): ${meta.title || '(untitled)'} (${meta.url})`,
+            },
           ],
         },
       };
@@ -603,7 +754,8 @@ export class BrowserManager {
     if (tool === 'browser_click') {
       const init = await cdp('Runtime.evaluate', { expression: '1', returnByValue: true }, autoShow);
       const tabId = init.tabId;
-      let cx = args.x, cy = args.y;
+      let cx = args.x;
+      let cy = args.y;
       if (args.ref || args.selector) {
         const { box } = await this.resolveElementBox(backend, target, tabId, { ref: args.ref, selector: args.selector }, autoShow);
         if (!box || (box.width === 0 && box.height === 0)) fail('BROWSER_ELEMENT_HIDDEN');
@@ -614,12 +766,27 @@ export class BrowserManager {
       const clickCount = args.doubleClick ? 2 : 1;
       await backend.sendCdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy, button: 'none' }, { autoShow });
       for (let i = 1; i <= clickCount; i++) {
-        await backend.sendCdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button, clickCount: i }, { autoShow });
-        await backend.sendCdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button, clickCount: i }, { autoShow });
+        await backend.sendCdp(
+          tabId,
+          'Input.dispatchMouseEvent',
+          { type: 'mousePressed', x: cx, y: cy, button, clickCount: i },
+          { autoShow },
+        );
+        await backend.sendCdp(
+          tabId,
+          'Input.dispatchMouseEvent',
+          { type: 'mouseReleased', x: cx, y: cy, button, clickCount: i },
+          { autoShow },
+        );
       }
       return {
-        version: 1, ok: true, committed: true, calls: 1,
-        response: { content: [{ type: 'text', text: JSON.stringify({ target, tabId, clicked: args.ref ?? args.selector ?? `${cx},${cy}`, x: cx, y: cy }) }] },
+        version: 1,
+        ok: true,
+        committed: true,
+        calls: 1,
+        response: {
+          content: [{ type: 'text', text: JSON.stringify({ target, tabId, clicked: args.ref ?? args.selector ?? `${cx},${cy}`, x: cx, y: cy }) }],
+        },
       };
     }
 
@@ -628,10 +795,13 @@ export class BrowserManager {
       const tabId = init.tabId;
       const { objectId } = await this.resolveElementBox(backend, target, tabId, { ref: args.ref, selector: args.selector }, autoShow);
       const clear = args.clear !== false;
-      await backend.sendCdp(tabId, 'Runtime.callFunctionOn', {
-        objectId,
-        arguments: [{ value: clear }],
-        functionDeclaration: `function(shouldClear) {
+      await backend.sendCdp(
+        tabId,
+        'Runtime.callFunctionOn',
+        {
+          objectId,
+          arguments: [{ value: clear }],
+          functionDeclaration: `function(shouldClear) {
           this.focus();
           if (shouldClear) {
             if ('value' in this && typeof this.value === 'string') {
@@ -646,8 +816,10 @@ export class BrowserManager {
             }
           }
         }`,
-        returnByValue: true,
-      }, { autoShow });
+          returnByValue: true,
+        },
+        { autoShow },
+      );
       if (args.text) {
         await backend.sendCdp(tabId, 'Input.insertText', { text: args.text }, { autoShow });
       }
@@ -657,8 +829,13 @@ export class BrowserManager {
         await backend.sendCdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...enter }, { autoShow });
       }
       return {
-        version: 1, ok: true, committed: true, calls: 1,
-        response: { content: [{ type: 'text', text: JSON.stringify({ target, tabId, typedLength: args.text.length, cleared: clear, submitted: Boolean(args.submit) }) }] },
+        version: 1,
+        ok: true,
+        committed: true,
+        calls: 1,
+        response: {
+          content: [{ type: 'text', text: JSON.stringify({ target, tabId, typedLength: args.text.length, cleared: clear, submitted: Boolean(args.submit) }) }],
+        },
       };
     }
 
@@ -667,7 +844,10 @@ export class BrowserManager {
       const first = await cdp('Input.dispatchKeyEvent', { type: 'keyDown', ...spec }, autoShow);
       await backend.sendCdp(first.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...spec }, { autoShow });
       return {
-        version: 1, ok: true, committed: true, calls: 1,
+        version: 1,
+        ok: true,
+        committed: true,
+        calls: 1,
         response: { content: [{ type: 'text', text: JSON.stringify({ target, tabId: first.tabId, key: args.key }) }] },
       };
     }
@@ -677,28 +857,37 @@ export class BrowserManager {
       const tabId = init.tabId;
       if (args.ref || args.selector) {
         const { objectId } = await this.resolveElementBox(backend, target, tabId, { ref: args.ref, selector: args.selector }, autoShow);
-        await backend.sendCdp(tabId, 'Runtime.callFunctionOn', {
-          objectId,
-          arguments: [{ value: args.deltaX ?? 0 }, { value: args.deltaY ?? 0 }, { value: args.to ?? '' }],
-          functionDeclaration: `function(dx, dy, to) {
+        await backend.sendCdp(
+          tabId,
+          'Runtime.callFunctionOn',
+          {
+            objectId,
+            arguments: [{ value: args.deltaX ?? 0 }, { value: args.deltaY ?? 0 }, { value: args.to ?? '' }],
+            functionDeclaration: `function(dx, dy, to) {
             if (to === 'top') this.scrollTop = 0;
             else if (to === 'bottom') this.scrollTop = this.scrollHeight;
             else this.scrollBy(dx, dy);
           }`,
-          returnByValue: true,
-        }, { autoShow });
+            returnByValue: true,
+          },
+          { autoShow },
+        );
       } else {
         const dx = Math.round(args.deltaX ?? 0);
         const dy = Math.round(args.deltaY ?? (args.to ? 0 : 600));
-        const expr = args.to === 'top'
-          ? 'window.scrollTo(0, 0)'
-          : args.to === 'bottom'
-            ? 'window.scrollTo(0, document.documentElement.scrollHeight)'
-            : `window.scrollBy(${dx}, ${dy})`;
+        const expr =
+          args.to === 'top'
+            ? 'window.scrollTo(0, 0)'
+            : args.to === 'bottom'
+              ? 'window.scrollTo(0, document.documentElement.scrollHeight)'
+              : `window.scrollBy(${dx}, ${dy})`;
         await backend.sendCdp(tabId, 'Runtime.evaluate', { expression: expr, returnByValue: true }, { autoShow });
       }
       return {
-        version: 1, ok: true, committed: true, calls: 1,
+        version: 1,
+        ok: true,
+        committed: true,
+        calls: 1,
         response: { content: [{ type: 'text', text: JSON.stringify({ target, tabId, scrolled: true }) }] },
       };
     }
@@ -706,7 +895,7 @@ export class BrowserManager {
     if (tool === 'browser_wait') {
       const timeoutMs = args.timeoutMs ?? 5000;
       if (!args.text && !args.selector) {
-        await new Promise(r => setTimeout(r, timeoutMs));
+        await new Promise((r) => setTimeout(r, timeoutMs));
         return { version: 1, ok: true, calls: 1, response: { content: [{ type: 'text', text: `Waited ${timeoutMs}ms.` }] } };
       }
       const deadline = Date.now() + timeoutMs;
@@ -720,28 +909,35 @@ export class BrowserManager {
         if (res.result?.result?.value === true) {
           return { version: 1, ok: true, calls: 1, response: { content: [{ type: 'text', text: JSON.stringify({ target, tabId, matched: true }) }] } };
         }
-        await new Promise(r => setTimeout(r, 150));
+        await new Promise((r) => setTimeout(r, 150));
       }
       return {
-        version: 1, ok: false, error: 'BROWSER_WAIT_TIMEOUT',
+        version: 1,
+        ok: false,
+        error: 'BROWSER_WAIT_TIMEOUT',
         response: { isError: true, content: [{ type: 'text', text: `Timed out after ${timeoutMs}ms waiting for ${args.selector || args.text}` }] },
       };
     }
 
     if (tool === 'browser_eval') {
-      const res = await cdp('Runtime.evaluate', {
-        expression: args.expression,
-        awaitPromise: true,
-        returnByValue: true,
-      }, autoShow);
+      const res = await cdp('Runtime.evaluate', { expression: args.expression, awaitPromise: true, returnByValue: true }, autoShow);
       if (res.result?.exceptionDetails) {
         const msg = res.result.exceptionDetails.exception?.description || res.result.exceptionDetails.text || 'Evaluation failed';
-        return { version: 1, ok: false, committed: true, error: 'BROWSER_EVAL_ERROR', response: { isError: true, content: [{ type: 'text', text: String(msg).slice(0, 4000) }] } };
+        return {
+          version: 1,
+          ok: false,
+          committed: true,
+          error: 'BROWSER_EVAL_ERROR',
+          response: { isError: true, content: [{ type: 'text', text: String(msg).slice(0, 4000) }] },
+        };
       }
       const rawVal = res.result?.result?.value;
-      const out = rawVal === undefined ? 'undefined' : (typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal, null, 2));
+      const out = rawVal === undefined ? 'undefined' : typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal, null, 2);
       return {
-        version: 1, ok: true, committed: true, calls: 1,
+        version: 1,
+        ok: true,
+        committed: true,
+        calls: 1,
         response: { content: [{ type: 'text', text: String(out).slice(0, 16000) }] },
       };
     }
@@ -749,7 +945,7 @@ export class BrowserManager {
     fail('TOOL_DENIED');
   }
 
-  async close() {
+  async close(): Promise<void> {
     await this.builtinBackend?.close?.();
   }
 }

@@ -1,18 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { WebSocketServer } from '../execution/node_modules/ws/wrapper.mjs';
-import { buildAccessibilitySnapshot } from './accessibility.mjs';
-import { BrowserManager } from './manager.mjs';
-import { BrowserSettingsStore } from './settings.mjs';
-import { findBrowserBinary } from './cdp-client.mjs';
+import { buildAccessibilitySnapshot } from './accessibility.ts';
+import { BrowserManager } from './manager.ts';
+import { BrowserSettingsStore } from './settings.ts';
+import { findBrowserBinary } from './cdp-client.ts';
 import { BackgroundProcessManager } from '../workspace/bg-processes.ts';
 import { BROWSER_TOOL_NAMES, PROCESS_TOOL_NAMES, browserInstructions, listTools, normalize } from '../workspace/catalog.ts';
 import { linuxWorkspace } from '../account-devices/linux-workspace.mjs';
@@ -25,18 +25,25 @@ import contract from '../account-devices/contract.cjs';
 
 if (!CAPABILITIES.includes('dc.tool.v1')) register();
 
-test('browser settings persist builtin config atomically and silently ignore legacy daily settings', t => {
+test('browser settings persist builtin config atomically and silently ignore legacy daily settings', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'anywhere-browser-cfg-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   // Simulate an older browser-settings.json containing legacy daily config
-  writeFileSync(join(dir, 'browser-settings.json'), JSON.stringify({
-    builtin: { enabled: true, autoShow: false },
-    daily: { enabled: true, access: 'read', backend: 'playwright-mcp', cdpUrl: 'http://127.0.0.1:9222' },
-  }));
+  writeFileSync(
+    join(dir, 'browser-settings.json'),
+    JSON.stringify({
+      builtin: { enabled: true, autoShow: false },
+      daily: { enabled: true, access: 'read', backend: 'playwright-mcp', cdpUrl: 'http://127.0.0.1:9222' },
+    }),
+  );
 
   let changes = 0;
-  const store = new BrowserSettingsStore(dir, { onChange: () => { changes++; } });
+  const store = new BrowserSettingsStore(dir, {
+    onChange: () => {
+      changes++;
+    },
+  });
   assert.deepEqual(store.get(), { builtin: { enabled: true, autoShow: false } });
 
   const updated = store.update({
@@ -91,17 +98,17 @@ test('buildAccessibilitySnapshot compacts AX tree and emits stable refs mapped t
 });
 
 test('catalog adapts builtin browser target enum and rejects dangerous URLs and removed daily target', () => {
-  const readGrant = { revoked: false, mode: 'read', capabilities: ['dc.tool', 'dc.search'] };
-  const execGrant = { revoked: false, mode: 'execute', capabilities: ['dc.tool', 'dc.search', 'workspace.write', 'workspace.exec'] };
+  const readGrant = { revoked: false, mode: 'read' as const, capabilities: ['dc.tool', 'dc.search'] };
+  const execGrant = { revoked: false, mode: 'execute' as const, capabilities: ['dc.tool', 'dc.search', 'workspace.write', 'workspace.exec'] };
 
   // Legacy callers without supportedTools see no opt-in process/browser tools
   const legacyExec = listTools(execGrant);
-  assert.ok(!legacyExec.some(t => t.name === 'workspace_bg_start'));
-  assert.ok(!legacyExec.some(t => t.name === 'browser_navigate'));
+  assert.ok(!legacyExec.some((t) => t.name === 'workspace_bg_start'));
+  assert.ok(!legacyExec.some((t) => t.name === 'browser_navigate'));
 
   // Process tools advertised with execute grant
   const withBg = listTools(execGrant, true, ['workspace_read_file', ...PROCESS_TOOL_NAMES]);
-  assert.ok(withBg.some(t => t.name === 'workspace_bg_start'));
+  assert.ok(withBg.some((t) => t.name === 'workspace_bg_start'));
 
   // Builtin browser enabled advertises browser tools scoped strictly to ['builtin']
   const builtinSandbox = {
@@ -110,9 +117,9 @@ test('catalog adapts builtin browser target enum and rejects dangerous URLs and 
     browser: { builtin: { enabled: true } },
   };
   const builtinTools = listTools(readGrant, true, builtinSandbox.supportedTools, builtinSandbox);
-  assert.ok(builtinTools.some(t => t.name === 'browser_snapshot'));
-  assert.ok(builtinTools.some(t => t.name === 'browser_click'));
-  const snapSchema = builtinTools.find(t => t.name === 'browser_snapshot').inputSchema;
+  assert.ok(builtinTools.some((t) => t.name === 'browser_snapshot'));
+  assert.ok(builtinTools.some((t) => t.name === 'browser_click'));
+  const snapSchema = builtinTools.find((t) => t.name === 'browser_snapshot')!.inputSchema;
   assert.deepEqual(snapSchema.properties.target.enum, ['builtin']);
   assert.match(browserInstructions(builtinSandbox), /Built-in dev browser/);
 
@@ -124,7 +131,7 @@ test('catalog adapts builtin browser target enum and rejects dangerous URLs and 
   normalize('browser_navigate', { url: 'http://localhost:5173', target: 'builtin' });
 });
 
-test('BackgroundProcessManager supports start, streaming output cursor, stdin, stop and permission-revoke cleanup', async t => {
+test('BackgroundProcessManager supports start, streaming output cursor, stdin, stop and permission-revoke cleanup', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'anywhere-bg-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -160,12 +167,12 @@ test('BackgroundProcessManager supports start, streaming output cursor, stdin, s
   const journal = new Journal(join(dir, 'j.sqlite'));
   const identity = { accountId: 'acc', deviceId: 'dev', workspaceId: 'ws1' };
   const launch = ws.launcher({ workspaceRoot: wsDir, rootIdentity: ws.identifyRoot(wsDir), stateDir: dir });
-  const agent = new LocalAgent(journal, identity, {
+  const agent = new LocalAgent(journal, identity as any, {
     stateDir: dir,
     workspace: {
       label: 'ws',
       getSandbox: ws.getSandbox,
-      onGrantChange: g => ws.onGrantChange(g, dir),
+      onGrantChange: (g) => ws.onGrantChange(g, dir),
       onClose: () => ws.onClose(dir),
     },
     launcher: launch,
@@ -176,7 +183,7 @@ test('BackgroundProcessManager supports start, streaming output cursor, stdin, s
   });
   agent.control('setMode', { requestId: randomUUID(), expectedVersion: 1, mode: 'execute' });
 
-  const makeEnv = (reqBody) => {
+  const makeEnv = (reqBody: any) => {
     const req = {
       scope: { ...identity, grantVersion: agent.grant.grantVersion, sessionId: 's1', turnId: randomUUID(), turnEpoch: 1 },
       toolCallId: randomUUID(),
@@ -185,13 +192,13 @@ test('BackgroundProcessManager supports start, streaming output cursor, stdin, s
     };
     return { operationId: randomUUID(), requestHash: hash(req), request: req };
   };
-  const runOp = async (reqBody) => {
+  const runOp = async (reqBody: any) => {
     const env = makeEnv(reqBody);
     agent.start(env);
     for (let i = 0; i < 100; i++) {
       const op = journal.get('ops', env.operationId);
       if (op.state === 'succeeded' || op.state === 'failed') return op;
-      await new Promise(r => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 25));
     }
     throw Error('OP_TIMEOUT');
   };
@@ -211,39 +218,61 @@ test('BackgroundProcessManager supports start, streaming output cursor, stdin, s
   assert.match(bgInfo.output, /BG_UP/);
 
   agent.control('setMode', { requestId: randomUUID(), expectedVersion: agent.grant.grantVersion, mode: 'read' });
-  await new Promise(r => setTimeout(r, 150));
+  await new Promise((r) => setTimeout(r, 150));
   let alive = true;
-  try { process.kill(bgInfo.pid, 0); } catch { alive = false; }
+  try {
+    process.kill(bgInfo.pid, 0);
+  } catch {
+    alive = false;
+  }
   assert.equal(alive, false, 'Background process must be killed when execute permission is downgraded');
 });
 
-test('BrowserManager orchestrates built-in Electron bridge with strict permission isolation', async t => {
+test('BrowserManager orchestrates built-in Electron bridge with strict permission isolation', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'anywhere-browser-mgr-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  // Mock Electron built-in browser HTTP bridge
   const token = randomBytes(16).toString('hex');
-  const builtinEvents = [];
+  const builtinEvents: Array<{ action: string; method?: string }> = [];
   let builtinVisible = false;
   let builtinUrl = 'about:blank';
   const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]).toString('base64');
 
   const builtinServer = http.createServer(async (req, res) => {
-    if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(403); res.end('{}'); return; }
+    if (req.headers.authorization !== 'Bearer ' + token) {
+      res.writeHead(403);
+      res.end('{}');
+      return;
+    }
     let raw = '';
     for await (const c of req) raw += c;
     const { action, params } = JSON.parse(raw);
     builtinEvents.push({ action, method: params?.method });
-    const ok = result => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ result })); };
+    const ok = (result: any) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ result }));
+    };
     if (action === 'status') return ok({ connected: true, browser: 'Electron Mock', tabCount: 1, visible: builtinVisible });
-    if (action === 'show') { builtinVisible = true; return ok({ ok: true, visible: true }); }
-    if (action === 'hide') { builtinVisible = false; return ok({ ok: true, visible: false }); }
-    if (action === 'reset') { builtinUrl = 'about:blank'; return ok({ ok: true }); }
+    if (action === 'show') {
+      builtinVisible = true;
+      return ok({ ok: true, visible: true });
+    }
+    if (action === 'hide') {
+      builtinVisible = false;
+      return ok({ ok: true, visible: false });
+    }
+    if (action === 'reset') {
+      builtinUrl = 'about:blank';
+      return ok({ ok: true });
+    }
     if (action === 'listTabs') return ok({ tabs: [{ id: 'tab-1', title: 'Dev App', url: builtinUrl, active: true }] });
     if (action === 'getLogs') return ok({ tabId: 'tab-1', console: [{ level: 'log', text: 'hello dev' }], network: [] });
     if (action === 'cdp') {
       const m = params.method;
-      if (m === 'Page.navigate') { builtinUrl = params.params.url; return ok({ tabId: 'tab-1', result: { frameId: 'f1' } }); }
+      if (m === 'Page.navigate') {
+        builtinUrl = params.params.url;
+        return ok({ tabId: 'tab-1', result: { frameId: 'f1' } });
+      }
       if (m === 'Runtime.evaluate') {
         const expr = params.params.expression;
         if (expr.includes('readyState')) return ok({ tabId: 'tab-1', result: { result: { value: { readyState: 'complete', url: builtinUrl, title: 'Dev App' } } } });
@@ -266,11 +295,12 @@ test('BrowserManager orchestrates built-in Electron bridge with strict permissio
       if (m === 'Page.captureScreenshot') return ok({ tabId: 'tab-1', result: { data: fakeJpeg } });
       return ok({ tabId: 'tab-1', result: {} });
     }
-    res.writeHead(400); res.end('{}');
+    res.writeHead(400);
+    res.end('{}');
   });
-  await new Promise(resolve => builtinServer.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => builtinServer.listen(0, '127.0.0.1', () => resolve()));
   t.after(() => builtinServer.close());
-  const builtinUrlEndpoint = `http://127.0.0.1:${builtinServer.address().port}/action`;
+  const builtinUrlEndpoint = `http://127.0.0.1:${(builtinServer.address() as AddressInfo).port}/action`;
 
   const mgr = new BrowserManager({
     stateDir: dir,
@@ -279,11 +309,9 @@ test('BrowserManager orchestrates built-in Electron bridge with strict permissio
   });
   t.after(() => mgr.close());
 
-  // Initially disabled
   assert.deepEqual(mgr.supportedTools(), []);
   await assert.rejects(() => mgr.execute('browser_snapshot', {}), /BROWSER_DISABLED/);
 
-  // Enable built-in dev browser
   mgr.updateSettings({ builtin: { enabled: true, autoShow: true } });
   assert.equal(mgr.supportedTools().length, BROWSER_TOOL_NAMES.length);
   await assert.rejects(() => mgr.execute('browser_snapshot', { target: 'daily' }), /INVALID_BROWSER_TARGET/);
@@ -297,20 +325,19 @@ test('BrowserManager orchestrates built-in Electron bridge with strict permissio
 
   const click = await mgr.execute('browser_click', { ref: 'e1' });
   assert.equal(click.ok, true);
-  assert.ok(builtinEvents.some(e => e.method === 'Input.dispatchMouseEvent'));
+  assert.ok(builtinEvents.some((e) => e.method === 'Input.dispatchMouseEvent'));
 
   const shot = await mgr.execute('browser_screenshot', {});
   assert.equal(shot.response.content[0].type, 'image');
   assert.equal(shot.response.content[0].mimeType, 'image/jpeg');
   assert.equal(shot.response.content[0].data, fakeJpeg);
 
-  // Turning builtin browser OFF revokes access immediately
   mgr.updateSettings({ builtin: { enabled: false } });
   assert.deepEqual(mgr.supportedTools(), []);
   await assert.rejects(() => mgr.execute('browser_snapshot', {}), /BROWSER_DISABLED/);
 });
 
-test('end-to-end Codex turn dynamically discovers browser tools when toggled ON and receives inline screenshot', async t => {
+test('end-to-end Codex turn dynamically discovers browser tools when toggled ON and receives inline screenshot', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'anywhere-browser-e2e-'));
   const authDir = join(dir, 'auth');
   const hostState = join(dir, 'host');
@@ -325,20 +352,45 @@ test('end-to-end Codex turn dynamically discovers browser tools when toggled ON 
 
   const keyPath = join(dir, 'server.key');
   const certPath = join(dir, 'server.crt');
-  execFileSync('openssl', [
-    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-    '-keyout', keyPath, '-out', certPath, '-days', '1', '-nodes',
-    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
-  ], { stdio: 'ignore' });
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'ec',
+      '-pkeyopt',
+      'ec_paramgen_curve:prime256v1',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+      '-days',
+      '1',
+      '-nodes',
+      '-subj',
+      '/CN=127.0.0.1',
+      '-addext',
+      'subjectAltName=IP:127.0.0.1',
+    ],
+    { stdio: 'ignore' },
+  );
 
   const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]).toString('base64');
   const token = randomBytes(16).toString('hex');
   const builtinServer = http.createServer(async (req, res) => {
-    if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(403); res.end('{}'); return; }
+    if (req.headers.authorization !== 'Bearer ' + token) {
+      res.writeHead(403);
+      res.end('{}');
+      return;
+    }
     let raw = '';
     for await (const c of req) raw += c;
     const { action, params } = JSON.parse(raw);
-    const ok = result => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ result })); };
+    const ok = (result: any) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ result }));
+    };
     if (action === 'status') return ok({ connected: true, browser: 'Electron Mock', tabCount: 1 });
     if (action === 'hide') return ok({ ok: true });
     if (action === 'cdp' && params.method === 'Runtime.evaluate') {
@@ -349,29 +401,42 @@ test('end-to-end Codex turn dynamically discovers browser tools when toggled ON 
     }
     return ok({ tabId: 'tab-1', result: {} });
   });
-  await new Promise(resolve => builtinServer.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => builtinServer.listen(0, '127.0.0.1', () => resolve()));
   t.after(() => builtinServer.close());
 
-  const observed = { dynamicToolNames: [], developerInstructions: '', toolResult: null };
+  const observed: { dynamicToolNames: string[]; developerInstructions: string; toolResult: any } = {
+    dynamicToolNames: [],
+    developerInstructions: '',
+    toolResult: null,
+  };
   const codexSocket = join(dir, 'codex.sock');
-  const codexServer = createNetServer(sock => {
+  const codexServer = createNetServer((sock) => {
     const rl = createInterface({ input: sock });
-    const send = obj => sock.write(JSON.stringify(obj) + '\n');
-    let threadId = 'thr-' + randomUUID().slice(0, 8);
-    let turnId = 'trn-' + randomUUID().slice(0, 8);
-    rl.on('line', line => {
+    const send = (obj: any) => sock.write(JSON.stringify(obj) + '\n');
+    const threadId = 'thr-' + randomUUID().slice(0, 8);
+    const turnId = 'trn-' + randomUUID().slice(0, 8);
+    rl.on('line', (line) => {
       const m = JSON.parse(line);
       if (m.method === 'initialize') return send({ id: m.id, result: { userAgent: 'mock-codex' } });
-      if (m.method === 'model/list') return send({ id: m.id, result: { data: [{ id: 'gpt-5.4', displayName: 'GPT-5.4', supportedReasoningEfforts: ['medium'], defaultReasoningEffort: 'medium', isDefault: true }] } });
+      if (m.method === 'model/list') {
+        return send({
+          id: m.id,
+          result: { data: [{ id: 'gpt-5.4', displayName: 'GPT-5.4', supportedReasoningEfforts: ['medium'], defaultReasoningEffort: 'medium', isDefault: true }] },
+        });
+      }
       if (m.method === 'thread/start') {
-        observed.dynamicToolNames = (m.params.dynamicTools ?? []).map(x => x.name);
+        observed.dynamicToolNames = (m.params.dynamicTools ?? []).map((x: any) => x.name);
         observed.developerInstructions = m.params.developerInstructions ?? '';
         return send({ id: m.id, result: { thread: { id: threadId }, model: 'gpt-5.4' } });
       }
       if (m.method === 'turn/start') {
         send({ id: m.id, result: { turn: { id: turnId, status: 'inProgress' } } });
         setTimeout(() => {
-          send({ id: 9001, method: 'item/tool/call', params: { threadId, turnId, callId: 'call-shot-1', tool: 'browser_screenshot', arguments: { target: 'builtin' } } });
+          send({
+            id: 9001,
+            method: 'item/tool/call',
+            params: { threadId, turnId, callId: 'call-shot-1', tool: 'browser_screenshot', arguments: { target: 'builtin' } },
+          });
         }, 30);
         return;
       }
@@ -382,7 +447,7 @@ test('end-to-end Codex turn dynamically discovers browser tools when toggled ON 
       }
     });
   });
-  await new Promise(resolve => codexServer.listen(codexSocket, resolve));
+  await new Promise<void>((resolve) => codexServer.listen(codexSocket, () => resolve()));
   t.after(() => codexServer.close());
 
   process.env.DATA_DIR = authDir;
@@ -401,22 +466,25 @@ test('end-to-end Codex turn dynamically discovers browser tools when toggled ON 
   });
   t.after(() => server.close());
 
-  let clientRef = null;
+  let clientRef: any = null;
   const browserManager = new BrowserManager({
     stateDir: clientState,
-    builtinBridgeUrl: `http://127.0.0.1:${builtinServer.address().port}/action`,
+    builtinBridgeUrl: `http://127.0.0.1:${(builtinServer.address() as AddressInfo).port}/action`,
     builtinBridgeToken: token,
     onSettingsChange: () => clientRef?.notifyWorkspaceChanged(),
   });
   t.after(() => browserManager.close());
-  const ws = linuxWorkspace({ browserManager });
-  clientRef = new DeviceClient({
-    name: 'TestLinuxDesktop',
-    url: `https://127.0.0.1:${server.port}`,
-    ca: certPath,
-    stateDir: clientState,
-    projects: [{ label: 'DemoWeb', path: projectDir }],
-  }, { ...ws, browserManager });
+  const ws = linuxWorkspace({ browserManager: browserManager as any });
+  clientRef = new DeviceClient(
+    {
+      name: 'TestLinuxDesktop',
+      url: `https://127.0.0.1:${server.port}`,
+      ca: certPath,
+      stateDir: clientState,
+      projects: [{ label: 'DemoWeb', path: projectDir }],
+    },
+    { ...ws, browserManager } as any,
+  );
   t.after(() => clientRef.suspend());
 
   await clientRef.control('login', { username: 'browserdev', password: 'StrongPass123!' });
@@ -425,11 +493,10 @@ test('end-to-end Codex turn dynamically discovers browser tools when toggled ON 
   await clientRef.control('permission', { workspaceId: wid, mode: 'execute' });
   await clientRef.control('browserUpdateSettings', { builtin: { enabled: true, autoShow: false } });
 
-  // Wait for broker to sync updated sandbox.browser & ready state
   for (let i = 0; i < 60; i++) {
     st = await clientRef.control('state');
     if (st.projects[0]?.ready && st.projects[0]?.browser?.builtin?.enabled) break;
-    await new Promise(r => setTimeout(r, 80));
+    await new Promise((r) => setTimeout(r, 80));
   }
   assert.equal(st.projects[0].browser?.builtin?.enabled, true);
 
@@ -437,9 +504,9 @@ test('end-to-end Codex turn dynamically discovers browser tools when toggled ON 
   await clientRef.control('send', { sessionId: session.id, requestId: randomUUID(), text: 'Take a screenshot of the dev browser.' });
 
   for (let i = 0; i < 100; i++) {
-    const cur = (await clientRef.control('state')).sessions.find(x => x.id === session.id);
+    const cur = (await clientRef.control('state')).sessions.find((x: any) => x.id === session.id);
     if (!cur?.activeTurn) break;
-    await new Promise(r => setTimeout(r, 60));
+    await new Promise((r) => setTimeout(r, 60));
   }
 
   assert.ok(observed.dynamicToolNames.includes('browser_screenshot'));
@@ -450,7 +517,7 @@ test('end-to-end Codex turn dynamically discovers browser tools when toggled ON 
   assert.equal(observed.toolResult?.contentItems?.[0]?.imageUrl, `data:image/jpeg;base64,${fakeJpeg}`);
 });
 
-test('real headless Chrome smoke test (navigate, AX snapshot, type, click, screenshot, logs)', { skip: !findBrowserBinary() }, async t => {
+test('real headless Chrome smoke test (navigate, AX snapshot, type, click, screenshot, logs)', { skip: !findBrowserBinary() }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'anywhere-real-chrome-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -464,9 +531,9 @@ test('real headless Chrome smoke test (navigate, AX snapshot, type, click, scree
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(html);
   });
-  await new Promise(resolve => appServer.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => appServer.listen(0, '127.0.0.1', () => resolve()));
   t.after(() => appServer.close());
-  const url = `http://127.0.0.1:${appServer.address().port}/`;
+  const url = `http://127.0.0.1:${(appServer.address() as AddressInfo).port}/`;
 
   const mgr = new BrowserManager({ stateDir: dir, initialSettings: { builtin: { enabled: true, autoShow: false } } });
   t.after(() => mgr.close());
@@ -497,7 +564,7 @@ test('real headless Chrome smoke test (navigate, AX snapshot, type, click, scree
   assert.match(logs.response.content[0].text, /CLICKED_OK/);
 });
 
-test('end-to-end Antigravity turn discovers browser tools over MCP bridge and receives inline screenshot', async t => {
+test('end-to-end Antigravity turn discovers browser tools over MCP bridge and receives inline screenshot', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'anywhere-agy-browser-'));
   const authDir = join(dir, 'auth');
   const hostState = join(dir, 'host');
@@ -511,20 +578,45 @@ test('end-to-end Antigravity turn discovers browser tools over MCP bridge and re
 
   const keyPath = join(dir, 'server.key');
   const certPath = join(dir, 'server.crt');
-  execFileSync('openssl', [
-    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-    '-keyout', keyPath, '-out', certPath, '-days', '1', '-nodes',
-    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
-  ], { stdio: 'ignore' });
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'ec',
+      '-pkeyopt',
+      'ec_paramgen_curve:prime256v1',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+      '-days',
+      '1',
+      '-nodes',
+      '-subj',
+      '/CN=127.0.0.1',
+      '-addext',
+      'subjectAltName=IP:127.0.0.1',
+    ],
+    { stdio: 'ignore' },
+  );
 
   const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]).toString('base64');
   const token = randomBytes(16).toString('hex');
   const builtinServer = http.createServer(async (req, res) => {
-    if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(403); res.end('{}'); return; }
+    if (req.headers.authorization !== 'Bearer ' + token) {
+      res.writeHead(403);
+      res.end('{}');
+      return;
+    }
     let raw = '';
     for await (const c of req) raw += c;
     const { action, params } = JSON.parse(raw);
-    const ok = result => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ result })); };
+    const ok = (result: any) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ result }));
+    };
     if (action === 'status') return ok({ connected: true, browser: 'Electron Mock', tabCount: 1 });
     if (action === 'hide') return ok({ ok: true });
     if (action === 'cdp' && params.method === 'Runtime.evaluate') {
@@ -535,54 +627,71 @@ test('end-to-end Antigravity turn discovers browser tools over MCP bridge and re
     }
     return ok({ tabId: 'tab-1', result: {} });
   });
-  await new Promise(resolve => builtinServer.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => builtinServer.listen(0, '127.0.0.1', () => resolve()));
   t.after(() => builtinServer.close());
 
-  const observed = { mcpTools: [], systemAppend: '', screenshotRes: null };
+  const observed: { mcpTools: string[]; systemAppend: string; screenshotRes: any } = {
+    mcpTools: [],
+    systemAppend: '',
+    screenshotRes: null,
+  };
   const agySocket = join(dir, 'agy.sock');
-  const agyServer = createNetServer(sock => {
+  const agyServer = createNetServer((sock) => {
     const rl = createInterface({ input: sock });
-    const send = obj => sock.write(JSON.stringify(obj) + '\n');
-    let mcpSock = null;
-    let mcpTok = null;
-    const postMcp = payload => new Promise((resolve, reject) => {
-      const raw = JSON.stringify(payload);
-      const req = http.request({
-        socketPath: mcpSock,
-        path: '/mcp',
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(raw), Authorization: 'Bearer ' + mcpTok },
-      }, res => {
-        const chunks = [];
-        res.on('data', c => chunks.push(c));
-        res.on('end', () => resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))));
+    const send = (obj: any) => sock.write(JSON.stringify(obj) + '\n');
+    let mcpSock: string | null = null;
+    let mcpTok: string | null = null;
+    const postMcp = (payload: any): Promise<any> =>
+      new Promise((resolve, reject) => {
+        const raw = JSON.stringify(payload);
+        const req = http.request(
+          {
+            socketPath: mcpSock!,
+            path: '/mcp',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(raw), Authorization: 'Bearer ' + mcpTok },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))));
+          },
+        );
+        req.on('error', reject);
+        req.end(raw);
       });
-      req.on('error', reject);
-      req.end(raw);
-    });
-    rl.on('line', async line => {
+    rl.on('line', async (line) => {
       const m = JSON.parse(line);
       if (m.method === 'initialize') return send({ id: m.id, result: { protocolVersion: 1 } });
       if (m.method === 'session/new') {
         const srv = m.params?.mcpServers?.[0];
-        mcpSock = srv?.env?.find(e => e.name === 'ANYWHERE_MCP_SOCKET')?.value ?? null;
-        mcpTok = srv?.env?.find(e => e.name === 'ANYWHERE_MCP_TOKEN')?.value ?? null;
+        mcpSock = srv?.env?.find((e: any) => e.name === 'ANYWHERE_MCP_SOCKET')?.value ?? null;
+        mcpTok = srv?.env?.find((e: any) => e.name === 'ANYWHERE_MCP_TOKEN')?.value ?? null;
         if (mcpSock && mcpTok) {
           observed.systemAppend = m.params?._meta?.antigravity?.systemPrompt?.append ?? '';
           const list = await postMcp({ method: 'tools/list', params: {} });
-          observed.mcpTools = (list?.result?.tools ?? []).map(x => x.name);
+          observed.mcpTools = (list?.result?.tools ?? []).map((x: any) => x.name);
         }
-        return send({ id: m.id, result: { sessionId: 'agy-s1', models: { currentModelId: 'gemini-4-neon-high', availableModels: [{ modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (high)' }] } } });
+        return send({
+          id: m.id,
+          result: {
+            sessionId: 'agy-s1',
+            models: { currentModelId: 'gemini-4-neon-high', availableModels: [{ modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (high)' }] },
+          },
+        });
       }
       if (m.method === 'session/prompt') {
         const call = await postMcp({ method: 'tools/call', params: { name: 'browser_screenshot', arguments: { target: 'builtin' } } });
         observed.screenshotRes = call?.result;
-        send({ method: 'session/update', params: { sessionId: 'agy-s1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Screenshot checked.' } } } });
+        send({
+          method: 'session/update',
+          params: { sessionId: 'agy-s1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Screenshot checked.' } } },
+        });
         return send({ id: m.id, result: { stopReason: 'end_turn' } });
       }
     });
   });
-  await new Promise(resolve => agyServer.listen(agySocket, resolve));
+  await new Promise<void>((resolve) => agyServer.listen(agySocket, () => resolve()));
   t.after(() => agyServer.close());
 
   process.env.DATA_DIR = authDir;
@@ -601,22 +710,25 @@ test('end-to-end Antigravity turn discovers browser tools over MCP bridge and re
   });
   t.after(() => server.close());
 
-  let clientRef = null;
+  let clientRef: any = null;
   const browserManager = new BrowserManager({
     stateDir: clientState,
-    builtinBridgeUrl: `http://127.0.0.1:${builtinServer.address().port}/action`,
+    builtinBridgeUrl: `http://127.0.0.1:${(builtinServer.address() as AddressInfo).port}/action`,
     builtinBridgeToken: token,
     onSettingsChange: () => clientRef?.notifyWorkspaceChanged(),
   });
   t.after(() => browserManager.close());
-  const ws = linuxWorkspace({ browserManager });
-  clientRef = new DeviceClient({
-    name: 'TestAgyDesktop',
-    url: `https://127.0.0.1:${server.port}`,
-    ca: certPath,
-    stateDir: clientState,
-    projects: [{ label: 'AgyWeb', path: projectDir }],
-  }, { ...ws, browserManager });
+  const ws = linuxWorkspace({ browserManager: browserManager as any });
+  clientRef = new DeviceClient(
+    {
+      name: 'TestAgyDesktop',
+      url: `https://127.0.0.1:${server.port}`,
+      ca: certPath,
+      stateDir: clientState,
+      projects: [{ label: 'AgyWeb', path: projectDir }],
+    },
+    { ...ws, browserManager } as any,
+  );
   t.after(() => clientRef.suspend());
 
   await clientRef.control('login', { username: 'agydev', password: 'StrongPass123!' });
@@ -627,16 +739,16 @@ test('end-to-end Antigravity turn discovers browser tools over MCP bridge and re
   for (let i = 0; i < 60; i++) {
     st = await clientRef.control('state');
     if (st.projects[0]?.ready && st.projects[0]?.browser?.builtin?.enabled) break;
-    await new Promise(r => setTimeout(r, 80));
+    await new Promise((r) => setTimeout(r, 80));
   }
 
   const session = await clientRef.control('create', { workspaceId: wid, requestId: randomUUID(), title: 'Agy Browser', options: { agent: 'antigravity' } });
   await clientRef.control('send', { sessionId: session.id, requestId: randomUUID(), text: 'Inspect the page.' });
 
   for (let i = 0; i < 100; i++) {
-    const cur = (await clientRef.control('state')).sessions.find(x => x.id === session.id);
+    const cur = (await clientRef.control('state')).sessions.find((x: any) => x.id === session.id);
     if (!cur?.activeTurn) break;
-    await new Promise(r => setTimeout(r, 60));
+    await new Promise((r) => setTimeout(r, 60));
   }
 
   assert.ok(observed.mcpTools.includes('browser_screenshot'));

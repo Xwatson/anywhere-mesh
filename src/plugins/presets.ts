@@ -3,19 +3,45 @@ import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync 
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
-function pathDelimiterFor(platform = process.platform) {
+export interface PluginPreset {
+  presetId: string;
+  id: string;
+  name: string;
+  description: string;
+  category: 'browser' | 'computer-use' | 'general';
+  risk: 'low' | 'medium' | 'high';
+  transport: 'stdio' | 'http';
+  command?: string;
+  args?: string[];
+  url?: string;
+  access: 'full' | 'read';
+  runtimeHint: string;
+  setupHint: string;
+  homepage: string;
+}
+
+export interface DetectedRuntimes {
+  platform: NodeJS.Platform;
+  node: boolean;
+  npx: boolean;
+  uvx: boolean;
+  python: boolean;
+  docker: boolean;
+}
+
+function pathDelimiterFor(platform: NodeJS.Platform = process.platform): string {
   return platform === 'win32' ? ';' : ':';
 }
 
-function isDir(dir) {
+function isDir(dir: string | undefined): dir is string {
   try {
-    return Boolean(dir) && statSync(dir).isDirectory();
+    return Boolean(dir) && statSync(dir!).isDirectory();
   } catch {
     return false;
   }
 }
 
-function safeDirEntries(dir) {
+function safeDirEntries(dir: string): string[] {
   try {
     return readdirSync(dir);
   } catch {
@@ -23,7 +49,7 @@ function safeDirEntries(dir) {
   }
 }
 
-function isExecutableFile(filePath, platform = process.platform) {
+function isExecutableFile(filePath: string, platform: NodeJS.Platform = process.platform): boolean {
   try {
     if (!statSync(filePath).isFile()) return false;
     if (platform !== 'win32') accessSync(filePath, constants.X_OK);
@@ -33,7 +59,7 @@ function isExecutableFile(filePath, platform = process.platform) {
   }
 }
 
-function parseVersionParts(name) {
+function parseVersionParts(name: string) {
   const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$/.exec(String(name || '').trim());
   if (!m) return null;
   return {
@@ -44,7 +70,7 @@ function parseVersionParts(name) {
   };
 }
 
-function compareSemverDesc(a, b) {
+function compareSemverDesc(a: string, b: string): number {
   const pa = parseVersionParts(a);
   const pb = parseVersionParts(b);
   if (pa && pb) {
@@ -60,27 +86,29 @@ function compareSemverDesc(a, b) {
   return String(b).localeCompare(String(a));
 }
 
-function matchVersionPrefix(installedSorted, rawSpec) {
+function matchVersionPrefix(installedSorted: string[], rawSpec: string | null): string | null {
   const spec = String(rawSpec || '').trim();
   if (!spec || spec === 'system' || spec === 'none') return null;
   if (spec === 'node' || spec === 'stable') return installedSorted[0] || null;
   const clean = spec.replace(/^v/i, '');
-  return installedSorted.find(v => {
-    const cv = v.replace(/^v/i, '');
-    return cv === clean || cv.startsWith(clean + '.');
-  }) || null;
+  return (
+    installedSorted.find((v) => {
+      const cv = v.replace(/^v/i, '');
+      return cv === clean || cv.startsWith(clean + '.');
+    }) || null
+  );
 }
 
-function resolveNvmDefaultSpec(nvmDir) {
+function resolveNvmDefaultSpec(nvmDir: string): string | null {
   const aliasRoot = join(nvmDir, 'alias');
   let current = 'default';
-  const visited = new Set();
+  const visited = new Set<string>();
   for (let depth = 0; depth < 8; depth++) {
     if (!current || visited.has(current)) break;
     visited.add(current);
     if (current.includes('..') || current.startsWith('/') || current.startsWith('\\')) break;
     const aliasFile = join(aliasRoot, ...current.split('/'));
-    let next = null;
+    let next: string | null = null;
     try {
       if (statSync(aliasFile).isFile()) {
         next = readFileSync(aliasFile, 'utf8').trim();
@@ -92,11 +120,11 @@ function resolveNvmDefaultSpec(nvmDir) {
   return current === 'default' ? null : current;
 }
 
-function resolveNvmBinDirs(home, env = process.env) {
-  const out = [];
+function resolveNvmBinDirs(home: string, env: NodeJS.ProcessEnv = process.env): string[] {
+  const out: string[] = [];
   const xdgConfig = env.XDG_CONFIG_HOME || join(home, '.config');
-  const candidates = [env.NVM_DIR, join(home, '.nvm'), join(xdgConfig, 'nvm')].filter(Boolean);
-  const seenRoots = new Set();
+  const candidates = [env.NVM_DIR, join(home, '.nvm'), join(xdgConfig, 'nvm')].filter(Boolean) as string[];
+  const seenRoots = new Set<string>();
   for (const nvmDir of candidates) {
     if (seenRoots.has(nvmDir) || !isDir(nvmDir)) continue;
     seenRoots.add(nvmDir);
@@ -105,7 +133,7 @@ function resolveNvmBinDirs(home, env = process.env) {
     const versionsDir = join(nvmDir, 'versions', 'node');
     if (!isDir(versionsDir)) continue;
     const installed = safeDirEntries(versionsDir)
-      .filter(name => isDir(join(versionsDir, name, 'bin')))
+      .filter((name) => isDir(join(versionsDir, name, 'bin')))
       .sort(compareSemverDesc);
     if (!installed.length) continue;
     const defaultSpec = resolveNvmDefaultSpec(nvmDir);
@@ -118,16 +146,20 @@ function resolveNvmBinDirs(home, env = process.env) {
   return out;
 }
 
-function resolveFnmBinDirs(home, env = process.env, platform = process.platform) {
-  const out = [];
+function resolveFnmBinDirs(
+  home: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const out: string[] = [];
   const xdgData = env.XDG_DATA_HOME || join(home, '.local', 'share');
   const candidates = [
     env.FNM_DIR,
     join(home, '.fnm'),
     join(xdgData, 'fnm'),
     ...(platform === 'darwin' ? [join(home, 'Library', 'Application Support', 'fnm')] : []),
-  ].filter(Boolean);
-  const seenRoots = new Set();
+  ].filter(Boolean) as string[];
+  const seenRoots = new Set<string>();
   for (const fnmDir of candidates) {
     if (seenRoots.has(fnmDir) || !isDir(fnmDir)) continue;
     seenRoots.add(fnmDir);
@@ -137,7 +169,7 @@ function resolveFnmBinDirs(home, env = process.env, platform = process.platform)
     const versionsDir = join(fnmDir, 'node-versions');
     if (!isDir(versionsDir)) continue;
     const installed = safeDirEntries(versionsDir)
-      .filter(name => isDir(join(versionsDir, name, 'installation', 'bin')))
+      .filter((name) => isDir(join(versionsDir, name, 'installation', 'bin')))
       .sort(compareSemverDesc);
     for (const ver of installed.slice(0, 2)) {
       out.push(join(versionsDir, ver, 'installation', 'bin'));
@@ -146,11 +178,19 @@ function resolveFnmBinDirs(home, env = process.env, platform = process.platform)
   return out;
 }
 
-export function buildEnrichedPath(basePath = undefined, { toolsDir = null, platform = process.platform, homeDir = homedir(), env = process.env } = {}) {
+export function buildEnrichedPath(
+  basePath?: string,
+  {
+    toolsDir = null,
+    platform = process.platform,
+    homeDir = homedir(),
+    env = process.env,
+  }: { toolsDir?: string | null; platform?: NodeJS.Platform; homeDir?: string; env?: NodeJS.ProcessEnv } = {},
+): string {
   const home = homeDir;
   const pathDelim = pathDelimiterFor(platform);
   const effectiveBase = basePath ?? (env.PATH || env.Path || '');
-  const extra = [];
+  const extra: string[] = [];
   if (platform === 'win32') {
     const appData = env.APPDATA || join(home, 'AppData', 'Roaming');
     const localAppData = env.LOCALAPPDATA || join(home, 'AppData', 'Local');
@@ -206,8 +246,8 @@ export function buildEnrichedPath(basePath = undefined, { toolsDir = null, platf
   // Keep bundled toolsDir as a fallback after user/manager runtimes so a system/nvm
   // npx does not accidentally pick up a mismatched bundled node binary.
   if (toolsDir && existsSync(toolsDir)) extra.push(toolsDir);
-  const seen = new Set();
-  const parts = [];
+  const seen = new Set<string>();
+  const parts: string[] = [];
   for (const dir of [...String(effectiveBase || '').split(pathDelim), ...extra]) {
     const trimmed = dir.trim();
     if (!trimmed) continue;
@@ -219,16 +259,21 @@ export function buildEnrichedPath(basePath = undefined, { toolsDir = null, platf
   return parts.join(pathDelim);
 }
 
-export function findExecutableOnPath(cmd, pathStr, platform = process.platform) {
+export function findExecutableOnPath(
+  cmd: string,
+  pathStr: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
   if (!cmd) return null;
   if (isAbsolute(cmd) || cmd.includes('/') || cmd.includes('\\')) {
     return isExecutableFile(cmd, platform) ? cmd : null;
   }
   const pathDelim = pathDelimiterFor(platform);
-  const dirs = String(pathStr || '').split(pathDelim).filter(Boolean);
-  const exts = platform === 'win32'
-    ? (/\.(?:exe|cmd|bat|com)$/i.test(cmd) ? [''] : ['.exe', '.cmd', '.bat', ''])
-    : [''];
+  const dirs = String(pathStr || '')
+    .split(pathDelim)
+    .filter(Boolean);
+  const exts =
+    platform === 'win32' ? (/\.(?:exe|cmd|bat|com)$/i.test(cmd) ? [''] : ['.exe', '.cmd', '.bat', '']) : [''];
   for (const dir of dirs) {
     for (const ext of exts) {
       const full = join(dir, ext && cmd.toLowerCase().endsWith(ext) ? cmd : cmd + ext);
@@ -238,14 +283,24 @@ export function findExecutableOnPath(cmd, pathStr, platform = process.platform) 
   return null;
 }
 
-export function detectRuntimes({ toolsDir = null, platform = process.platform, homeDir = homedir(), env = process.env } = {}) {
+export function detectRuntimes({
+  toolsDir = null,
+  platform = process.platform,
+  homeDir = homedir(),
+  env = process.env,
+}: { toolsDir?: string | null; platform?: NodeJS.Platform; homeDir?: string; env?: NodeJS.ProcessEnv } = {}): DetectedRuntimes {
   const pathStr = buildEnrichedPath(undefined, { toolsDir, platform, homeDir, env });
   const bundledNode = toolsDir ? join(toolsDir, platform === 'win32' ? 'node.exe' : 'node') : null;
   const bundledNpxJs = toolsDir ? join(toolsDir, 'node_modules', 'npm', 'bin', 'npx-cli.js') : null;
-  const nodePath = findExecutableOnPath('node', pathStr, platform) || (bundledNode && existsSync(bundledNode) ? bundledNode : process.execPath);
-  const npxPath = findExecutableOnPath('npx', pathStr, platform) || (bundledNode && existsSync(bundledNode) && bundledNpxJs && existsSync(bundledNpxJs) ? bundledNpxJs : null);
+  const nodePath =
+    findExecutableOnPath('node', pathStr, platform) || (bundledNode && existsSync(bundledNode) ? bundledNode : process.execPath);
+  const npxPath =
+    findExecutableOnPath('npx', pathStr, platform) ||
+    (bundledNode && existsSync(bundledNode) && bundledNpxJs && existsSync(bundledNpxJs) ? bundledNpxJs : null);
   const uvxPath = findExecutableOnPath('uvx', pathStr, platform);
-  const pythonPath = findExecutableOnPath(platform === 'win32' ? 'python' : 'python3', pathStr, platform) || findExecutableOnPath('python', pathStr, platform);
+  const pythonPath =
+    findExecutableOnPath(platform === 'win32' ? 'python' : 'python3', pathStr, platform) ||
+    findExecutableOnPath('python', pathStr, platform);
   const dockerPath = findExecutableOnPath('docker', pathStr, platform);
   return {
     platform,
@@ -257,8 +312,8 @@ export function detectRuntimes({ toolsDir = null, platform = process.platform, h
   };
 }
 
-export function getPluginPresets(platform = process.platform) {
-  const computerUsePresets = [];
+export function getPluginPresets(platform: NodeJS.Platform = process.platform): PluginPreset[] {
+  const computerUsePresets: PluginPreset[] = [];
   if (platform === 'win32') {
     computerUsePresets.push({
       presetId: 'windows-mcp',
@@ -321,7 +376,8 @@ export function getPluginPresets(platform = process.platform) {
       args: ['-y', 'chrome-devtools-mcp@latest', '--autoConnect'],
       access: 'full',
       runtimeHint: 'npx',
-      setupHint: '使用步骤：① 在日常 Chrome 地址栏打开 chrome://inspect/#remote-debugging 并开启远程调试开关；② 启用此插件；③ 首次操作时在 Chrome 弹出的授权提示中点击「允许」即可复用所有已登录标签页。',
+      setupHint:
+        '使用步骤：① 在日常 Chrome 地址栏打开 chrome://inspect/#remote-debugging 并开启远程调试开关；② 启用此插件；③ 首次操作时在 Chrome 弹出的授权提示中点击「允许」即可复用所有已登录标签页。',
       homepage: 'https://github.com/ChromeDevTools/chrome-devtools-mcp',
     },
     {
@@ -336,7 +392,8 @@ export function getPluginPresets(platform = process.platform) {
       args: ['-y', '@playwright/mcp@latest', '--extension'],
       access: 'full',
       runtimeHint: 'npx',
-      setupHint: '使用步骤：① 在日常 Chrome / Edge 安装「Playwright MCP Bridge」扩展；② 启用此插件后，AI 即可直接操作你当前浏览器中已登录的网页。',
+      setupHint:
+        '使用步骤：① 在日常 Chrome / Edge 安装「Playwright MCP Bridge」扩展；② 启用此插件后，AI 即可直接操作你当前浏览器中已登录的网页。',
       homepage: 'https://github.com/microsoft/playwright-mcp',
     },
     {
@@ -373,7 +430,7 @@ export function getPluginPresets(platform = process.platform) {
   ];
 }
 
-function registryServerToCandidate(entry) {
+function registryServerToCandidate(entry: any) {
   const srv = entry?.server ?? entry;
   if (!srv || typeof srv !== 'object' || !srv.name) return null;
   const packages = Array.isArray(srv.packages) ? srv.packages : [];
@@ -382,10 +439,15 @@ function registryServerToCandidate(entry) {
   const shortName = rawName.split('/').pop() || rawName;
   const title = String(srv.title || shortName).slice(0, 64);
   const description = String(srv.description || '').slice(0, 220);
-  const website = typeof srv.websiteUrl === 'string' ? srv.websiteUrl : (typeof srv.repository?.url === 'string' ? srv.repository.url : '');
+  const website =
+    typeof srv.websiteUrl === 'string'
+      ? srv.websiteUrl
+      : typeof srv.repository?.url === 'string'
+        ? srv.repository.url
+        : '';
 
   // Prefer npm stdio package, then pypi uvx package, then Streamable HTTP remote.
-  const npmPkg = packages.find(p => (p.registryType === 'npm' || p.registry_type === 'npm') && p.identifier);
+  const npmPkg = packages.find((p: any) => (p.registryType === 'npm' || p.registry_type === 'npm') && p.identifier);
   if (npmPkg) {
     const idSpec = npmPkg.version ? `${npmPkg.identifier}@${npmPkg.version}` : `${npmPkg.identifier}@latest`;
     return {
@@ -393,48 +455,51 @@ function registryServerToCandidate(entry) {
       name: title,
       description,
       homepage: website,
-      transport: 'stdio',
+      transport: 'stdio' as const,
       command: 'npx',
       args: ['-y', idSpec],
       runtimeHint: 'npx',
       envKeys: Array.isArray(npmPkg.environmentVariables)
-        ? npmPkg.environmentVariables.slice(0, 8).map(e => String(e.name || '')).filter(Boolean)
+        ? npmPkg.environmentVariables.slice(0, 8).map((e: any) => String(e.name || '')).filter(Boolean)
         : [],
     };
   }
-  const pypiPkg = packages.find(p => (p.registryType === 'pypi' || p.registry_type === 'pypi') && p.identifier);
+  const pypiPkg = packages.find((p: any) => (p.registryType === 'pypi' || p.registry_type === 'pypi') && p.identifier);
   if (pypiPkg) {
     return {
       registryName: rawName,
       name: title,
       description,
       homepage: website,
-      transport: 'stdio',
+      transport: 'stdio' as const,
       command: 'uvx',
       args: [String(pypiPkg.identifier)],
       runtimeHint: 'uvx',
       envKeys: Array.isArray(pypiPkg.environmentVariables)
-        ? pypiPkg.environmentVariables.slice(0, 8).map(e => String(e.name || '')).filter(Boolean)
+        ? pypiPkg.environmentVariables.slice(0, 8).map((e: any) => String(e.name || '')).filter(Boolean)
         : [],
     };
   }
-  const httpRemote = remotes.find(r => typeof r?.url === 'string' && /^https?:\/\//i.test(r.url));
+  const httpRemote = remotes.find((r: any) => typeof r?.url === 'string' && /^https?:\/\//i.test(r.url));
   if (httpRemote) {
     return {
       registryName: rawName,
       name: title,
       description,
       homepage: website,
-      transport: 'http',
+      transport: 'http' as const,
       url: httpRemote.url,
       runtimeHint: 'http',
-      envKeys: [],
+      envKeys: [] as string[],
     };
   }
   return null;
 }
 
-export async function searchMcpRegistry(query = '', { limit = 12, timeoutMs = 10000 } = {}) {
+export async function searchMcpRegistry(
+  query = '',
+  { limit = 12, timeoutMs = 10000 }: { limit?: number; timeoutMs?: number } = {},
+): Promise<{ ok: boolean; error?: string; items: any[] }> {
   const q = String(query || '').trim().slice(0, 120);
   const url = new URL('https://registry.modelcontextprotocol.io/v0/servers');
   url.searchParams.set('limit', String(Math.min(25, Math.max(1, Number(limit) || 12))));
@@ -447,10 +512,10 @@ export async function searchMcpRegistry(query = '', { limit = 12, timeoutMs = 10
       signal: ac.signal,
     });
     if (!res.ok) throw Error(`REGISTRY_HTTP_${res.status}`);
-    const json = await res.json();
+    const json: any = await res.json();
     const list = Array.isArray(json?.servers) ? json.servers : [];
-    const seen = new Set();
-    const items = [];
+    const seen = new Set<string>();
+    const items: any[] = [];
     for (const entry of list) {
       const item = registryServerToCandidate(entry);
       if (!item || seen.has(item.registryName)) continue;
@@ -458,16 +523,25 @@ export async function searchMcpRegistry(query = '', { limit = 12, timeoutMs = 10
       items.push(item);
     }
     return { ok: true, items };
-  } catch (err) {
-    return { ok: false, error: err?.name === 'AbortError' ? 'REGISTRY_TIMEOUT' : (err?.message || 'REGISTRY_UNAVAILABLE'), items: [] };
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: err?.name === 'AbortError' ? 'REGISTRY_TIMEOUT' : err?.message || 'REGISTRY_UNAVAILABLE',
+      items: [],
+    };
   } finally {
     clearTimeout(timer);
   }
 }
 
-export function probeSpawnVersion(cmd, args, pathStr) {
+export function probeSpawnVersion(cmd: string, args: string[], pathStr: string): boolean {
   try {
-    const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 2500, windowsHide: true, env: { ...process.env, PATH: pathStr } });
+    const r = spawnSync(cmd, args, {
+      encoding: 'utf8',
+      timeout: 2500,
+      windowsHide: true,
+      env: { ...process.env, PATH: pathStr },
+    });
     return r.status === 0;
   } catch {
     return false;
