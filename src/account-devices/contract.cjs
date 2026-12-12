@@ -29,6 +29,7 @@ const routes = {
   updateStatus: [], updateCheck: [], updateDownload: [], updateCancel: [], updateInstall: [], updateSettings: [], updateDismiss: ['version'],
   browserStatus: [], browserUpdateSettings: [], browserShowBuiltin: [], browserHideBuiltin: [], browserResetBuiltin: [],
   browserDockSync: [], browserDockNavigate: ['action'],
+  windowControl: ['action'],
   pluginsStatus: [], pluginsSave: ['plugin'], pluginsImportJson: ['json'], pluginsInstallPreset: ['presetId'],
   pluginsSetEnabled: ['pluginId', 'enabled'], pluginsTest: ['pluginId'], pluginsSetToolEnabled: ['pluginId', 'toolName', 'enabled'],
   pluginsDelete: ['pluginId'], pluginsDisableAll: [], pluginsLogs: ['pluginId'], pluginsSearchRegistry: [],
@@ -178,6 +179,11 @@ function validate(method, p = {}) {
         try { u = new URL(p.url); } catch { throw Error('INVALID_URL'); }
         if (u.protocol !== 'http:' && u.protocol !== 'https:') throw Error('URL_SCHEME_DENIED');
       }
+    }
+  }
+  if (method === 'windowControl') {
+    if (!['minimize', 'maximize', 'unmaximize', 'toggleMaximize', 'close', 'getState'].includes(p.action)) {
+      throw Error('INVALID_FIELDS');
     }
   }
   if (method === 'openExternal') {

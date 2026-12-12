@@ -215,7 +215,15 @@ if (single) app.whenReady().then(async () => {
       copyFileSync(resolve(process.resourcesPath, 'tools/ca.crt'), resolve(linuxRoot, 'ca.crt'), constants.COPYFILE_EXCL);
     }
   }
-  const assets = realpathSync(resolve(appDir, deviceSlot || standaloneDevice ? 'ui' : 'dist'));
+  const uiAssetsDir = (() => {
+    if (!(deviceSlot || standaloneDevice)) return resolve(appDir, 'dist');
+    const localUi = resolve(appDir, 'ui');
+    if (existsSync(resolve(localUi, 'app.js'))) return localUi;
+    const builtUi = resolve(packageRootDir, 'dist/ui');
+    if (existsSync(resolve(builtUi, 'app.js'))) return builtUi;
+    return localUi;
+  })();
+  const assets = realpathSync(uiAssetsDir);
   protocol.handle('anywhere-desktop', async req => {
     try {
       const u = new URL(req.url);
@@ -343,13 +351,33 @@ if (single) app.whenReady().then(async () => {
       ? [resolve(process.resourcesPath, 'Telra.png'), resolve(appDir, 'ui/icon-512.png'), resolve(process.resourcesPath, 'AnywhereMesh.png')]
       : [resolve(appDir, 'ui/icon-512.png')];
   const iconPath = iconCandidates.find(p => existsSync(p)) ?? null;
+  const framelessWindow = Boolean(standaloneDevice || deviceSlot);
   win = new BrowserWindow({ width: Math.min(area.width, 1280), height: Math.min(area.height, 900), minWidth: 900, minHeight: 680,
-    show: false, backgroundColor: standaloneDevice || deviceSlot ? (nativeTheme.shouldUseDarkColors ? '#0e1013' : '#fafafa') : '#09090b',
+    show: false, backgroundColor: framelessWindow ? (nativeTheme.shouldUseDarkColors ? '#0e1013' : '#f4f5f7') : '#09090b',
     title: 'Telra', autoHideMenuBar: true,
+    ...(framelessWindow ? { frame: false, ...(process.platform === 'darwin' ? { titleBarStyle: 'hidden' } : {}) } : {}),
     ...(iconPath && existsSync(iconPath) ? { icon: iconPath } : {}),
     webPreferences: { preload: resolve(appDir, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false,
       webSecurity: true, allowRunningInsecureContent: false, webviewTag: false, devTools: false, spellcheck: false },
   });
+  if (framelessWindow && process.platform === 'darwin' && typeof win.setWindowButtonVisibility === 'function') {
+    try { win.setWindowButtonVisibility(false); } catch {}
+  }
+  const windowStateSnapshot = () => ({
+    maximized: Boolean(win && !win.isDestroyed() && win.isMaximized()),
+    fullscreen: Boolean(win && !win.isDestroyed() && win.isFullScreen()),
+    platform: process.platform,
+    frameless: framelessWindow,
+  });
+  const emitWindowState = () => {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('desktop:event', { type: 'window_state', payload: windowStateSnapshot() });
+    }
+  };
+  win.on('maximize', emitWindowState);
+  win.on('unmaximize', emitWindowState);
+  win.on('enter-full-screen', emitWindowState);
+  win.on('leave-full-screen', emitWindowState);
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (parseSafeExternalUrl(url)) {
       void safeOpenExternal(url).catch(() => {});
@@ -386,6 +414,23 @@ if (single) app.whenReady().then(async () => {
     if (method === 'updateInstall') return updater ? updater.prepareInstall({ relaunch: params?.relaunch !== false }) : { supported: false };
     if (method === 'updateSettings') return updater ? updater.updateSettings(params) : { supported: false };
     if (method === 'updateDismiss') return updater ? updater.dismissVersion(params.version) : { supported: false };
+    if (method === 'windowControl') {
+      if (!win || win.isDestroyed()) return { maximized: false, fullscreen: false, platform: process.platform, frameless: framelessWindow };
+      if (params.action === 'minimize') win.minimize();
+      else if (params.action === 'maximize') win.maximize();
+      else if (params.action === 'unmaximize') win.unmaximize();
+      else if (params.action === 'toggleMaximize') {
+        if (win.isFullScreen()) win.setFullScreen(false);
+        else if (win.isMaximized()) win.unmaximize();
+        else win.maximize();
+      } else if (params.action === 'close') {
+        win.close();
+        return { maximized: false, fullscreen: false, platform: process.platform, frameless: framelessWindow };
+      }
+      const snap = windowStateSnapshot();
+      emitWindowState();
+      return snap;
+    }
     if (method === 'browserDockSync') return builtinBrowser ? builtinBrowser.syncDock(params) : { connected: false, docked: false };
     if (method === 'browserDockNavigate') {
       if (!builtinBrowser) throw Error('BUILTIN_WINDOW_UNAVAILABLE');
@@ -486,15 +531,18 @@ if (single) app.whenReady().then(async () => {
   if (updater && win && !win.isDestroyed()) {
     win.webContents.send('desktop:event', { type: 'update_state', payload: updater.snapshot() });
   }
+  emitWindowState();
   if (builtinBrowser && win && !win.isDestroyed()) {
     win.webContents.send('desktop:event', { type: 'builtin_browser_state', payload: builtinBrowser.uiSnapshot() });
   }
   if (windowsDevice && !installedWindows && process.argv.includes('--lab-windows-smoke')) {
-    const { smoke } = await import('../account-devices/windows/smoke.mjs');
+    const smokeFile = existsSync(resolve(__dirname, '../account-devices/windows/smoke.mjs')) ? '../account-devices/windows/smoke.mjs' : '../account-devices/windows/smoke.ts';
+    const { smoke } = await import(smokeFile);
     smoke({win,root:windowsRoot}).catch(e=>{console.error(e.message);process.exitCode=1;}).finally(()=>app.quit());
   }
   if (deviceSlot === 'b' && process.argv.includes('--lab-device-smoke')) {
-    const { smoke } = await import('../account-devices/lab/gui.mjs');
+    const guiFile = existsSync(resolve(__dirname, '../account-devices/lab/gui.mjs')) ? '../account-devices/lab/gui.mjs' : '../account-devices/lab/gui.ts';
+    const { smoke } = await import(guiFile);
     smoke({app,win,BrowserWindow,session,wan:wanProfile}).catch(e=>{console.error(e.message);process.exitCode=1;app.quit();});
   }
   if (sessionsProfile && process.argv.includes('--lab-sessions-smoke')) {
