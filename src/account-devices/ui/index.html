@@ -78,6 +78,19 @@
   <symbol id="i-win-max" viewBox="0 0 16 16"><rect x="3.5" y="3.5" width="9" height="9" rx="1.4"/></symbol>
   <symbol id="i-win-restore" viewBox="0 0 16 16"><rect x="3" y="5" width="7.5" height="7.5" rx="1.2"/><path d="M5.5 5V4.2A1.2 1.2 0 0 1 6.7 3h5.1A1.2 1.2 0 0 1 13 4.2v5.1a1.2 1.2 0 0 1-1.2 1.2H10.5"/></symbol>
   <symbol id="i-win-close" viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></symbol>
+  <symbol id="i-command" viewBox="0 0 24 24"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></symbol>
+  <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="5.5" width="19" height="13" rx="2.5"/><path d="M6.5 9.5h.01M10 9.5h.01M13.5 9.5h.01M17 9.5h.01M6.5 13h.01M10 13h.01M13.5 13h.01M17 13h.01M8 15.8h8"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 9a6 6 0 1 1 12 0c0 5 2 6.5 2 6.5H4s2-1.5 2-6.5m4.3 10.5a2 2 0 0 0 3.4 0"/></symbol>
+  <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></symbol>
+  <symbol id="i-git-branch" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7M18 8.5a6 6 0 0 1-6 6H6"/></symbol>
+  <symbol id="i-diff" viewBox="0 0 24 24"><path d="M12 3v18M5 8h4M7 6v4M5 16h4M15 12h4"/></symbol>
+  <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5zm4.5 3.5a5 5 0 0 1 0 7m3-9.5a8.5 8.5 0 0 1 0 12"/></symbol>
+  <symbol id="i-volume-off" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5zm5 4.5 5 5m0-5-5 5"/></symbol>
+  <symbol id="i-type" viewBox="0 0 24 24"><path d="M4 7V5h16v2M9 19h6M12 5v14"/></symbol>
+  <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 15V4m-4.5 4.5L12 4l4.5 4.5M5 15v4a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19v-4"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4"/></symbol>
+  <symbol id="i-chevron-up" viewBox="0 0 24 24"><path d="m7 14 5-5 5 5"/></symbol>
+  <symbol id="i-folder-open" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V11H4.5L3 18V7zm0 11 2-7h16l-2 7z"/></symbol>
 </defs></svg>
 <header id="window-titlebar" class="window-titlebar" aria-label="窗口标题栏" hidden>
   <div class="titlebar-left">
@@ -137,8 +150,8 @@
       </div>
     </div>
     <nav class="rail-actions" aria-label="对话">
-      <button id="new-chat" class="nav-action new-action"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-new"></use></svg><span>新对话</span><kbd aria-hidden="true">Ctrl N</kbd></button>
-      <button id="find-chat" class="nav-action"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-search"></use></svg><span>搜索会话</span><kbd aria-hidden="true">Ctrl K</kbd></button>
+      <button id="new-chat" class="nav-action new-action"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-new"></use></svg><span>新对话</span><kbd data-shortcut="Mod+N" aria-hidden="true">Ctrl N</kbd></button>
+      <button id="find-chat" class="nav-action"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-command"></use></svg><span>快速跳转 / 命令</span><kbd data-shortcut="Mod+K" aria-hidden="true">Ctrl K</kbd></button>
     </nav>
     <div class="rail-scroll"><h2 class="rail-label">项目会话</h2><nav id="sessions" aria-label="按项目浏览会话"></nav></div>
     <footer class="rail-foot">
@@ -405,10 +418,27 @@
   </section>
 </main>
 
-<dialog id="search-dialog" aria-labelledby="search-heading">
-  <div class="dialog-head"><h2 id="search-heading" class="dialog-title-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-search"></use></svg><span>搜索会话</span></h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
-  <label class="search-field"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-search"></use></svg><input id="search-input" type="search" autocomplete="off" aria-label="搜索会话、项目或设备" placeholder="搜索会话、项目或设备"></label>
-  <div id="search-results" class="dialog-list"></div>
+<dialog id="search-dialog" class="palette-dialog" aria-labelledby="search-heading">
+  <div class="dialog-head palette-head">
+    <h2 id="search-heading" class="dialog-title-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-command"></use></svg><span>快速跳转与命令面板</span></h2>
+    <button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>
+  </div>
+  <label class="search-field palette-field">
+    <svg class="icon " aria-hidden="true" focusable="false"><use href="#i-search"></use></svg>
+    <input id="search-input" type="search" autocomplete="off" spellcheck="false" aria-label="搜索会话、项目，或输入 > 搜索命令" placeholder="搜索会话、项目，或输入 > 运行命令…">
+  </label>
+  <div id="palette-tabs" class="palette-tabs" role="tablist" aria-label="筛选分类">
+    <button type="button" class="palette-tab active" data-palette-scope="all" role="tab" aria-selected="true">全部</button>
+    <button type="button" class="palette-tab" data-palette-scope="sessions" role="tab" aria-selected="false">会话</button>
+    <button type="button" class="palette-tab" data-palette-scope="projects" role="tab" aria-selected="false">项目</button>
+    <button type="button" class="palette-tab" data-palette-scope="commands" role="tab" aria-selected="false">命令</button>
+  </div>
+  <div id="search-results" class="dialog-list palette-results" role="listbox" aria-label="搜索结果"></div>
+  <div class="palette-foot" aria-hidden="true"><span><kbd>↑</kbd><kbd>↓</kbd> 选择</span><span><kbd>Enter</kbd> 执行</span><span><kbd>Tab</kbd> 切分类</span><span><kbd>&gt;</kbd> 仅命令</span><span><kbd>Esc</kbd> 关闭</span></div>
+</dialog>
+<dialog id="shortcuts-dialog" class="shortcuts-dialog" aria-labelledby="shortcuts-heading">
+  <div class="dialog-head"><h2 id="shortcuts-heading" class="dialog-title-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-keyboard"></use></svg><span>快捷键速查</span></h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
+  <div id="shortcuts-body" class="dialog-body shortcuts-body"></div>
 </dialog>
 <dialog id="devices-dialog" aria-labelledby="devices-heading">
   <div class="dialog-head"><h2 id="devices-heading" class="dialog-title-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-devices"></use></svg><span>我的设备</span></h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
@@ -424,6 +454,7 @@
   <button class="menu-row" id="plugins-menu" aria-haspopup="dialog" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-plug"></use></svg><span>插件管理 (MCP)</span><span id="account-plugins-badge" class="menu-badge">未开启</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="global-memory-menu" aria-haspopup="dialog"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-spark"></use></svg><span>全局偏好记忆</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="default-model-menu" aria-haspopup="dialog" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-sliders"></use></svg><span>新会话默认模型</span><span id="account-default-model-badge" class="menu-badge">沿用上次</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
+  <button class="menu-row" id="shortcuts-menu" aria-haspopup="dialog"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-keyboard"></use></svg><span>快捷键速查</span><kbd class="menu-kbd" data-shortcut="Mod+/" aria-hidden="true">Ctrl /</kbd></button>
   <button class="menu-row" id="change-password" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg><span>更改密码</span><svg class="icon" aria-hidden="true"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="admin-nav" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-sliders"></use></svg><span>系统管理</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="install-pwa-menu" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-download"></use></svg><span id="install-pwa-menu-label">安装到手机桌面</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>

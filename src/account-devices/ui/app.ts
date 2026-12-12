@@ -12,6 +12,30 @@ import {
 const $ = (id: string): any => document.getElementById(id);
 const native = window.desktopDevice;
 const narrow = matchMedia('(max-width: 720px)');
+const IS_MAC = (() => {
+  const p = String((native as any)?.platform || '');
+  if (p) return p === 'darwin';
+  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+})();
+function isModKey(e: KeyboardEvent): boolean {
+  return IS_MAC ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
+}
+function formatShortcut(spec: string): string {
+  if (!spec) return '';
+  const parts = spec.split('+').map(s => s.trim()).filter(Boolean);
+  if (IS_MAC) {
+    const map: Record<string, string> = { Mod: '⌘', Shift: '⇧', Alt: '⌥', Ctrl: '⌃', Up: '↑', Down: '↓', Enter: '↵', Esc: 'Esc' };
+    return parts.map(p => map[p] ?? p).join('');
+  }
+  const map: Record<string, string> = { Mod: 'Ctrl', Shift: 'Shift', Alt: 'Alt', Up: '↑', Down: '↓', Enter: 'Enter', Esc: 'Esc' };
+  return parts.map(p => map[p] ?? p).join(' ');
+}
+function hydrateShortcutChips(root: ParentNode = document) {
+  for (const el of root.querySelectorAll<HTMLElement>('[data-shortcut]')) {
+    const spec = el.dataset.shortcut || '';
+    if (spec) el.textContent = formatShortcut(spec);
+  }
+}
 const modes: Record<string, [string, string]> = {
   revoked: ['未授权', '项目文件访问已关闭。'],
   read: ['只读', '允许读取本项目的文件。'],
@@ -2717,27 +2741,234 @@ function sidebar() {
   }
 }
 
+type PaletteScope = 'all' | 'sessions' | 'projects' | 'commands';
+let paletteScope: PaletteScope = 'all';
+let paletteSelectedIdx = 0;
+let paletteItems: Array<{ id: string; group: string; iconName: string; title: string; subtitle: string; shortcut?: string; run: () => void }> = [];
+
+function toggleRailFolded() {
+  if (narrow.matches) {
+    drawer(!$('app').classList.contains('drawer'));
+    return;
+  }
+  const folded = $('app').classList.toggle('folded');
+  if (!folded) $('hide-rail')?.focus({ preventScroll: true });
+  scheduleBrowserDockSync();
+}
+
+function cycleSessionsByOffset(delta: number) {
+  if (!state?.sessions?.length || tab !== 'chat') return;
+  const list = state.sessions;
+  const idx = list.findIndex(s => s.id === selected);
+  const next = idx < 0 ? (delta > 0 ? 0 : list.length - 1) : (idx + delta + list.length) % list.length;
+  if (list[next]) openThread(list[next].id);
+}
+
+function buildPaletteCommands() {
+  const cmds: Array<{ id: string; title: string; subtitle: string; keywords: string; iconName: string; shortcut?: string; run: () => void }> = [];
+  if (native || selectableProjects().length) {
+    cmds.push({ id: 'cmd:new-chat', title: '新建对话', subtitle: '在当前项目下开启新会话', keywords: 'new chat create 对话 新建', iconName: 'new', shortcut: 'Mod+N', run: () => openThread(null) });
+  }
+  cmds.push(
+    { id: 'cmd:toggle-rail', title: '展开 / 收起左侧栏', subtitle: '切换工作区侧栏显示状态', keywords: 'sidebar rail panel 侧栏 折叠', iconName: 'panel', shortcut: 'Mod+B', run: () => toggleRailFolded() },
+    { id: 'cmd:toggle-dock', title: '展开 / 收起右侧工具面板', subtitle: '查看项目文件、内置浏览器、插件与记忆', keywords: 'dock right browser plugins memory files 右侧 面板', iconName: 'panel-right', shortcut: 'Mod+J', run: () => setBrowserDockOpen(!browserDockOpen) },
+    { id: 'cmd:theme-toggle', title: currentResolvedTheme() === 'dark' ? '切换到浅色主题' : '切换到深色主题', subtitle: '在浅色与深色外观之间即时切换', keywords: 'theme dark light 主题 浅色 深色 夜间', iconName: currentResolvedTheme() === 'dark' ? 'sun' : 'moon', shortcut: 'Mod+Shift+D', run: () => applyThemePreference(currentResolvedTheme() === 'dark' ? 'light' : 'dark', true) },
+    { id: 'cmd:theme-system', title: '主题跟随系统设置', subtitle: '自动同步操作系统的浅色/深色模式', keywords: 'theme system auto 跟随系统', iconName: 'sliders', run: () => { applyThemePreference('system', true); showRemoteToast('已切换为跟随系统主题'); } },
+  );
+  if (tab === 'chat' && thread()) {
+    const cur = thread();
+    const isAuto = Boolean(cur?.options?.autonomous);
+    cmds.push(
+      { id: 'cmd:toggle-auto', title: isAuto ? '关闭当前会话无人值守' : '开启当前会话无人值守', subtitle: '长任务自动续跑与上下文压缩', keywords: 'autonomous auto 无人值守 自动', iconName: 'spark', shortcut: 'Mod+Shift+A', run: () => $('autonomous-toggle')?.click() },
+      { id: 'cmd:compact', title: '压缩当前会话上下文', subtitle: '摘要压缩历史上下文以释放窗口', keywords: 'compact compress 压缩 上下文', iconName: 'compress', run: () => { setBrowserDockOpen(true, 'memory'); $('dock-ctx-compact-btn')?.click(); } },
+      { id: 'cmd:rename', title: '重命名当前会话', subtitle: cur.title || '', keywords: 'rename title 重命名 标题', iconName: 'edit', run: () => { if (canInlineRenameSession(cur.id)) startInlineRename(cur.id, 'topbar'); } },
+    );
+  }
+  if (canUseDockBrowserTab()) {
+    cmds.push({ id: 'cmd:dock-browser', title: '打开右侧：内置浏览器', subtitle: '预览本地服务与页面调试', keywords: 'browser web 浏览器', iconName: 'globe', run: () => setBrowserDockOpen(true, 'browser') });
+  }
+  if (native) {
+    cmds.push({ id: 'cmd:dock-plugins', title: '打开右侧：本地插件 (MCP)', subtitle: '查看与管理本机 MCP 工具服务', keywords: 'plugins mcp tools 插件', iconName: 'plug', run: () => setBrowserDockOpen(true, 'plugins') });
+  }
+  cmds.push(
+    { id: 'cmd:dock-memory', title: '打开右侧：记忆与上下文', subtitle: '管理项目记忆、全局偏好与上下文用量', keywords: 'memory context 记忆 上下文', iconName: 'brain', run: () => setBrowserDockOpen(true, 'memory') },
+    { id: 'cmd:devices', title: '我的设备', subtitle: '查看当前账号所有设备的在线状态', keywords: 'devices host 设备', iconName: 'devices', run: () => $('my-devices')?.click() },
+    { id: 'cmd:project', title: '项目与权限设置', subtitle: '切换当前项目或调整读写执行授权', keywords: 'project workspace permission 项目 权限', iconName: 'lock', run: () => openProject(false) },
+  );
+  if (availableEngines().length) {
+    cmds.push(
+      { id: 'cmd:quota', title: '查看使用额度', subtitle: '查看 AI 引擎剩余额度与重置时间', keywords: 'quota usage 额度 用量', iconName: 'gauge', run: () => $('usage-quota')?.click() },
+      { id: 'cmd:default-model', title: '配置新会话默认模型', subtitle: '设置默认引擎、模型与推理强度', keywords: 'model default engine 模型 默认', iconName: 'sliders', run: () => openDefaultModelDialog() },
+    );
+  }
+  if (native) {
+    cmds.push({ id: 'cmd:check-update', title: '检查客户端更新', subtitle: '检测并安装最新版本', keywords: 'update version 更新 版本', iconName: 'update', run: () => $('check-updates-menu')?.click() });
+  }
+  cmds.push({ id: 'cmd:shortcuts', title: '快捷键速查', subtitle: '查看全部键盘快捷键绑定', keywords: 'shortcuts keyboard help 快捷键 帮助', iconName: 'keyboard', shortcut: 'Mod+/', run: () => openShortcutsDialog() });
+  return cmds;
+}
+
+function setPaletteScope(next: PaletteScope) {
+  paletteScope = next;
+  paletteSelectedIdx = 0;
+  searchKey = null;
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('#palette-tabs [data-palette-scope]')) {
+    const active = btn.dataset.paletteScope === next;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  }
+  searchResults();
+}
+
+function updatePaletteHighlight(scrollIntoView = true) {
+  const rows: HTMLButtonElement[] = [...$('search-results').querySelectorAll('button.result-row')];
+  if (!rows.length) { paletteSelectedIdx = 0; return; }
+  paletteSelectedIdx = Math.max(0, Math.min(rows.length - 1, paletteSelectedIdx));
+  rows.forEach((row, i) => {
+    const active = i === paletteSelectedIdx;
+    row.dataset.selected = active ? 'true' : 'false';
+    row.setAttribute('aria-selected', String(active));
+    if (active && scrollIntoView) row.scrollIntoView({ block: 'nearest' });
+  });
+}
+
 function searchResults() {
-  const query = $('search-input').value.trim().toLocaleLowerCase();
-  const matches = state.sessions.filter(s => [s.title, projectById(s.workspaceId)?.label, deviceById(s.deviceId)?.name]
-    .some(value => value?.toLocaleLowerCase().includes(query)));
-  const key = JSON.stringify([query, matches.map(s => [s.id, s.title, projectById(s.workspaceId)?.label, deviceById(s.deviceId)?.name])]);
+  if (!state) return;
+  const rawInput = $('search-input').value.trim();
+  const commandPrefix = rawInput.startsWith('>');
+  const query = (commandPrefix ? rawInput.slice(1).trim() : rawInput).toLocaleLowerCase();
+  const effectiveScope: PaletteScope = commandPrefix ? 'commands' : paletteScope;
+  const terms = query ? query.split(/\s+/).filter(Boolean) : [];
+  const matchesText = (...fields: Array<string | undefined | null>) => {
+    if (!terms.length) return true;
+    const hay = fields.filter(Boolean).join(' ').toLocaleLowerCase();
+    return terms.every(t => hay.includes(t));
+  };
+
+  const nextItems: typeof paletteItems = [];
+  if (effectiveScope === 'all' || effectiveScope === 'sessions') {
+    const sessions = state.sessions.filter(s => matchesText(s.title, projectById(s.workspaceId)?.label, deviceById(s.deviceId)?.name, s.options?.agent));
+    for (const s of sessions.slice(0, effectiveScope === 'all' ? 8 : 30)) {
+      const sub = [projectById(s.workspaceId)?.label, deviceById(s.deviceId)?.name, s.activeTurn ? '运行中' : ''].filter(Boolean).join(' · ');
+      nextItems.push({ id: `s:${s.id}`, group: '会话', iconName: 'chat', title: s.title, subtitle: sub, run: () => openThread(s.id) });
+    }
+  }
+  if (effectiveScope === 'all' || effectiveScope === 'projects') {
+    const projects = state.projects.filter(p => (canUseProject(p) || isRemoteAuthorized(p)) && matchesText(p.label, deviceById(p.deviceId)?.name, p.localPath));
+    for (const p of projects.slice(0, effectiveScope === 'all' ? 5 : 20)) {
+      nextItems.push({
+        id: `p:${p.id}`,
+        group: '项目 · 新建会话',
+        iconName: 'folder',
+        title: p.label,
+        subtitle: [deviceById(p.deviceId)?.name, p.localPath || ''].filter(Boolean).join(' · '),
+        run: () => startNewChatInProject(p.id),
+      });
+    }
+  }
+  if (effectiveScope === 'all' || effectiveScope === 'commands') {
+    const cmds = buildPaletteCommands().filter(c => matchesText(c.title, c.subtitle, c.keywords));
+    for (const c of cmds.slice(0, effectiveScope === 'all' ? (query ? 10 : 6) : 30)) {
+      nextItems.push({ id: c.id, group: '命令', iconName: c.iconName, title: c.title, subtitle: c.subtitle, shortcut: c.shortcut, run: c.run });
+    }
+  }
+
+  const key = JSON.stringify([effectiveScope, query, nextItems.map(x => [x.id, x.title, x.subtitle])]);
   if (key === searchKey) return;
   searchKey = key;
-  const list = matches.map(s => {
-    const result = element('button', undefined, 'result-row'), text = element('span');
-    result.dataset.session = s.id;
-    text.append(element('strong', s.title), element('small', [projectById(s.workspaceId)?.label, deviceById(s.deviceId)?.name].filter(Boolean).join(' · ')));
-    result.append(icon('chat'), text);
-    result.onclick = () => openThread(s.id);
-    return result;
+  paletteItems = nextItems;
+  paletteSelectedIdx = 0;
+
+  const frag = document.createDocumentFragment();
+  let lastGroup = '';
+  nextItems.forEach((item, idx) => {
+    if (item.group !== lastGroup) {
+      lastGroup = item.group;
+      frag.append(element('div', item.group, 'palette-group-label'));
+    }
+    const result = element('button', undefined, 'result-row');
+    result.type = 'button';
+    result.setAttribute('role', 'option');
+    result.dataset.paletteIndex = String(idx);
+    if (item.id.startsWith('s:')) result.dataset.session = item.id.slice(2);
+    const text = element('span');
+    text.append(element('strong', item.title), element('small', item.subtitle));
+    result.append(icon(item.iconName), text);
+    if (item.shortcut) {
+      result.append(element('kbd', formatShortcut(item.shortcut), 'palette-item-kbd'));
+    }
+    result.onmouseenter = () => { paletteSelectedIdx = idx; updatePaletteHighlight(false); };
+    result.onclick = () => {
+      $('search-dialog')?.close();
+      item.run();
+    };
+    frag.append(result);
   });
-  $('search-results').replaceChildren(...(list.length ? list : [element('p', query ? '没有找到匹配的会话。' : '还没有会话。', 'list-empty')]));
+  $('search-results').replaceChildren(...(nextItems.length ? [frag] : [element('p', query ? '没有找到匹配的会话、项目或命令。' : '暂无可跳转项目或会话。', 'list-empty')]));
+  updatePaletteHighlight(false);
 }
-function openSearch() {
+function openSearch(initialPrefix = '') {
   if (!state || busy) return;
-  $('search-input').value = ''; searchKey = null;
-  searchResults(); showDialog('search-dialog'); $('search-input').focus();
+  paletteScope = initialPrefix === '>' ? 'commands' : 'all';
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('#palette-tabs [data-palette-scope]')) {
+    const active = btn.dataset.paletteScope === paletteScope;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  }
+  $('search-input').value = initialPrefix;
+  searchKey = null;
+  searchResults();
+  showDialog('search-dialog');
+  $('search-input').focus();
+}
+
+function openShortcutsDialog() {
+  const groups: Array<{ title: string; rows: Array<[string, string, string]> }> = [
+    {
+      title: '导航与跳转',
+      rows: [
+        ['快速跳转与命令面板', '搜索会话、项目或输入 > 运行命令', 'Mod+K'],
+        ['新建对话', '在当前选中项目下创建新对话', 'Mod+N'],
+        ['切换上一个 / 下一个会话', '在最近会话间快速跳转', 'Alt+Up'],
+        ['展开 / 收起左侧栏', '隐藏或恢复项目与会话列表', 'Mod+B'],
+        ['展开 / 收起右侧工具面板', '切换文件与变更、浏览器、插件与记忆', 'Mod+J'],
+      ],
+    },
+    {
+      title: '对话与输入',
+      rows: [
+        ['发送消息', '输入框内直接发送当前草稿', 'Enter'],
+        ['换行', '在输入框内插入换行符', 'Shift+Enter'],
+        ['加入待发队列', 'AI 处理中排队等待自动发送', 'Alt+Enter'],
+        ['切换无人值守模式', '长任务自动续跑与上下文压缩', 'Mod+Shift+A'],
+        ['当前会话内搜索', '搜索并高亮跳转历史消息', 'Mod+Shift+F'],
+        ['侧栏内联重命名会话', '选中会话条目后快捷改名', 'F2'],
+      ],
+    },
+    {
+      title: '外观与通用',
+      rows: [
+        ['切换浅色 / 深色主题', '一键切换浅色与深色模式', 'Mod+Shift+D'],
+        ['快捷键速查', '打开本快捷键帮助面板', 'Mod+/'],
+        ['关闭弹窗 / 浮层', '安静退出当前弹窗或菜单', 'Esc'],
+      ],
+    },
+  ];
+  const frag = document.createDocumentFragment();
+  for (const g of groups) {
+    const sec = element('section', undefined, 'shortcuts-group');
+    sec.append(element('div', g.title, 'shortcuts-group-title'));
+    for (const [label, desc, keySpec] of g.rows) {
+      const row = element('div', undefined, 'shortcut-row');
+      const left = element('div');
+      left.append(element('strong', label), element('small', desc));
+      row.append(left, element('kbd', formatShortcut(keySpec), 'shortcut-chip'));
+      sec.append(row);
+    }
+    frag.append(sec);
+  }
+  $('shortcuts-body').replaceChildren(frag);
+  showDialog('shortcuts-dialog');
 }
 
 function deviceBrowserSummary(deviceId) {
@@ -5482,17 +5713,48 @@ narrow.addEventListener('change', () => { if (!narrow.matches) drawer(false); sy
 window.addEventListener('resize', () => { syncRailWidthToViewport(); fitAllModelSelects(); scheduleBrowserDockSync(); });
 document.fonts?.ready.then(fitAllModelSelects);
 $('new-chat').onclick = () => openThread(null);
-$('find-chat').onclick = openSearch;
+$('find-chat').onclick = () => openSearch('');
+$('shortcuts-menu').onclick = () => { $('account-dialog').close(); openShortcutsDialog(); };
+for (const tabBtn of document.querySelectorAll<HTMLButtonElement>('#palette-tabs [data-palette-scope]')) {
+  tabBtn.onclick = () => {
+    const scope = (tabBtn.dataset.paletteScope || 'all') as PaletteScope;
+    if (scope !== 'commands' && $('search-input').value.trim().startsWith('>')) {
+      $('search-input').value = $('search-input').value.trim().slice(1).trim();
+    }
+    setPaletteScope(scope);
+    $('search-input').focus();
+  };
+}
 $('search-input').oninput = searchResults;
 $('search-dialog').onkeydown = e => {
-  const results = [...$('search-results').querySelectorAll('button')];
-  if (e.key === 'Enter' && e.target === $('search-input') && results.length) { e.preventDefault(); results[0].click(); }
-  if (!['ArrowDown', 'ArrowUp'].includes(e.key) || !results.length) return;
-  e.preventDefault();
-  const index = results.indexOf(document.activeElement);
-  const focusedSearch = index < 0 ? (e.key === 'ArrowDown' ? 0 : results.length - 1) :
-    (index + (e.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length;
-  results[focusedSearch].focus();
+  if (e.isComposing) return;
+  const results: HTMLButtonElement[] = [...$('search-results').querySelectorAll('button.result-row')];
+  if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    const order: PaletteScope[] = ['all', 'sessions', 'projects', 'commands'];
+    const curIdx = order.indexOf(paletteScope);
+    const nextScope = order[(curIdx + (e.shiftKey ? order.length - 1 : 1)) % order.length]!;
+    if (nextScope !== 'commands' && $('search-input').value.trim().startsWith('>')) {
+      $('search-input').value = $('search-input').value.trim().slice(1).trim();
+    }
+    setPaletteScope(nextScope);
+    $('search-input').focus();
+    return;
+  }
+  if (e.key === 'Enter' && results.length) {
+    e.preventDefault();
+    const target = results[paletteSelectedIdx] ?? results[0];
+    target?.click();
+    return;
+  }
+  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && results.length) {
+    e.preventDefault();
+    paletteSelectedIdx = (paletteSelectedIdx + (e.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length;
+    updatePaletteHighlight(true);
+    return;
+  }
+  if (e.key === 'Home' && e.target !== $('search-input') && results.length) { e.preventDefault(); paletteSelectedIdx = 0; updatePaletteHighlight(true); }
+  if (e.key === 'End' && e.target !== $('search-input') && results.length) { e.preventDefault(); paletteSelectedIdx = results.length - 1; updatePaletteHighlight(true); }
 };
 $('context').onclick = () => openProject(false);
 $('settings-project').onclick = () => openProject(true);
@@ -7856,10 +8118,60 @@ document.addEventListener('keydown', e => {
   if (!state || busy || e.isComposing) return;
   if (inlineRename && e.target === inlineRename.input) return;
   if (e.key === 'Escape' && $('app').classList.contains('drawer')) { drawer(false); $('show-rail').focus(); return; }
-  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
-  if (e.key.toLowerCase() === 'k') { e.preventDefault(); if (!activeDialog()) openSearch(); }
-  if (e.key.toLowerCase() === 'n' && (native || selectableProjects().length) && !activeDialog()) { e.preventDefault(); openThread(null); }
+  const dlg = activeDialog();
+  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !dlg) {
+    if (e.key === 'ArrowUp') { e.preventDefault(); cycleSessionsByOffset(-1); return; }
+    if (e.key === 'ArrowDown') { e.preventDefault(); cycleSessionsByOffset(1); return; }
+  }
+  if (!isModKey(e) || e.altKey) return;
+  const key = e.key.toLowerCase();
+  if (!e.shiftKey) {
+    if (key === 'k') {
+      e.preventDefault();
+      if (dlg === $('search-dialog')) $('search-dialog').close();
+      else if (!dlg) openSearch('');
+      return;
+    }
+    if (key === 'n' && (native || selectableProjects().length) && !dlg) {
+      e.preventDefault();
+      openThread(null);
+      return;
+    }
+    if (key === 'b' && !dlg) {
+      e.preventDefault();
+      toggleRailFolded();
+      return;
+    }
+    if (key === 'j' && !dlg && tab === 'chat') {
+      e.preventDefault();
+      setBrowserDockOpen(!browserDockOpen);
+      return;
+    }
+    if (key === '/' && (!dlg || dlg === $('shortcuts-dialog'))) {
+      e.preventDefault();
+      if (dlg === $('shortcuts-dialog')) $('shortcuts-dialog').close();
+      else openShortcutsDialog();
+      return;
+    }
+  } else {
+    if (key === 'p' && !dlg) {
+      e.preventDefault();
+      openSearch('>');
+      return;
+    }
+    if (key === 'd' && !dlg) {
+      e.preventDefault();
+      applyThemePreference(currentResolvedTheme() === 'dark' ? 'light' : 'dark', true);
+      return;
+    }
+    if (key === 'a' && !dlg && tab === 'chat') {
+      e.preventDefault();
+      $('autonomous-toggle')?.click();
+      return;
+    }
+  }
 });
+hydrateShortcutChips();
 initRailResizer();
 loginView(undefined, Boolean(native)); void refresh(true);
 document.addEventListener('visibilitychange', () => {
