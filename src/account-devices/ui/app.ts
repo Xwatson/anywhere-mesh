@@ -1,4 +1,4 @@
-import { createTimelineAutoScroll, element, formatTokenCount, icon, renderLive, renderThread } from './thread.ts';
+import { createTimelineAutoScroll, element, formatTokenCount, highlightCode, icon, renderLive, renderThread } from './thread.ts';
 import {
   createSessionCache,
   createSidebarStatusTracker,
@@ -171,6 +171,14 @@ async function action(method: string, p: any = {}, opts: any = {}) {
       const q = new URLSearchParams({ scope: p.scope, all: '1', ...(p.workspaceId ? { workspaceId: p.workspaceId } : {}) });
       path = '/api/memories?' + q.toString(); httpMethod = 'DELETE'; break;
     }
+    case 'workspaceInspect': {
+      path = '/api/workspaces/' + p.workspaceId + '/inspect';
+      body = { action: p.action };
+      for (const k of ['path', 'query', 'depth', 'offset', 'length', 'staged']) {
+        if (k in p && p[k] !== undefined) body[k] = p[k];
+      }
+      httpMethod = 'POST'; break;
+    }
     case 'create': path = '/api/sessions'; body = p; httpMethod = 'POST'; break;
     case 'admin': path = '/api/admin/devices'; break;
     case 'disable': path = '/api/admin/devices/' + p.id; body = { disabled: p.disabled }; httpMethod = 'POST'; break;
@@ -316,7 +324,7 @@ let browserDockOpen = false;
 let browserDockSyncRaf: any = null;
 let browserDockLastSyncKey = '';
 let browserDockDragging = false;
-let toolDockTab: 'browser' | 'plugins' | 'memory' = native ? 'browser' : 'memory';
+let toolDockTab: 'files' | 'browser' | 'plugins' | 'memory' = native ? 'browser' : 'files';
 let dockMemoryScope: 'workspace' | 'user' = 'workspace';
 let dockMemoryToken = 0;
 let dockMemoryLoadedKey = '';
@@ -2850,9 +2858,12 @@ function buildPaletteCommands() {
     cmds.push(
       { id: 'cmd:toggle-auto', title: isAuto ? '关闭当前会话无人值守' : '开启当前会话无人值守', subtitle: '长任务自动续跑与上下文压缩', keywords: 'autonomous auto 无人值守 自动', iconName: 'spark', shortcut: 'Mod+Shift+A', run: () => $('autonomous-toggle')?.click() },
       { id: 'cmd:compact', title: '压缩当前会话上下文', subtitle: '摘要压缩历史上下文以释放窗口', keywords: 'compact compress 压缩 上下文', iconName: 'compress', run: () => { setBrowserDockOpen(true, 'memory'); $('dock-ctx-compact-btn')?.click(); } },
+      { id: 'cmd:thread-search', title: '在当前对话中搜索', subtitle: '高亮并上下跳转匹配消息', keywords: 'find search thread 搜索 对话 查', iconName: 'search', shortcut: 'Mod+Shift+F', run: () => openThreadSearch() },
+      { id: 'cmd:export-md', title: '导出当前会话为 Markdown', subtitle: '下载完整对话记录 (.md)', keywords: 'export markdown download 导出 下载', iconName: 'export', run: () => exportCurrentSessionMarkdown() },
       { id: 'cmd:rename', title: '重命名当前会话', subtitle: cur.title || '', keywords: 'rename title 重命名 标题', iconName: 'edit', run: () => { if (canInlineRenameSession(cur.id)) startInlineRename(cur.id, 'topbar'); } },
     );
   }
+  cmds.push({ id: 'cmd:dock-files', title: '打开右侧：项目文件与 Git 变更', subtitle: '查看修改文件、彩色 Diff 与项目文件树', keywords: 'files git diff changes tree 文件 变更 代码', iconName: 'diff', run: () => setBrowserDockOpen(true, 'files') });
   if (canUseDockBrowserTab()) {
     cmds.push({ id: 'cmd:dock-browser', title: '打开右侧：内置浏览器', subtitle: '预览本地服务与页面调试', keywords: 'browser web 浏览器', iconName: 'globe', run: () => setBrowserDockOpen(true, 'browser') });
   }
@@ -2861,6 +2872,7 @@ function buildPaletteCommands() {
   }
   cmds.push(
     { id: 'cmd:dock-memory', title: '打开右侧：记忆与上下文', subtitle: '管理项目记忆、全局偏好与上下文用量', keywords: 'memory context 记忆 上下文', iconName: 'brain', run: () => setBrowserDockOpen(true, 'memory') },
+    { id: 'cmd:appearance', title: '阅读外观与排版设置', subtitle: '调节字号、代码字号、行距与阅读宽度', keywords: 'appearance font size width typography 外观 字号 排版', iconName: 'type', run: () => openAppearanceDialog() },
     { id: 'cmd:attention', title: '打开活动收件箱', subtitle: '查看运行中、待确认与刚完成的会话', keywords: 'attention bell inbox activity 活动 通知 铃铛', iconName: 'bell', run: () => toggleAttentionPopover(true) },
     { id: 'cmd:sound-toggle', title: soundMuted ? '开启任务完成提示音' : '关闭任务完成提示音', subtitle: '任务完成或等待人工提问时播放柔和提示音', keywords: 'sound mute audio notify 提示音 静音 通知', iconName: soundMuted ? 'volume' : 'volume-off', run: () => toggleSoundMuted() },
     { id: 'cmd:devices', title: '我的设备', subtitle: '查看当前账号所有设备的在线状态', keywords: 'devices host 设备', iconName: 'devices', run: () => $('my-devices')?.click() },
@@ -7559,21 +7571,24 @@ function canUseDockBrowserTab() {
   return Boolean(native && (isBuiltinBrowserEnabled() || browserDockState?.hasActivePage));
 }
 
-function resolveAvailableDockTab(preferred?: 'browser' | 'plugins' | 'memory'): 'browser' | 'plugins' | 'memory' {
+function resolveAvailableDockTab(preferred?: 'files' | 'browser' | 'plugins' | 'memory'): 'files' | 'browser' | 'plugins' | 'memory' {
+  if (preferred === 'files') return 'files';
   if (preferred === 'browser' && canUseDockBrowserTab()) return 'browser';
   if (preferred === 'plugins' && native) return 'plugins';
   if (preferred === 'memory') return 'memory';
+  if (toolDockTab === 'files') return 'files';
   if (toolDockTab === 'browser' && canUseDockBrowserTab()) return 'browser';
   if (toolDockTab === 'plugins' && native) return 'plugins';
   if (canUseDockBrowserTab()) return 'browser';
   if (native) return 'plugins';
-  return 'memory';
+  return 'files';
 }
 
-function setToolDockTab(nextTab: 'browser' | 'plugins' | 'memory') {
+function setToolDockTab(nextTab: 'files' | 'browser' | 'plugins' | 'memory') {
   toolDockTab = resolveAvailableDockTab(nextTab);
   renderBrowserDockUI();
   scheduleBrowserDockSync(true);
+  if (browserDockOpen && toolDockTab === 'files') void loadDockFilesPanel(false);
   if (browserDockOpen && toolDockTab === 'plugins' && native && !pluginsStatus && !pluginsBusy) {
     void refreshPluginsStatus();
   }
@@ -7582,7 +7597,7 @@ function setToolDockTab(nextTab: 'browser' | 'plugins' | 'memory') {
   }
 }
 
-function setBrowserDockOpen(open: boolean, preferredTab?: 'browser' | 'plugins' | 'memory') {
+function setBrowserDockOpen(open: boolean, preferredTab?: 'files' | 'browser' | 'plugins' | 'memory') {
   const next = Boolean(open);
   if (next) {
     toolDockTab = resolveAvailableDockTab(preferredTab ?? toolDockTab);
@@ -7593,6 +7608,7 @@ function setBrowserDockOpen(open: boolean, preferredTab?: 'browser' | 'plugins' 
   browserDockOpen = next;
   renderBrowserDockUI();
   scheduleBrowserDockSync(true);
+  if (next && toolDockTab === 'files') void loadDockFilesPanel(false);
   if (next && toolDockTab === 'plugins' && native && !pluginsStatus && !pluginsBusy) {
     void refreshPluginsStatus();
   }
@@ -7863,7 +7879,7 @@ function renderBrowserDockUI() {
     toggleBtn.hidden = !canShowDock;
     toggleBtn.classList.toggle('open', showPanel);
     toggleBtn.setAttribute('aria-pressed', String(showPanel));
-    toggleBtn.title = showPanel ? '收起右侧工具面板' : '打开右侧工具面板（浏览器 / 插件 / 记忆）';
+    toggleBtn.title = showPanel ? '收起右侧工具面板' : '打开右侧工具面板（文件与变更 / 浏览器 / 插件 / 记忆）';
   }
   if (showPanel) {
     toolDockTab = resolveAvailableDockTab(toolDockTab);
@@ -7873,7 +7889,8 @@ function renderBrowserDockUI() {
 
   const showBrowserTab = canUseDockBrowserTab();
   const showPluginsTab = Boolean(native);
-  const tabDefs: Array<['browser' | 'plugins' | 'memory', boolean]> = [
+  const tabDefs: Array<['files' | 'browser' | 'plugins' | 'memory', boolean]> = [
+    ['files', true],
     ['browser', showBrowserTab],
     ['plugins', showPluginsTab],
     ['memory', true],
@@ -7893,6 +7910,9 @@ function renderBrowserDockUI() {
   renderBrowserDockChromeOnly();
   renderDockPluginsPanel();
   renderDockContextCard();
+  if (showPanel && toolDockTab === 'files') {
+    void loadDockFilesPanel(false);
+  }
   if (showPanel && toolDockTab === 'memory') {
     void loadDockMemoryPanel(false);
   }
@@ -8163,10 +8183,23 @@ if (!native) {
 
 $('compose').onsubmit = e => { e.preventDefault(); requestSend(); };
 if ($('queue-send')) $('queue-send').onclick = () => requestSend('queue');
-$('draft').oninput = rememberInput;
+$('draft').oninput = () => { rememberInput(); updateComposerPopup(); };
 $('draft').onkeydown = e => {
+  if (handleComposerPopupKey(e)) return;
+  if (e.key === 'ArrowUp' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing) {
+    const d = $('draft');
+    if (!d.value && sentInputHistory.length) {
+      e.preventDefault();
+      d.value = sentInputHistory[sentInputHistory.length - 1]!;
+      rememberInput();
+      return;
+    }
+  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
+    const rawVal = $('draft').value.trim();
+    if (rawVal.startsWith('/') && tryExecuteSlashInput(rawVal)) return;
+    if (rawVal) rememberSentPrompt(rawVal);
     if (e.altKey) requestSend('queue');
     else requestSend();
   }
@@ -8230,6 +8263,21 @@ document.addEventListener('keydown', e => {
       else openShortcutsDialog();
       return;
     }
+    if ((key === '=' || key === '+') && !dlg) {
+      e.preventDefault();
+      adjustChatFontSize(1);
+      return;
+    }
+    if (key === '-' && !dlg) {
+      e.preventDefault();
+      adjustChatFontSize(-1);
+      return;
+    }
+    if (key === '0' && !dlg) {
+      e.preventDefault();
+      resetChatFontSize();
+      return;
+    }
   } else {
     if (key === 'p' && !dlg) {
       e.preventDefault();
@@ -8244,6 +8292,11 @@ document.addEventListener('keydown', e => {
     if (key === 'a' && !dlg && tab === 'chat') {
       e.preventDefault();
       $('autonomous-toggle')?.click();
+      return;
+    }
+    if (key === 'f' && !dlg && tab === 'chat' && thread()) {
+      e.preventDefault();
+      openThreadSearch();
       return;
     }
   }
@@ -8455,6 +8508,7 @@ function renderStatusBar() {
     $('sb-version').textContent = ver.badge || (windowState.appVersion ? 'v' + windowState.appVersion : '');
     $('sb-version').hidden = !$('sb-version').textContent;
   }
+  syncStatusBarGitInfo();
   syncSoundIcons();
 }
 function initMilestone4Controls() {
@@ -8481,6 +8535,599 @@ function initMilestone4Controls() {
   });
 }
 initMilestone4Controls();
+
+/* ===== Milestone 5: Files/Git Dock, Thread Search, Appearance, Markdown Export, Slash/@ Autocomplete ===== */
+const APPEARANCE_KEY = 'telra-chat-appearance';
+interface ChatAppearance { fontSize: number; codeSize: number; lineHeight: string; threadWidth: string; }
+const DEFAULT_APPEARANCE: ChatAppearance = { fontSize: 14, codeSize: 12.5, lineHeight: '1.62', threadWidth: '744px' };
+let chatAppearance: ChatAppearance = (() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(APPEARANCE_KEY) || '{}');
+    return {
+      fontSize: Math.min(18, Math.max(12, Number(saved?.fontSize) || DEFAULT_APPEARANCE.fontSize)),
+      codeSize: Math.min(16, Math.max(11, Number(saved?.codeSize) || DEFAULT_APPEARANCE.codeSize)),
+      lineHeight: ['1.48', '1.62', '1.8'].includes(String(saved?.lineHeight)) ? String(saved.lineHeight) : DEFAULT_APPEARANCE.lineHeight,
+      threadWidth: ['744px', '960px', '100%'].includes(String(saved?.threadWidth)) ? String(saved.threadWidth) : DEFAULT_APPEARANCE.threadWidth,
+    };
+  } catch { return { ...DEFAULT_APPEARANCE }; }
+})();
+function applyChatAppearance(persist = true) {
+  const root = document.documentElement;
+  root.style.setProperty('--chat-font-size', `${chatAppearance.fontSize}px`);
+  root.style.setProperty('--chat-code-font-size', `${chatAppearance.codeSize}px`);
+  root.style.setProperty('--chat-line-height', chatAppearance.lineHeight);
+  root.style.setProperty('--thread-width', chatAppearance.threadWidth);
+  if (persist) {
+    try { localStorage.setItem(APPEARANCE_KEY, JSON.stringify(chatAppearance)); } catch {}
+  }
+  if ($('ap-font-size-val')) $('ap-font-size-val').textContent = `${chatAppearance.fontSize}px（仅缩放对话内容）`;
+  if ($('ap-code-size-val')) $('ap-code-size-val').textContent = `${chatAppearance.codeSize}px`;
+  const savedTheme = (() => { try { const v = localStorage.getItem(THEME_STORAGE_KEY); return v === 'light' || v === 'dark' ? v : 'system'; } catch { return 'system'; } })();
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#ap-theme-group [data-ap-theme]')) {
+    b.classList.toggle('active', b.dataset.apTheme === savedTheme);
+  }
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#ap-code-group [data-ap-code]')) {
+    b.classList.toggle('active', Number(b.dataset.apCode) === chatAppearance.codeSize);
+  }
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#ap-lh-group [data-ap-lh]')) {
+    b.classList.toggle('active', b.dataset.apLh === chatAppearance.lineHeight);
+  }
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#ap-width-group [data-ap-width]')) {
+    b.classList.toggle('active', b.dataset.apWidth === chatAppearance.threadWidth);
+  }
+}
+function adjustChatFontSize(delta: number) {
+  const next = Math.min(18, Math.max(12, chatAppearance.fontSize + delta));
+  if (next === chatAppearance.fontSize) return;
+  chatAppearance.fontSize = next;
+  applyChatAppearance(true);
+  showRemoteToast(`对话字号已调整为 ${next}px`);
+}
+function resetChatFontSize() {
+  chatAppearance.fontSize = DEFAULT_APPEARANCE.fontSize;
+  applyChatAppearance(true);
+  showRemoteToast(`对话字号已重置为 ${DEFAULT_APPEARANCE.fontSize}px`);
+}
+function openAppearanceDialog() {
+  applyChatAppearance(false);
+  showDialog('appearance-dialog');
+}
+
+// Export current session as Markdown
+function exportCurrentSessionMarkdown() {
+  const s = thread();
+  if (!s) { showRemoteToast('请先选择一个会话'); return; }
+  const p = projectById(s.workspaceId);
+  const lines: string[] = [
+    `# ${s.title || 'Telra 会话'}`,
+    '',
+    `- 项目：${p?.label || '未绑定'}`,
+    `- 导出时间：${new Date().toLocaleString('zh-CN', { hour12: false })}`,
+    '',
+    '---',
+    '',
+  ];
+  for (const ev of effectiveRows(s.id, rows)) {
+    if (ev.type === 'user_message' && ev.payload?.text) {
+      lines.push('## 用户', '', String(ev.payload.text), '');
+    } else if (ev.type === 'assistant_message' && ev.payload?.text) {
+      lines.push('## AI 助手', '', String(ev.payload.text), '');
+    } else if (ev.type === 'tool_call') {
+      const label = ev.payload?.summary || ev.payload?.tool || '工具调用';
+      lines.push(`> 工具调用：\`${label}\``, '');
+    } else if (ev.type === 'context_compacted') {
+      lines.push('> *（已在此处压缩上下文）*', '');
+    }
+  }
+  const safeName = String(s.title || 'telra-session').replace(/[\\/:*?"<>|\0-\x1f]+/g, '_').slice(0, 64) || 'telra-session';
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${safeName}.md`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showRemoteToast(`已导出 ${safeName}.md`);
+}
+
+// In-thread search
+let threadSearchHits: HTMLElement[] = [];
+let threadSearchIndex = -1;
+function clearThreadSearchHighlights() {
+  for (const el of document.querySelectorAll('.thread-search-hit, .thread-search-current')) {
+    el.classList.remove('thread-search-hit', 'thread-search-current');
+  }
+  threadSearchHits = [];
+  threadSearchIndex = -1;
+  if ($('thread-search-count')) $('thread-search-count').textContent = '0 / 0';
+}
+function focusThreadSearchHit(idx: number) {
+  if (!threadSearchHits.length) {
+    if ($('thread-search-count')) $('thread-search-count').textContent = '0 / 0';
+    return;
+  }
+  threadSearchIndex = ((idx % threadSearchHits.length) + threadSearchHits.length) % threadSearchHits.length;
+  threadSearchHits.forEach((el, i) => el.classList.toggle('thread-search-current', i === threadSearchIndex));
+  const target = threadSearchHits[threadSearchIndex]!;
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+  if ($('thread-search-count')) $('thread-search-count').textContent = `${threadSearchIndex + 1} / ${threadSearchHits.length}`;
+}
+function runThreadSearch() {
+  clearThreadSearchHighlights();
+  const q = ($('thread-search-input')?.value || '').trim().toLocaleLowerCase();
+  if (!q) return;
+  const candidates: HTMLElement[] = [...$('events').querySelectorAll('.user-message, .assistant-block, .turn-notice, .tool-step')];
+  for (const el of candidates) {
+    if ((el.textContent || '').toLocaleLowerCase().includes(q)) {
+      el.classList.add('thread-search-hit');
+      threadSearchHits.push(el);
+    }
+  }
+  if (threadSearchHits.length) focusThreadSearchHit(0);
+}
+function openThreadSearch() {
+  const bar = $('thread-search-bar');
+  if (!bar) return;
+  bar.hidden = false;
+  $('thread-search-input')?.focus();
+  $('thread-search-input')?.select?.();
+  runThreadSearch();
+}
+function closeThreadSearch() {
+  if ($('thread-search-bar')) $('thread-search-bar').hidden = true;
+  clearThreadSearchHighlights();
+}
+
+// Right Dock: Files & Git Changes
+type DockFilesMode = 'changes' | 'tree';
+let dockFilesMode: DockFilesMode = 'changes';
+const workspaceGitCache = new Map<string, { ts: number; data: any }>();
+const workspaceTreeCache = new Map<string, { ts: number; entries: any[]; truncated: boolean }>();
+let dockFilesBusy = false;
+let dockPreviewPath = '';
+let dockGitPollWs = '';
+
+function currentInspectableProject() {
+  const p = project();
+  if (!p || !online) return null;
+  const d = deviceById(p.deviceId);
+  if (!d?.online || d.disabled || !p.ready) return null;
+  const mode = p.localMode ?? p.mode;
+  if (!mode || mode === 'revoked') return null;
+  return p;
+}
+function citePathIntoDraft(relPath: string) {
+  const d = $('draft');
+  if (!d || !relPath) return;
+  const snippet = `@${relPath} `;
+  const start = d.selectionStart ?? d.value.length;
+  const end = d.selectionEnd ?? d.value.length;
+  const before = d.value.slice(0, start);
+  const pad = before && !/\s$/.test(before) ? ' ' : '';
+  d.value = before + pad + snippet + d.value.slice(end);
+  const nextPos = (before + pad + snippet).length;
+  d.focus();
+  d.setSelectionRange?.(nextPos, nextPos);
+  rememberInput();
+  showRemoteToast(`已引用 ${relPath}`);
+}
+function syncStatusBarGitInfo() {
+  const btn = $('sb-git-btn');
+  const p = currentInspectableProject();
+  if (!btn || !p) {
+    if (btn) btn.hidden = true;
+    if ($('dock-files-badge')) $('dock-files-badge').hidden = true;
+    return;
+  }
+  const cached = workspaceGitCache.get(p.id);
+  if (!cached && dockGitPollWs !== p.id && (p.localMode ?? p.mode) === 'execute') {
+    dockGitPollWs = p.id;
+    void action('workspaceInspect', { workspaceId: p.id, action: 'gitStatus' })
+      .then(data => {
+        workspaceGitCache.set(p.id, { ts: Date.now(), data });
+        syncStatusBarGitInfo();
+        if (browserDockOpen && toolDockTab === 'files') renderDockFilesPanel();
+      })
+      .catch(() => {})
+      .finally(() => { if (dockGitPollWs === p.id) dockGitPollWs = ''; });
+    return;
+  }
+  const g = cached?.data;
+  if (!g || !g.available || !g.isGitRepo) {
+    btn.hidden = true;
+    if ($('dock-files-badge')) $('dock-files-badge').hidden = true;
+    return;
+  }
+  btn.hidden = false;
+  if ($('sb-git-branch')) $('sb-git-branch').textContent = g.branch || 'HEAD';
+  const cnt = Array.isArray(g.files) ? g.files.length : 0;
+  if ($('sb-git-count')) { $('sb-git-count').textContent = String(cnt); $('sb-git-count').hidden = cnt === 0; }
+  if ($('dock-files-badge')) { $('dock-files-badge').textContent = String(cnt); $('dock-files-badge').hidden = cnt === 0; }
+  if ($('dock-changes-count')) { $('dock-changes-count').textContent = String(cnt); $('dock-changes-count').hidden = cnt === 0; }
+}
+function closeDockFilePreview() {
+  dockPreviewPath = '';
+  if ($('dock-file-preview')) $('dock-file-preview').hidden = true;
+  if ($('dock-files-list')) $('dock-files-list').hidden = false;
+}
+async function openDockFilePreview(relPath: string, kind: 'read' | 'diff', staged = false) {
+  const p = currentInspectableProject();
+  if (!p) return;
+  dockPreviewPath = relPath;
+  if ($('dock-files-list')) $('dock-files-list').hidden = true;
+  if ($('dock-file-preview')) $('dock-file-preview').hidden = false;
+  if ($('dock-preview-path')) $('dock-preview-path').textContent = relPath;
+  const body = $('dock-preview-body');
+  body.replaceChildren(element('p', kind === 'diff' ? '正在加载变更 Diff…' : '正在读取文件内容…', 'list-empty'));
+  try {
+    if (kind === 'diff') {
+      const res = await action('workspaceInspect', { workspaceId: p.id, action: 'gitDiff', path: relPath, staged });
+      if (dockPreviewPath !== relPath) return;
+      if (!res?.diff) {
+        body.replaceChildren(element('p', '该文件暂无可展示的文本差异。', 'list-empty'));
+        return;
+      }
+      const pre = element('pre', undefined, 'dock-preview-pre dock-preview-code');
+      for (const line of String(res.diff).replace(/\r\n/g, '\n').split('\n')) {
+        const span = element('span', line + '\n', 'dock-diff-line' + (
+          line.startsWith('+++') || line.startsWith('---') ? '' :
+          line.startsWith('+') ? ' add' :
+          line.startsWith('-') ? ' del' :
+          line.startsWith('@@') ? ' hunk' : ''
+        ));
+        pre.append(span);
+      }
+      body.replaceChildren(pre);
+    } else {
+      const res = await action('workspaceInspect', { workspaceId: p.id, action: 'read', path: relPath, offset: 0, length: 300 });
+      if (dockPreviewPath !== relPath) return;
+      if (res?.image && res.dataBase64) {
+        const img = document.createElement('img');
+        img.src = `data:${res.mime || 'image/png'};base64,${res.dataBase64}`;
+        img.alt = relPath;
+        img.style.maxWidth = '100%';
+        img.style.display = 'block';
+        img.style.margin = '12px auto';
+        body.replaceChildren(img);
+        return;
+      }
+      const pre = element('pre', undefined, 'dock-preview-pre dock-preview-code');
+      const code = document.createElement('code');
+      const ext = (relPath.split('.').pop() || '').toLowerCase();
+      highlightCode(code, String(res?.content || ''), ext);
+      pre.append(code);
+      body.replaceChildren(pre);
+    }
+  } catch (err: any) {
+    if (dockPreviewPath !== relPath) return;
+    body.replaceChildren(element('p', '加载失败：' + message(err), 'list-empty'));
+  }
+}
+function renderDockFilesPanel() {
+  const p = currentInspectableProject();
+  const statusBox = $('dock-files-status');
+  const listEl = $('dock-files-list');
+  const branchChip = $('dock-git-branch-chip');
+  const searchRow = $('dock-files-search-row');
+  if ($('dock-files-mode-changes')) {
+    $('dock-files-mode-changes').classList.toggle('active', dockFilesMode === 'changes');
+    $('dock-files-mode-changes').setAttribute('aria-selected', String(dockFilesMode === 'changes'));
+  }
+  if ($('dock-files-mode-tree')) {
+    $('dock-files-mode-tree').classList.toggle('active', dockFilesMode === 'tree');
+    $('dock-files-mode-tree').setAttribute('aria-selected', String(dockFilesMode === 'tree'));
+  }
+  if (searchRow) searchRow.hidden = dockFilesMode !== 'tree';
+  if (!p) {
+    if (branchChip) branchChip.hidden = true;
+    if (statusBox) {
+      statusBox.hidden = false;
+      statusBox.replaceChildren(element('span', '请选择已在线且已授权的项目以浏览文件与 Git 变更。'));
+    }
+    if (listEl) listEl.replaceChildren();
+    closeDockFilePreview();
+    return;
+  }
+  if (dockFilesMode === 'changes') {
+    const g = workspaceGitCache.get(p.id)?.data;
+    if (!g) {
+      if (statusBox) statusBox.hidden = true;
+      if (listEl && !dockPreviewPath) listEl.replaceChildren(element('p', dockFilesBusy ? '正在获取 Git 变更…' : '点击右上角刷新按钮查看 Git 变更。', 'list-empty'));
+      return;
+    }
+    if (branchChip) {
+      branchChip.textContent = g.branch ? `⎇ ${g.branch}` : '';
+      branchChip.hidden = !g.branch;
+    }
+    if (!g.available && g.reason === 'EXECUTE_PERMISSION_REQUIRED') {
+      if (statusBox) {
+        statusBox.hidden = false;
+        const btn = element('button', '调整项目权限', 'secondary dock-mini-btn');
+        btn.type = 'button';
+        btn.onclick = () => openProject(false);
+        statusBox.replaceChildren(element('span', '查看 Git 分支与 Diff 需要该项目开启「完全访问」权限（仍可在「文件树」标签只读浏览代码）。'), btn);
+      }
+      if (listEl) listEl.replaceChildren();
+      return;
+    }
+    if (!g.isGitRepo) {
+      if (statusBox) {
+        statusBox.hidden = false;
+        statusBox.replaceChildren(element('span', '当前项目不是 Git 仓库，可切换到「文件树」浏览项目代码。'));
+      }
+      if (listEl) listEl.replaceChildren();
+      return;
+    }
+    if (statusBox) statusBox.hidden = true;
+    const files = Array.isArray(g.files) ? g.files : [];
+    const badgeChar: Record<string, string> = { modified: 'M', added: 'A', deleted: 'D', renamed: 'R', untracked: 'U', conflict: '!' };
+    const frag = document.createDocumentFragment();
+    for (const f of files) {
+      const row = element('button', undefined, 'dock-file-row');
+      row.type = 'button';
+      row.title = f.path;
+      const namePart = f.path.split('/').pop() || f.path;
+      const dirPart = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
+      const labelSpan = element('span', namePart, 'dock-file-name');
+      if (dirPart) labelSpan.append(element('span', dirPart, 'dock-file-dir'));
+      const cite = element('span', '引用', 'dock-file-cite');
+      cite.onclick = e => { e.stopPropagation(); citePathIntoDraft(f.path); };
+      row.append(element('span', badgeChar[f.status] || 'M', `git-badge ${f.status || 'modified'}`), labelSpan, cite);
+      row.onclick = () => void openDockFilePreview(f.path, 'diff', Boolean(f.staged && !f.unstaged));
+      frag.append(row);
+    }
+    if (!files.length) frag.append(element('p', '工作区干净，暂无未提交变更。', 'list-empty'));
+    if (listEl) listEl.replaceChildren(frag);
+  } else {
+    if (statusBox) statusBox.hidden = true;
+    const cached = workspaceTreeCache.get(p.id);
+    if (!cached) {
+      if (listEl && !dockPreviewPath) listEl.replaceChildren(element('p', dockFilesBusy ? '正在加载项目文件…' : '暂无文件数据，点击刷新。', 'list-empty'));
+      return;
+    }
+    const filterText = ($('dock-files-filter')?.value || '').trim().toLocaleLowerCase();
+    const entries = cached.entries.filter(e => !filterText || e.path.toLocaleLowerCase().includes(filterText));
+    const frag = document.createDocumentFragment();
+    for (const entry of entries.slice(0, 260)) {
+      const row = element('button', undefined, 'dock-file-row');
+      row.type = 'button';
+      row.style.paddingLeft = `${8 + Math.max(0, (entry.depth - 1) * 14)}px`;
+      row.title = entry.path;
+      const labelSpan = element('span', entry.name, 'dock-file-name');
+      row.append(icon(entry.kind === 'dir' ? 'folder' : 'file'), labelSpan);
+      if (entry.kind === 'file') {
+        const cite = element('span', '引用', 'dock-file-cite');
+        cite.onclick = e => { e.stopPropagation(); citePathIntoDraft(entry.path); };
+        row.append(cite);
+        row.onclick = () => void openDockFilePreview(entry.path, 'read');
+      } else {
+        row.onclick = () => {
+          if ($('dock-files-filter')) { $('dock-files-filter').value = entry.path + '/'; renderDockFilesPanel(); }
+        };
+      }
+      frag.append(row);
+    }
+    if (!entries.length) frag.append(element('p', filterText ? '未匹配到文件，按 Enter 执行全项目搜索。' : '目录为空。', 'list-empty'));
+    if (listEl) listEl.replaceChildren(frag);
+  }
+}
+async function loadDockFilesPanel(force = false) {
+  const p = currentInspectableProject();
+  if (!p) { renderDockFilesPanel(); return; }
+  const now = Date.now();
+  const needGit = dockFilesMode === 'changes' && (force || !workspaceGitCache.has(p.id) || now - (workspaceGitCache.get(p.id)?.ts || 0) > 25000);
+  const needTree = dockFilesMode === 'tree' && (force || !workspaceTreeCache.has(p.id) || now - (workspaceTreeCache.get(p.id)?.ts || 0) > 60000);
+  if (!needGit && !needTree) { renderDockFilesPanel(); return; }
+  dockFilesBusy = true;
+  renderDockFilesPanel();
+  try {
+    if (needGit) {
+      const data = await action('workspaceInspect', { workspaceId: p.id, action: 'gitStatus' });
+      workspaceGitCache.set(p.id, { ts: Date.now(), data });
+      syncStatusBarGitInfo();
+    }
+    if (needTree) {
+      const data = await action('workspaceInspect', { workspaceId: p.id, action: 'tree', path: '.', depth: 3 });
+      workspaceTreeCache.set(p.id, { ts: Date.now(), entries: Array.isArray(data?.entries) ? data.entries : [], truncated: Boolean(data?.truncated) });
+    }
+  } catch (err: any) {
+    if ($('dock-files-status')) {
+      $('dock-files-status').hidden = false;
+      $('dock-files-status').replaceChildren(element('span', '加载失败：' + message(err)));
+    }
+  } finally {
+    dockFilesBusy = false;
+    renderDockFilesPanel();
+  }
+}
+
+// Composer slash commands, @ file completion, and prompt history
+const sentInputHistory: string[] = [];
+function rememberSentPrompt(textVal: string) {
+  if (!textVal || sentInputHistory[sentInputHistory.length - 1] === textVal) return;
+  sentInputHistory.push(textVal);
+  if (sentInputHistory.length > 30) sentInputHistory.shift();
+}
+interface ComposerSuggestion { key: string; iconName: string; title: string; subtitle: string; apply: () => void; }
+let composerSuggestions: ComposerSuggestion[] = [];
+let composerPopupIdx = 0;
+function hideComposerPopup() {
+  composerSuggestions = [];
+  composerPopupIdx = 0;
+  if ($('composer-popup')) $('composer-popup').hidden = true;
+}
+function getSlashCommands(): ComposerSuggestion[] {
+  return [
+    { key: '/compact', iconName: 'compress', title: '/compact', subtitle: '压缩当前会话上下文', apply: () => { $('draft').value = ''; rememberInput(); setBrowserDockOpen(true, 'memory'); $('dock-ctx-compact-btn')?.click(); } },
+    { key: '/new', iconName: 'new', title: '/new', subtitle: '开启新对话', apply: () => { $('draft').value = ''; rememberInput(); openThread(null); } },
+    { key: '/auto', iconName: 'spark', title: '/auto', subtitle: '切换当前会话无人值守模式', apply: () => { $('draft').value = ''; rememberInput(); $('autonomous-toggle')?.click(); } },
+    { key: '/files', iconName: 'diff', title: '/files', subtitle: '打开右侧项目文件与 Git 变更面板', apply: () => { $('draft').value = ''; rememberInput(); setBrowserDockOpen(true, 'files'); } },
+    { key: '/export', iconName: 'export', title: '/export', subtitle: '导出当前会话为 Markdown', apply: () => { $('draft').value = ''; rememberInput(); exportCurrentSessionMarkdown(); } },
+    { key: '/search', iconName: 'search', title: '/search', subtitle: '在当前对话中搜索消息', apply: () => { $('draft').value = ''; rememberInput(); openThreadSearch(); } },
+    { key: '/appearance', iconName: 'type', title: '/appearance', subtitle: '打开阅读外观与排版设置', apply: () => { $('draft').value = ''; rememberInput(); openAppearanceDialog(); } },
+    { key: '/theme', iconName: 'moon', title: '/theme', subtitle: '切换浅色 / 深色主题', apply: () => { $('draft').value = ''; rememberInput(); applyThemePreference(currentResolvedTheme() === 'dark' ? 'light' : 'dark', true); } },
+    { key: '/clear', iconName: 'close', title: '/clear', subtitle: '清空当前草稿', apply: () => { $('draft').value = ''; rememberInput(); } },
+  ];
+}
+function tryExecuteSlashInput(raw: string): boolean {
+  const match = getSlashCommands().find(c => c.key === raw.toLowerCase());
+  if (!match) return false;
+  hideComposerPopup();
+  match.apply();
+  return true;
+}
+function renderComposerPopup() {
+  const pop = $('composer-popup');
+  if (!pop) return;
+  if (!composerSuggestions.length) { pop.hidden = true; return; }
+  composerPopupIdx = Math.max(0, Math.min(composerSuggestions.length - 1, composerPopupIdx));
+  const frag = document.createDocumentFragment();
+  composerSuggestions.forEach((item, i) => {
+    const btn = element('button', undefined, 'composer-popup-item');
+    btn.type = 'button';
+    btn.setAttribute('role', 'option');
+    btn.dataset.selected = i === composerPopupIdx ? 'true' : 'false';
+    btn.append(icon(item.iconName), element('strong', item.title), element('small', item.subtitle));
+    btn.onmouseenter = () => { composerPopupIdx = i; renderComposerPopup(); };
+    btn.onmousedown = e => { e.preventDefault(); hideComposerPopup(); item.apply(); };
+    frag.append(btn);
+  });
+  pop.replaceChildren(frag);
+  pop.hidden = false;
+}
+function updateComposerPopup() {
+  const d = $('draft');
+  if (!d) return;
+  const val = d.value || '';
+  const caret = d.selectionStart ?? val.length;
+  const beforeCaret = val.slice(0, caret);
+  if (/^\/[a-z]*$/i.test(val)) {
+    const q = val.toLowerCase();
+    composerSuggestions = getSlashCommands().filter(c => c.key.startsWith(q));
+    composerPopupIdx = 0;
+    renderComposerPopup();
+    return;
+  }
+  const mentionMatch = beforeCaret.match(/(?:^|\s)@([^\s@]{1,64})$/);
+  const p = currentInspectableProject();
+  if (mentionMatch && p) {
+    const term = mentionMatch[1]!.toLocaleLowerCase();
+    const cached = workspaceTreeCache.get(p.id);
+    if (!cached && !dockFilesBusy) {
+      void action('workspaceInspect', { workspaceId: p.id, action: 'tree', path: '.', depth: 3 })
+        .then(data => {
+          workspaceTreeCache.set(p.id, { ts: Date.now(), entries: Array.isArray(data?.entries) ? data.entries : [], truncated: Boolean(data?.truncated) });
+          updateComposerPopup();
+        })
+        .catch(() => {});
+    }
+    const files = (cached?.entries || []).filter(e => e.kind === 'file' && e.path.toLocaleLowerCase().includes(term)).slice(0, 10);
+    composerSuggestions = files.map(f => ({
+      key: f.path,
+      iconName: 'file',
+      title: f.name,
+      subtitle: f.path,
+      apply: () => {
+        const replaceStart = caret - mentionMatch[1]!.length - 1;
+        const next = val.slice(0, replaceStart) + `@${f.path} ` + val.slice(caret);
+        d.value = next;
+        const pos = replaceStart + f.path.length + 2;
+        d.focus();
+        d.setSelectionRange?.(pos, pos);
+        rememberInput();
+      },
+    }));
+    composerPopupIdx = 0;
+    renderComposerPopup();
+    return;
+  }
+  hideComposerPopup();
+}
+function handleComposerPopupKey(e: KeyboardEvent): boolean {
+  if (!composerSuggestions.length || $('composer-popup')?.hidden) return false;
+  if (e.key === 'Escape') { e.preventDefault(); hideComposerPopup(); return true; }
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    composerPopupIdx = (composerPopupIdx + (e.key === 'ArrowDown' ? 1 : -1) + composerSuggestions.length) % composerSuggestions.length;
+    renderComposerPopup();
+    return true;
+  }
+  if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    const item = composerSuggestions[composerPopupIdx];
+    hideComposerPopup();
+    item?.apply();
+    return true;
+  }
+  return false;
+}
+
+function initMilestone5Controls() {
+  applyChatAppearance(false);
+  if ($('dock-tab-files')) $('dock-tab-files').onclick = () => setToolDockTab('files');
+  if ($('dock-files-mode-changes')) $('dock-files-mode-changes').onclick = () => { dockFilesMode = 'changes'; closeDockFilePreview(); void loadDockFilesPanel(false); };
+  if ($('dock-files-mode-tree')) $('dock-files-mode-tree').onclick = () => { dockFilesMode = 'tree'; closeDockFilePreview(); void loadDockFilesPanel(false); };
+  if ($('dock-files-refresh')) $('dock-files-refresh').onclick = () => { closeDockFilePreview(); void loadDockFilesPanel(true); };
+  if ($('dock-files-filter')) {
+    $('dock-files-filter').oninput = () => renderDockFilesPanel();
+    $('dock-files-filter').onkeydown = (e: KeyboardEvent) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const p = currentInspectableProject();
+        const q = ($('dock-files-filter').value || '').trim();
+        if (!p || !q) return;
+        void action('workspaceInspect', { workspaceId: p.id, action: 'searchFiles', query: q })
+          .then(res => {
+            const found = (res?.files || []).map((fp: string) => ({ name: fp.split('/').pop() || fp, path: fp, kind: 'file', depth: 1 }));
+            workspaceTreeCache.set(p.id, { ts: Date.now(), entries: found, truncated: false });
+            renderDockFilesPanel();
+          })
+          .catch(err => showRemoteToast('搜索失败：' + message(err)));
+      }
+    };
+  }
+  if ($('dock-preview-cite')) $('dock-preview-cite').onclick = () => citePathIntoDraft(dockPreviewPath);
+  if ($('dock-preview-copy')) $('dock-preview-copy').onclick = () => { if (dockPreviewPath) void writeClipboard(dockPreviewPath).then(ok => { if (ok) showRemoteToast('已复制路径'); }); };
+  if ($('dock-preview-close')) $('dock-preview-close').onclick = () => closeDockFilePreview();
+  if ($('sb-git-btn')) $('sb-git-btn').onclick = () => { dockFilesMode = 'changes'; closeDockFilePreview(); setBrowserDockOpen(true, 'files'); void loadDockFilesPanel(true); };
+
+  if ($('search-thread-btn')) $('search-thread-btn').onclick = () => openThreadSearch();
+  if ($('export-session-btn')) $('export-session-btn').onclick = () => exportCurrentSessionMarkdown();
+  if ($('appearance-btn')) $('appearance-btn').onclick = () => openAppearanceDialog();
+  if ($('appearance-menu')) $('appearance-menu').onclick = () => { $('account-dialog').close(); openAppearanceDialog(); };
+
+  if ($('thread-search-input')) {
+    $('thread-search-input').oninput = () => runThreadSearch();
+    $('thread-search-input').onkeydown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { e.preventDefault(); closeThreadSearch(); }
+      else if (e.key === 'Enter') { e.preventDefault(); focusThreadSearchHit(threadSearchIndex + (e.shiftKey ? -1 : 1)); }
+    };
+  }
+  if ($('thread-search-prev')) $('thread-search-prev').onclick = () => focusThreadSearchHit(threadSearchIndex - 1);
+  if ($('thread-search-next')) $('thread-search-next').onclick = () => focusThreadSearchHit(threadSearchIndex + 1);
+  if ($('thread-search-close')) $('thread-search-close').onclick = () => closeThreadSearch();
+
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#ap-theme-group [data-ap-theme]')) {
+    b.onclick = () => { applyThemePreference((b.dataset.apTheme || 'system') as any, true); applyChatAppearance(false); };
+  }
+  if ($('ap-font-dec')) $('ap-font-dec').onclick = () => adjustChatFontSize(-1);
+  if ($('ap-font-reset')) $('ap-font-reset').onclick = () => resetChatFontSize();
+  if ($('ap-font-inc')) $('ap-font-inc').onclick = () => adjustChatFontSize(1);
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#ap-code-group [data-ap-code]')) {
+    b.onclick = () => { chatAppearance.codeSize = Number(b.dataset.apCode) || 12.5; applyChatAppearance(true); };
+  }
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#ap-lh-group [data-ap-lh]')) {
+    b.onclick = () => { chatAppearance.lineHeight = b.dataset.apLh || '1.62'; applyChatAppearance(true); };
+  }
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#ap-width-group [data-ap-width]')) {
+    b.onclick = () => { chatAppearance.threadWidth = b.dataset.apWidth || '744px'; applyChatAppearance(true); };
+  }
+  $('draft')?.addEventListener('blur', () => setTimeout(hideComposerPopup, 140));
+}
+initMilestone5Controls();
 hydrateShortcutChips();
 initRailResizer();
 loginView(undefined, Boolean(native)); void refresh(true);

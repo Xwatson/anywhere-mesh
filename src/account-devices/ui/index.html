@@ -182,6 +182,9 @@
       <div class="crumb"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-folder"></use></svg><span id="crumb-project">工作区</span><i aria-hidden="true">/</i><span id="session-title">新对话</span></div>
       <div id="session-actions" class="session-actions" hidden>
         <button id="rename-session" class="icon-button" type="button" title="重命名会话" aria-label="重命名会话"><svg class="icon" aria-hidden="true"><use href="#i-edit"></use></svg></button>
+        <button id="search-thread-btn" class="icon-button" type="button" title="会话内搜索" aria-label="会话内搜索"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg></button>
+        <button id="export-session-btn" class="icon-button" type="button" title="导出对话为 Markdown" aria-label="导出对话为 Markdown"><svg class="icon" aria-hidden="true"><use href="#i-export"></use></svg></button>
+        <button id="appearance-btn" class="icon-button" type="button" title="阅读外观与排版设置" aria-label="阅读外观与排版设置"><svg class="icon" aria-hidden="true"><use href="#i-type"></use></svg></button>
         <button id="delete-session" class="icon-button" type="button" title="删除会话" aria-label="删除会话"><svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg></button>
       </div>
       <div class="topbar-right">
@@ -193,11 +196,19 @@
         </button>
         <button id="device-status" class="presence-chip" aria-haspopup="dialog"><i id="status-dot" class="dot"></i><span id="target">本机</span><span id="presence">连接中</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-down"></use></svg></button>
         <button id="topbar-attention-btn" class="icon-button topbar-dock-btn attention-bell-btn" type="button" aria-haspopup="dialog" aria-expanded="false" title="活动收件箱" aria-label="活动收件箱"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-bell"></use></svg><i id="topbar-attention-dot" class="attention-dot" hidden></i></button>
-        <button id="tool-dock-toggle" class="icon-button topbar-dock-btn" type="button" aria-pressed="false" title="打开右侧工具面板（浏览器 / 插件 / 记忆）" aria-label="打开右侧工具面板"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-panel-right"></use></svg></button>
+        <button id="tool-dock-toggle" class="icon-button topbar-dock-btn" type="button" aria-pressed="false" title="打开右侧工具面板（文件与变更 / 浏览器 / 插件 / 记忆）" aria-label="打开右侧工具面板"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-panel-right"></use></svg></button>
       </div>
     </header>
     <div class="workspace-stage">
       <div class="workspace-main">
+    <div id="thread-search-bar" class="thread-search-bar" role="search" aria-label="会话内搜索" hidden>
+      <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-search"></use></svg>
+      <input id="thread-search-input" type="search" autocomplete="off" spellcheck="false" placeholder="在当前对话中搜索…" aria-label="在当前对话中搜索">
+      <span id="thread-search-count" class="thread-search-count">0 / 0</span>
+      <button id="thread-search-prev" class="icon-button" type="button" title="上一处 (Shift+Enter)" aria-label="上一处"><svg class="icon" aria-hidden="true"><use href="#i-chevron-up"></use></svg></button>
+      <button id="thread-search-next" class="icon-button" type="button" title="下一处 (Enter)" aria-label="下一处"><svg class="icon" aria-hidden="true"><use href="#i-down"></use></svg></button>
+      <button id="thread-search-close" class="icon-button" type="button" title="关闭搜索 (Esc)" aria-label="关闭搜索"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+    </div>
     <div id="pwa-install-bar" class="pwa-banner" role="region" aria-label="安装应用" hidden>
       <span class="brand-mark pwa-banner-mark" aria-hidden="true"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-brand"></use></svg></span>
       <div class="pwa-banner-copy">
@@ -253,6 +264,7 @@
           <h1 id="welcome-title">从哪里开始？</h1>
         </div>
         <form id="compose" aria-label="消息输入">
+          <div id="composer-popup" class="composer-popup" role="listbox" aria-label="快捷指令或文件补全" hidden></div>
           <div id="queued-messages" class="queue-strip" hidden></div>
           <div id="pending-attachments" class="att-strip" hidden></div>
           <label class="sr-only" for="draft" id="recipient">发给 AI</label>
@@ -339,6 +351,11 @@
       <aside id="browser-dock" class="browser-dock" aria-label="右侧工具面板" hidden>
         <div class="dock-tabs-bar" role="tablist" aria-label="右侧工具分类">
           <div class="dock-tabs">
+            <button id="dock-tab-files" class="dock-tab" type="button" role="tab" aria-selected="false">
+              <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-diff"></use></svg>
+              <span>文件</span>
+              <span id="dock-files-badge" class="dock-tab-badge" hidden>0</span>
+            </button>
             <button id="dock-tab-browser" class="dock-tab active" type="button" role="tab" aria-selected="true" hidden>
               <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-globe"></use></svg>
               <span>浏览器</span>
@@ -355,6 +372,36 @@
           </div>
           <button id="browser-dock-close" class="icon-button browser-dock-btn" type="button" title="收起右侧工具面板" aria-label="收起右侧工具面板"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>
         </div>
+
+        <section id="dock-panel-files" class="dock-panel dock-panel-files" role="tabpanel" aria-labelledby="dock-tab-files" hidden>
+          <div class="dock-files-head">
+            <div class="dock-subtabs" role="tablist" aria-label="项目检视模式">
+              <button id="dock-files-mode-changes" class="dock-subtab active" type="button" role="tab" aria-selected="true"><svg class="icon" aria-hidden="true"><use href="#i-git-branch"></use></svg><span>变更</span><span id="dock-changes-count" class="filter-count" hidden>0</span></button>
+              <button id="dock-files-mode-tree" class="dock-subtab" type="button" role="tab" aria-selected="false"><svg class="icon" aria-hidden="true"><use href="#i-folder-open"></use></svg><span>文件树</span></button>
+            </div>
+            <div class="dock-section-actions">
+              <span id="dock-git-branch-chip" class="dock-branch-chip" hidden></span>
+              <button id="dock-files-refresh" class="icon-button browser-dock-btn" type="button" title="刷新文件与变更" aria-label="刷新文件与变更"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg></button>
+            </div>
+          </div>
+          <div id="dock-files-search-row" class="dock-files-search" hidden>
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-search"></use></svg>
+            <input id="dock-files-filter" type="search" autocomplete="off" spellcheck="false" placeholder="筛选文件，按 Enter 全项目搜索…" aria-label="筛选或搜索项目文件">
+          </div>
+          <div id="dock-files-status" class="dock-files-status" hidden></div>
+          <div id="dock-files-list" class="dock-files-list"></div>
+          <div id="dock-file-preview" class="dock-file-preview" hidden>
+            <div class="dock-preview-head">
+              <code id="dock-preview-path" class="dock-preview-path"></code>
+              <div class="dock-preview-actions">
+                <button id="dock-preview-cite" class="secondary dock-mini-btn" type="button" title="插入文件路径引用到输入框">引用</button>
+                <button id="dock-preview-copy" class="icon-button browser-dock-btn" type="button" title="复制路径" aria-label="复制路径"><svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg></button>
+                <button id="dock-preview-close" class="icon-button browser-dock-btn" type="button" title="返回列表" aria-label="返回列表"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+              </div>
+            </div>
+            <div id="dock-preview-body" class="dock-preview-body"></div>
+          </div>
+        </section>
 
         <section id="dock-panel-browser" class="dock-panel dock-panel-browser" role="tabpanel" aria-labelledby="dock-tab-browser">
           <div class="browser-dock-bar">
@@ -478,6 +525,51 @@
   <div class="dialog-head"><h2 id="shortcuts-heading" class="dialog-title-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-keyboard"></use></svg><span>快捷键速查</span></h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
   <div id="shortcuts-body" class="dialog-body shortcuts-body"></div>
 </dialog>
+<dialog id="appearance-dialog" class="appearance-dialog" aria-labelledby="appearance-heading">
+  <div class="dialog-head"><h2 id="appearance-heading" class="dialog-title-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-type"></use></svg><span>阅读外观与排版</span></h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
+  <div class="dialog-body appearance-body">
+    <div class="appearance-row">
+      <div class="appearance-label"><strong>外观主题</strong><small>界面与代码画布的明暗配色</small></div>
+      <div class="seg-group" id="ap-theme-group" role="radiogroup" aria-label="外观主题">
+        <button type="button" class="seg-btn" data-ap-theme="system">跟随系统</button>
+        <button type="button" class="seg-btn" data-ap-theme="light">浅色</button>
+        <button type="button" class="seg-btn" data-ap-theme="dark">深色</button>
+      </div>
+    </div>
+    <div class="appearance-row">
+      <div class="appearance-label"><strong>正文字号</strong><small id="ap-font-size-val">14px（仅缩放对话内容）</small></div>
+      <div class="seg-group" role="group" aria-label="正文字号">
+        <button type="button" class="seg-btn" id="ap-font-dec">A-</button>
+        <button type="button" class="seg-btn" id="ap-font-reset">默认</button>
+        <button type="button" class="seg-btn" id="ap-font-inc">A+</button>
+      </div>
+    </div>
+    <div class="appearance-row">
+      <div class="appearance-label"><strong>代码字号</strong><small id="ap-code-size-val">12.5px</small></div>
+      <div class="seg-group" id="ap-code-group" role="radiogroup" aria-label="代码字号">
+        <button type="button" class="seg-btn" data-ap-code="11.5">小</button>
+        <button type="button" class="seg-btn" data-ap-code="12.5">标准</button>
+        <button type="button" class="seg-btn" data-ap-code="14">大</button>
+      </div>
+    </div>
+    <div class="appearance-row">
+      <div class="appearance-label"><strong>正文行距</strong><small>消息正文与列表的阅读呼吸感</small></div>
+      <div class="seg-group" id="ap-lh-group" role="radiogroup" aria-label="正文行距">
+        <button type="button" class="seg-btn" data-ap-lh="1.48">紧凑</button>
+        <button type="button" class="seg-btn" data-ap-lh="1.62">标准</button>
+        <button type="button" class="seg-btn" data-ap-lh="1.8">宽松</button>
+      </div>
+    </div>
+    <div class="appearance-row">
+      <div class="appearance-label"><strong>对话阅读宽度</strong><small>长代码与表格可切为宽屏</small></div>
+      <div class="seg-group" id="ap-width-group" role="radiogroup" aria-label="对话阅读宽度">
+        <button type="button" class="seg-btn" data-ap-width="744px">专注</button>
+        <button type="button" class="seg-btn" data-ap-width="960px">宽屏</button>
+        <button type="button" class="seg-btn" data-ap-width="100%">铺满</button>
+      </div>
+    </div>
+  </div>
+</dialog>
 <dialog id="devices-dialog" aria-labelledby="devices-heading">
   <div class="dialog-head"><h2 id="devices-heading" class="dialog-title-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-devices"></use></svg><span>我的设备</span></h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
   <p id="devices-session-note" class="devices-session-note" hidden></p>
@@ -492,6 +584,7 @@
   <button class="menu-row" id="plugins-menu" aria-haspopup="dialog" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-plug"></use></svg><span>插件管理 (MCP)</span><span id="account-plugins-badge" class="menu-badge">未开启</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="global-memory-menu" aria-haspopup="dialog"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-spark"></use></svg><span>全局偏好记忆</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="default-model-menu" aria-haspopup="dialog" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-sliders"></use></svg><span>新会话默认模型</span><span id="account-default-model-badge" class="menu-badge">沿用上次</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
+  <button class="menu-row" id="appearance-menu" aria-haspopup="dialog"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-type"></use></svg><span>阅读外观与排版</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="shortcuts-menu" aria-haspopup="dialog"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-keyboard"></use></svg><span>快捷键速查</span><kbd class="menu-kbd" data-shortcut="Mod+/" aria-hidden="true">Ctrl /</kbd></button>
   <button class="menu-row" id="change-password" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg><span>更改密码</span><svg class="icon" aria-hidden="true"><use href="#i-right"></use></svg></button>
   <button class="menu-row" id="admin-nav" hidden><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-sliders"></use></svg><span>系统管理</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
