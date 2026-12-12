@@ -1,6 +1,6 @@
 {
   "name": "anywhere-mesh",
-  "version": "0.9.3",
+  "version": "0.10.0",
   "description": "Telra — One AI workspace across every machine you own. Control local codebases and tools across all your devices over an encrypted mesh.",
   "private": true,
   "type": "module",
