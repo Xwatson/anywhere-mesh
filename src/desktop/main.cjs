@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, protocol, session, net, screen, clipboard, dialog, Menu, nativeTheme, powerMonitor, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, session, net, screen, clipboard, dialog, Menu, nativeTheme, powerMonitor, shell, Notification } = require('electron');
 const { spawn } = require('node:child_process');
 const { accessSync, realpathSync, mkdirSync, existsSync, copyFileSync, readFileSync, writeFileSync, statSync, constants } = require('node:fs');
 const { homedir } = require('node:os');
@@ -55,6 +55,40 @@ function readInstalledVersion(dir) {
     if (typeof raw?.version === 'string' && raw.version.trim()) return raw.version.trim();
   } catch {}
   return app.getVersion();
+}
+
+function loadWindowBounds(statePath, displays, primaryWorkArea) {
+  const fallback = {
+    width: Math.min(primaryWorkArea.width, 1320),
+    height: Math.min(primaryWorkArea.height, 900),
+    maximized: false,
+  };
+  try {
+    if (!existsSync(statePath)) return fallback;
+    const raw = JSON.parse(readFileSync(statePath, 'utf8'));
+    const width = Math.max(900, Math.min(primaryWorkArea.width * 2, Math.round(Number(raw?.width) || 0)));
+    const height = Math.max(680, Math.min(primaryWorkArea.height * 2, Math.round(Number(raw?.height) || 0)));
+    const x = typeof raw?.x === 'number' && Number.isFinite(raw.x) ? Math.round(raw.x) : null;
+    const y = typeof raw?.y === 'number' && Number.isFinite(raw.y) ? Math.round(raw.y) : null;
+    const maximized = Boolean(raw?.maximized);
+    if (x === null || y === null) return { width, height, maximized };
+    const visibleOnAnyDisplay = (displays || []).some((d) => {
+      const wa = d?.workArea;
+      if (!wa) return false;
+      const overlapW = Math.min(x + width, wa.x + wa.width) - Math.max(x, wa.x);
+      const overlapH = Math.min(y + height, wa.y + wa.height) - Math.max(y, wa.y);
+      return overlapW >= 120 && overlapH >= 80;
+    });
+    return visibleOnAnyDisplay ? { x, y, width, height, maximized } : { width: Math.min(width, primaryWorkArea.width), height: Math.min(height, primaryWorkArea.height), maximized };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveWindowBounds(statePath, data) {
+  try {
+    writeFileSync(statePath, JSON.stringify(data) + '\n', { mode: 0o600 });
+  } catch {}
 }
 
 const LOCAL_FILE_MIME = {
@@ -345,6 +379,9 @@ if (single) app.whenReady().then(async () => {
   });
   child.on('error', e => console.error('Desktop backend:', e.message));
   const area = screen.getPrimaryDisplay().workAreaSize;
+  const windowStatePath = resolve(profile, 'window-state.json');
+  const initialBounds = loadWindowBounds(windowStatePath, screen.getAllDisplays(), area);
+  const installedAppVersion = readInstalledVersion(packageRootDir);
   const iconCandidates = installedWindows
     ? [resolve(process.resourcesPath, 'Telra.ico'), resolve(appDir, 'ui/icon-512.png'), resolve(process.resourcesPath, 'AnywhereMesh.ico')]
     : installedLinux
@@ -352,7 +389,10 @@ if (single) app.whenReady().then(async () => {
       : [resolve(appDir, 'ui/icon-512.png')];
   const iconPath = iconCandidates.find(p => existsSync(p)) ?? null;
   const framelessWindow = Boolean(standaloneDevice || deviceSlot);
-  win = new BrowserWindow({ width: Math.min(area.width, 1280), height: Math.min(area.height, 900), minWidth: 900, minHeight: 680,
+  win = new BrowserWindow({
+    width: initialBounds.width, height: initialBounds.height,
+    ...(typeof initialBounds.x === 'number' && typeof initialBounds.y === 'number' ? { x: initialBounds.x, y: initialBounds.y } : {}),
+    minWidth: 900, minHeight: 680,
     show: false, backgroundColor: framelessWindow ? (nativeTheme.shouldUseDarkColors ? '#0e1013' : '#f4f5f7') : '#09090b',
     title: 'Telra', autoHideMenuBar: true,
     ...(framelessWindow ? { frame: false, ...(process.platform === 'darwin' ? { titleBarStyle: 'hidden' } : {}) } : {}),
@@ -366,18 +406,40 @@ if (single) app.whenReady().then(async () => {
   const windowStateSnapshot = () => ({
     maximized: Boolean(win && !win.isDestroyed() && win.isMaximized()),
     fullscreen: Boolean(win && !win.isDestroyed() && win.isFullScreen()),
+    focused: Boolean(win && !win.isDestroyed() && win.isFocused()),
     platform: process.platform,
     frameless: framelessWindow,
+    appVersion: installedAppVersion,
   });
   const emitWindowState = () => {
     if (win && !win.isDestroyed()) {
       win.webContents.send('desktop:event', { type: 'window_state', payload: windowStateSnapshot() });
     }
   };
-  win.on('maximize', emitWindowState);
-  win.on('unmaximize', emitWindowState);
+  let persistBoundsTimer = null;
+  const persistWindowBoundsNow = () => {
+    if (persistBoundsTimer) { clearTimeout(persistBoundsTimer); persistBoundsTimer = null; }
+    if (!win || win.isDestroyed()) return;
+    try {
+      const maximized = win.isMaximized();
+      const b = maximized && typeof win.getNormalBounds === 'function' ? win.getNormalBounds() : win.getBounds();
+      saveWindowBounds(windowStatePath, { x: b.x, y: b.y, width: b.width, height: b.height, maximized });
+    } catch {}
+  };
+  const schedulePersistWindowBounds = () => {
+    if (persistBoundsTimer) clearTimeout(persistBoundsTimer);
+    persistBoundsTimer = setTimeout(persistWindowBoundsNow, 300);
+    persistBoundsTimer.unref?.();
+  };
+  win.on('resize', schedulePersistWindowBounds);
+  win.on('move', schedulePersistWindowBounds);
+  win.on('maximize', () => { emitWindowState(); schedulePersistWindowBounds(); });
+  win.on('unmaximize', () => { emitWindowState(); schedulePersistWindowBounds(); });
   win.on('enter-full-screen', emitWindowState);
   win.on('leave-full-screen', emitWindowState);
+  win.on('focus', emitWindowState);
+  win.on('blur', emitWindowState);
+  win.on('close', persistWindowBoundsNow);
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (parseSafeExternalUrl(url)) {
       void safeOpenExternal(url).catch(() => {});
@@ -430,6 +492,32 @@ if (single) app.whenReady().then(async () => {
       const snap = windowStateSnapshot();
       emitWindowState();
       return snap;
+    }
+    if (method === 'notifyDesktop') {
+      if (!Notification || typeof Notification.isSupported !== 'function' || !Notification.isSupported()) {
+        return { shown: false, supported: false };
+      }
+      try {
+        const note = new Notification({
+          title: params.title.trim(),
+          body: params.body,
+          silent: Boolean(params.silent),
+          ...(iconPath && existsSync(iconPath) ? { icon: iconPath } : {}),
+        });
+        note.on('click', () => {
+          if (!win || win.isDestroyed()) return;
+          if (win.isMinimized()) win.restore();
+          win.show();
+          win.focus();
+          if (params.sessionId) {
+            win.webContents.send('desktop:event', { type: 'focus_session', payload: { sessionId: params.sessionId } });
+          }
+        });
+        note.show();
+        return { shown: true, supported: true };
+      } catch {
+        return { shown: false, supported: true };
+      }
     }
     if (method === 'browserDockSync') return builtinBrowser ? builtinBrowser.syncDock(params) : { connected: false, docked: false };
     if (method === 'browserDockNavigate') {
@@ -497,6 +585,7 @@ if (single) app.whenReady().then(async () => {
   win.once('ready-to-show', () => {
     windowLoaded = true;
     maybeMarkHealthy();
+    if (initialBounds.maximized && win && !win.isDestroyed()) win.maximize();
     win.show();
   });
   win.on('focus', () => updater?.onWindowFocus());

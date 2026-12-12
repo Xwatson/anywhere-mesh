@@ -31,6 +31,7 @@ const routes = {
   browserStatus: [], browserUpdateSettings: [], browserShowBuiltin: [], browserHideBuiltin: [], browserResetBuiltin: [],
   browserDockSync: [], browserDockNavigate: ['action'],
   windowControl: ['action'],
+  notifyDesktop: ['title','body'],
   pluginsStatus: [], pluginsSave: ['plugin'], pluginsImportJson: ['json'], pluginsInstallPreset: ['presetId'],
   pluginsSetEnabled: ['pluginId', 'enabled'], pluginsTest: ['pluginId'], pluginsSetToolEnabled: ['pluginId', 'toolName', 'enabled'],
   pluginsDelete: ['pluginId'], pluginsDisableAll: [], pluginsLogs: ['pluginId'], pluginsSearchRegistry: [],
@@ -54,6 +55,7 @@ const optional = {
   browserDockSync: ['open','covered','bounds'],
   browserDockNavigate: ['url','tabId'],
   workspaceInspect: ['path','query','depth','offset','length','staged'],
+  notifyDesktop: ['sessionId','silent'],
   pluginsSearchRegistry: ['query'],
 };
 const AGENTS = new Set(['codex','antigravity','claude']);
@@ -187,6 +189,11 @@ function validate(method, p = {}) {
     if (!['minimize', 'maximize', 'unmaximize', 'toggleMaximize', 'close', 'getState'].includes(p.action)) {
       throw Error('INVALID_FIELDS');
     }
+  }
+  if (method === 'notifyDesktop') {
+    if (typeof p.title !== 'string' || !p.title.trim() || p.title.length > 140) throw Error('INVALID_FIELDS');
+    if (typeof p.body !== 'string' || p.body.length > 360) throw Error('INVALID_FIELDS');
+    if ('silent' in p && typeof p.silent !== 'boolean') throw Error('INVALID_FIELDS');
   }
   if (method === 'openExternal') {
     if (typeof p.url !== 'string' || !p.url.trim() || p.url.length > 4096 || /[\0-\x1f\x7f]/.test(p.url)) throw Error('INVALID_URL');
