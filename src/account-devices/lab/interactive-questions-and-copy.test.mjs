@@ -13,11 +13,11 @@ import {
   normalizeQuestions,
   normalizeSubmittedAnswers,
   stripAgyQuestionFallback,
-} from '../../session-host/questions.mjs';
+} from '../../session-host/questions.ts';
 import { grantFor } from '../../execution/grants.ts';
-import { SessionHost } from '../../session-host/runtime.mjs';
-import { CodexTurns } from '../../session-host/codex-turns.mjs';
-import { AntigravityTurns } from '../../session-host/antigravity-turns.mjs';
+import { SessionHost } from '../../session-host/runtime.ts';
+import { CodexTurns } from '../../session-host/codex-turns.ts';
+import { AntigravityTurns } from '../../session-host/antigravity-turns.ts';
 import { extractLegacyQuestionPrompt, renderThread } from '../ui/thread.js';
 
 const require = createRequire(import.meta.url);
@@ -112,7 +112,7 @@ function makeFakeHost(dir, wsId) {
     accountId: '1',
     requireDeviceBinding: true,
     workspaces: [{ id: wsId, label: 'demo', brokerDir: dir, grant }],
-    launchLimiterOptions: { minGapMs: 0 },
+    launchLimiterOptions: { minDelayMs: 0, maxDelayMs: 0 },
   });
   host.broker = async (_w, method) => {
     if (method === 'workspace') {

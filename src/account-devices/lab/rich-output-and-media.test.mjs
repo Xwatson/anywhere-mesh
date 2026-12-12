@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { renderThread, renderLive } from '../ui/thread.js';
 import { buildLineDiff, parsePatchSections, renderMathNode, renderMermaidToSvg, svgToDataUrl } from '../ui/rich-render.js';
-import { SessionHost } from '../../session-host/runtime.mjs';
+import { SessionHost } from '../../session-host/runtime.ts';
 import { linuxWorkspace } from '../linux-workspace.mjs';
 
 const require = createRequire(import.meta.url);

@@ -1,24 +1,64 @@
 import { randomInt } from 'node:crypto';
 
+export interface LaunchLimiterOptions {
+  minDelayMs?: number;
+  maxDelayMs?: number;
+  now?: () => number;
+  sampleDelay?: () => number;
+}
+
+export interface QueueUpdateInfo {
+  queued: boolean;
+  engine: string;
+  position: number;
+  remainingMs: number;
+  delayMs: number;
+}
+
+interface QueueEntry {
+  turnId: string;
+  engine: string;
+  gapAfterMs: number;
+  position: number;
+  startAt: number;
+  delayMs: number;
+  onUpdate?: (info: QueueUpdateInfo) => void;
+  resolve: (allowed: boolean) => void;
+  promise: Promise<boolean>;
+}
+
+interface EngineLane {
+  engine: string;
+  cooldownUntil: number;
+  queue: QueueEntry[];
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
 export class TurnLaunchLimiter {
-  constructor({ minDelayMs = 5000, maxDelayMs = 10000, now = () => Date.now(), sampleDelay } = {}) {
+  minDelayMs: number;
+  maxDelayMs: number;
+  now: () => number;
+  sampleDelay: () => number;
+  lanes: Map<string, EngineLane>;
+  byTurn: Map<string, QueueEntry>;
+  closed: boolean;
+
+  constructor({ minDelayMs = 5000, maxDelayMs = 10000, now = () => Date.now(), sampleDelay }: LaunchLimiterOptions = {}) {
     if (!Number.isFinite(minDelayMs) || !Number.isFinite(maxDelayMs) || minDelayMs < 0 || maxDelayMs < minDelayMs) {
       throw Error('INVALID_LIMITER_CONFIG');
     }
     this.minDelayMs = Math.round(minDelayMs);
     this.maxDelayMs = Math.round(maxDelayMs);
     this.now = now;
-    this.sampleDelay = sampleDelay ?? (() => (
-      this.minDelayMs === this.maxDelayMs
-        ? this.minDelayMs
-        : randomInt(this.minDelayMs, this.maxDelayMs + 1)
-    ));
+    this.sampleDelay =
+      sampleDelay ??
+      (() => (this.minDelayMs === this.maxDelayMs ? this.minDelayMs : randomInt(this.minDelayMs, this.maxDelayMs + 1)));
     this.lanes = new Map();
     this.byTurn = new Map();
     this.closed = false;
   }
 
-  lane(engine) {
+  lane(engine: string): EngineLane {
     let l = this.lanes.get(engine);
     if (!l) {
       l = { engine, cooldownUntil: 0, queue: [], timer: null };
@@ -27,7 +67,11 @@ export class TurnLaunchLimiter {
     return l;
   }
 
-  enqueue(engine, turnId, { onUpdate } = {}) {
+  enqueue(
+    engine: string,
+    turnId: string,
+    { onUpdate }: { onUpdate?: (info: QueueUpdateInfo) => void } = {},
+  ): { queued: boolean; position: number; remainingMs: number; delayMs: number; wait: Promise<boolean> } {
     if (this.closed) {
       return { queued: false, position: 0, remainingMs: 0, delayMs: 0, wait: Promise.resolve(false) };
     }
@@ -45,8 +89,8 @@ export class TurnLaunchLimiter {
       l.cooldownUntil = now + this.sampleDelay();
       return { queued: false, position: 0, remainingMs: 0, delayMs: 0, wait: Promise.resolve(true) };
     }
-    const { promise, resolve } = Promise.withResolvers();
-    const entry = {
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const entry: QueueEntry = {
       turnId,
       engine,
       gapAfterMs: this.sampleDelay(),
@@ -66,7 +110,7 @@ export class TurnLaunchLimiter {
     return { queued: true, position: entry.position, remainingMs, delayMs: entry.delayMs, wait: promise };
   }
 
-  status(turnId) {
+  status(turnId: string) {
     const entry = this.byTurn.get(turnId);
     if (!entry) return null;
     return {
@@ -79,11 +123,11 @@ export class TurnLaunchLimiter {
     };
   }
 
-  isQueued(turnId) {
+  isQueued(turnId: string): boolean {
     return this.byTurn.has(turnId);
   }
 
-  cancel(turnId) {
+  cancel(turnId: string): boolean {
     const entry = this.byTurn.get(turnId);
     if (!entry) return false;
     this.byTurn.delete(turnId);
@@ -98,11 +142,11 @@ export class TurnLaunchLimiter {
     return true;
   }
 
-  #recompute(l, notify) {
+  #recompute(l: EngineLane, notify: boolean): void {
     const now = this.now();
     let cursor = Math.max(now, l.cooldownUntil);
     for (let i = 0; i < l.queue.length; i++) {
-      const item = l.queue[i];
+      const item = l.queue[i]!;
       const prevStart = item.startAt;
       const prevPos = item.position;
       item.position = i + 1;
@@ -124,13 +168,13 @@ export class TurnLaunchLimiter {
     }
   }
 
-  #armTimer(l) {
+  #armTimer(l: EngineLane): void {
     if (l.timer) {
       clearTimeout(l.timer);
       l.timer = null;
     }
     if (this.closed || !l.queue.length) return;
-    const head = l.queue[0];
+    const head = l.queue[0]!;
     const waitMs = Math.max(0, head.startAt - this.now());
     l.timer = setTimeout(() => {
       l.timer = null;
@@ -139,10 +183,10 @@ export class TurnLaunchLimiter {
     l.timer.unref?.();
   }
 
-  #drainReady(l) {
+  #drainReady(l: EngineLane): void {
     if (this.closed || !l.queue.length) return;
     const now = this.now();
-    const head = l.queue[0];
+    const head = l.queue[0]!;
     if (now < head.startAt) {
       this.#armTimer(l);
       return;
@@ -155,7 +199,7 @@ export class TurnLaunchLimiter {
     head.resolve(true);
   }
 
-  close() {
+  close(): void {
     this.closed = true;
     for (const l of this.lanes.values()) {
       if (l.timer) {
@@ -163,7 +207,7 @@ export class TurnLaunchLimiter {
         l.timer = null;
       }
       while (l.queue.length) {
-        const item = l.queue.shift();
+        const item = l.queue.shift()!;
         this.byTurn.delete(item.turnId);
         item.resolve(false);
       }

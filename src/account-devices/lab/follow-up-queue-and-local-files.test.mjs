@@ -10,9 +10,9 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { grantFor } from '../../execution/grants.ts';
-import { SessionHost } from '../../session-host/runtime.mjs';
-import { AntigravityTurns } from '../../session-host/antigravity-turns.mjs';
-import { CodexTurns } from '../../session-host/codex-turns.mjs';
+import { SessionHost } from '../../session-host/runtime.ts';
+import { AntigravityTurns } from '../../session-host/antigravity-turns.ts';
+import { CodexTurns } from '../../session-host/codex-turns.ts';
 import { uploadBinary } from '../client.mjs';
 import { renderThread } from '../ui/thread.js';
 
@@ -340,8 +340,8 @@ test('AntigravityTurns and CodexTurns reuse preloadedRemote without duplicate br
   assert.equal(brokerCalls, 0, 'CodexTurns.workspaceTools must reuse preloadedRemote');
   assert.ok(codexTools.some(t => t.name === 'workspace_read_files'));
 
-  const agySrc = readFileSync(new URL('../../session-host/antigravity-turns.mjs', import.meta.url), 'utf8');
-  const codexSrc = readFileSync(new URL('../../session-host/codex-turns.mjs', import.meta.url), 'utf8');
+  const agySrc = readFileSync(new URL('../../session-host/engines/acp/acp-turns.ts', import.meta.url), 'utf8');
+  const codexSrc = readFileSync(new URL('../../session-host/engines/codex/codex-turns.ts', import.meta.url), 'utf8');
   for (const src of [agySrc, codexSrc]) {
     assert.match(src, /Local file references/);
     assert.match(src, /workspace_read_files/);

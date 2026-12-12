@@ -61,10 +61,12 @@ def read_quota():
         [AGY, "--print", "/usage", "--output-format", "json"],
         [AGY, "-p", "/usage", "--output-format", "json"],
     ]
+    env = dict(os.environ)
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     last_err = ""
     for cmd in cmds:
         try:
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, env=env)
         except FileNotFoundError:
             raise RuntimeError("AGY_NOT_FOUND")
         except subprocess.TimeoutExpired:
@@ -77,6 +79,7 @@ def read_quota():
 
 
 def main():
+    os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     req = peek_quota_request()
     if req is not None:
         req_id = req.get("id", 1)

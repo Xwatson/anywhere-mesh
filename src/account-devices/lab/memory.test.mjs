@@ -7,16 +7,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { SessionStore } from '../../session-host/store.mjs';
+import { SessionStore } from '../../session-host/store.ts';
 import {
   MEMORY_LIMITS,
   PROJECT_DOC_CANDIDATES,
   buildMemoryInstructions,
   executeMemoryTool,
   extractProjectDocsFromReadResult,
-} from '../../session-host/memory.mjs';
-import { CodexTurns } from '../../session-host/codex-turns.mjs';
-import { AntigravityTurns } from '../../session-host/antigravity-turns.mjs';
+} from '../../session-host/memory.ts';
+import { CodexTurns } from '../../session-host/codex-turns.ts';
+import { AntigravityTurns } from '../../session-host/antigravity-turns.ts';
 import { grantFor } from '../../execution/grants.ts';
 import { hash } from '../../execution/protocol.ts';
 import { WorkspaceExecutor } from '../../workspace/executor.ts';

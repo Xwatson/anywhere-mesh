@@ -9,9 +9,9 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { hash } from '../../execution/protocol.ts';
 import { grantFor } from '../../execution/grants.ts';
-import { SessionStore } from '../../session-host/store.mjs';
-import { CodexTurns } from '../../session-host/codex-turns.mjs';
-import { AntigravityTurns } from '../../session-host/antigravity-turns.mjs';
+import { SessionStore } from '../../session-host/store.ts';
+import { CodexTurns } from '../../session-host/codex-turns.ts';
+import { AntigravityTurns } from '../../session-host/antigravity-turns.ts';
 import {
   DEFAULT_TOOL_BUDGET,
   TurnToolGuard,
@@ -22,7 +22,7 @@ import {
   isMutationTool,
   resolveToolBudget,
   summarizeCallArgs,
-} from '../../session-host/tool-budget.mjs';
+} from '../../session-host/tool-budget.ts';
 import { isRenderableEvent } from '../ui/session-cache.js';
 
 function httpPostUnix(socketPath, token, payload) {

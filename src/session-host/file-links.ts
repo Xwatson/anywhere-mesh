@@ -1,9 +1,10 @@
 const DEFAULT_PLACEHOLDER_ROOTS = [
   '/var/lib/anywhere-wan-agy',
   '/var/lib/anywhere-wan-codex',
+  '/var/lib/anywhere-wan-claude',
 ];
 
-function normalizeRoot(root) {
+function normalizeRoot(root: unknown): string {
   if (typeof root !== 'string') return '';
   let s = root.trim().replace(/\\/g, '/');
   if (!s) return '';
@@ -13,9 +14,9 @@ function normalizeRoot(root) {
   return s;
 }
 
-function collectRoots(cwd) {
-  const seen = new Set();
-  const list = [];
+function collectRoots(cwd: unknown): string[] {
+  const seen = new Set<string>();
+  const list: string[] = [];
   for (const raw of [...DEFAULT_PLACEHOLDER_ROOTS, cwd]) {
     const norm = normalizeRoot(raw);
     if (!norm) continue;
@@ -30,12 +31,12 @@ function collectRoots(cwd) {
   return list;
 }
 
-function stripRootFromPath(rawPath, roots) {
+function stripRootFromPath(rawPath: string, roots: string[]): string | null {
   let path = String(rawPath || '').replace(/\\/g, '/');
   if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1);
-  const pathCmp = /^[A-Za-z]:\//.test(path) ? path[0].toLowerCase() + path.slice(1) : path;
+  const pathCmp = /^[A-Za-z]:\//.test(path) ? path[0]!.toLowerCase() + path.slice(1) : path;
   for (const root of roots) {
-    const rootCmp = /^[A-Za-z]:\//.test(root) ? root[0].toLowerCase() + root.slice(1) : root;
+    const rootCmp = /^[A-Za-z]:\//.test(root) ? root[0]!.toLowerCase() + root.slice(1) : root;
     if (pathCmp === rootCmp || pathCmp === rootCmp + '/') {
       return '.';
     }
@@ -47,7 +48,7 @@ function stripRootFromPath(rawPath, roots) {
   return null;
 }
 
-function rewriteLinkTarget(rawTarget, roots) {
+function rewriteLinkTarget(rawTarget: string, roots: string[]): string | null {
   const target = String(rawTarget || '').trim();
   if (!target) return null;
   if (/^file:\/\//i.test(target)) {
@@ -73,7 +74,7 @@ function rewriteLinkTarget(rawTarget, roots) {
   return null;
 }
 
-function rewriteLinkLabel(rawLabel, roots) {
+function rewriteLinkLabel(rawLabel: string, roots: string[]): string {
   const trimmed = rawLabel.trim();
   const isCode = trimmed.length >= 2 && trimmed.startsWith('`') && trimmed.endsWith('`') && !trimmed.slice(1, -1).includes('`');
   const inner = isCode ? trimmed.slice(1, -1) : trimmed;
@@ -84,7 +85,7 @@ function rewriteLinkLabel(rawLabel, roots) {
   return isCode ? '`' + display + '`' : display;
 }
 
-function findInlineCodeClose(line, startIdx, ticks) {
+function findInlineCodeClose(line: string, startIdx: number, ticks: number): number {
   let i = startIdx;
   while (i < line.length) {
     if (line[i] === '`') {
@@ -99,7 +100,10 @@ function findInlineCodeClose(line, startIdx, ticks) {
   return -1;
 }
 
-function findMarkdownLinkInLine(line, startIdx) {
+function findMarkdownLinkInLine(
+  line: string,
+  startIdx: number,
+): { rawLabel: string; rawTarget: string; endIdx: number } | null {
   let i = startIdx + 1;
   let inCode = false;
   while (i < line.length) {
@@ -115,7 +119,7 @@ function findMarkdownLinkInLine(line, startIdx) {
   let j = i + 2;
   let depth = 0;
   while (j < line.length) {
-    const ch = line[j];
+    const ch = line[j]!;
     if (depth === 0 && /\s/.test(ch)) return null;
     if (ch === '(') depth++;
     else if (ch === ')') {
@@ -130,11 +134,11 @@ function findMarkdownLinkInLine(line, startIdx) {
   return { rawLabel, rawTarget, endIdx: j + 1 };
 }
 
-function sanitizeLine(line, roots) {
+function sanitizeLine(line: string, roots: string[]): string {
   let out = '';
   let cursor = 0;
   let plainStart = 0;
-  const flush = end => {
+  const flush = (end: number) => {
     if (end > plainStart) out += line.slice(plainStart, end);
   };
   while (cursor < line.length) {
@@ -176,7 +180,7 @@ function sanitizeLine(line, roots) {
         const rewritten = rewriteLinkTarget(rawUrl, roots);
         if (rewritten !== null) {
           flush(cursor);
-          const pathOnly = rewritten.split('#')[0];
+          const pathOnly = rewritten.split('#')[0]!;
           let decoded = pathOnly;
           try { decoded = decodeURIComponent(pathOnly); } catch {}
           const base = decoded.split('/').filter(Boolean).at(-1) || decoded;
@@ -195,7 +199,7 @@ function sanitizeLine(line, roots) {
         const rewritten = rewriteLinkTarget(rawUrl, roots);
         if (rewritten !== null) {
           flush(cursor);
-          const pathOnly = rewritten.split('#')[0];
+          const pathOnly = rewritten.split('#')[0]!;
           let decoded = pathOnly;
           try { decoded = decodeURIComponent(pathOnly); } catch {}
           const base = decoded.split('/').filter(Boolean).at(-1) || decoded;
@@ -218,18 +222,18 @@ function sanitizeLine(line, roots) {
  * or the runtime cwd) from Markdown file links and bare file:// autolinks while
  * leaving fenced code blocks, inline code spans, and real device paths untouched.
  */
-export function sanitizeHostPlaceholderLinks(text, cwd = '') {
+export function sanitizeHostPlaceholderLinks(text: string, cwd = ''): string {
   if (typeof text !== 'string' || !text) return text;
   const roots = collectRoots(cwd);
   if (!roots.length) return text;
   const lower = text.toLowerCase();
-  if (!roots.some(r => lower.includes(r.toLowerCase()))) return text;
+  if (!roots.some((r) => lower.includes(r.toLowerCase()))) return text;
 
   const parts = text.split(/(\r?\n)/);
   let fenceChar = '';
   let fenceLen = 0;
   for (let i = 0; i < parts.length; i += 2) {
-    const line = parts[i];
+    const line = parts[i]!;
     if (fenceChar) {
       const trimmed = line.trim();
       if (trimmed.length >= fenceLen && trimmed === fenceChar.repeat(trimmed.length)) {
@@ -239,13 +243,13 @@ export function sanitizeHostPlaceholderLinks(text, cwd = '') {
       continue;
     }
     const fenceMatch = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
-    if (fenceMatch && !(fenceMatch[1][0] === '`' && fenceMatch[2].includes('`'))) {
-      fenceChar = fenceMatch[1][0];
-      fenceLen = fenceMatch[1].length;
+    if (fenceMatch && !(fenceMatch[1]![0] === '`' && fenceMatch[2]!.includes('`'))) {
+      fenceChar = fenceMatch[1]![0]!;
+      fenceLen = fenceMatch[1]!.length;
       continue;
     }
     const lineLower = line.toLowerCase();
-    if (roots.some(r => lineLower.includes(r.toLowerCase()))) {
+    if (roots.some((r) => lineLower.includes(r.toLowerCase()))) {
       parts[i] = sanitizeLine(line, roots);
     }
   }

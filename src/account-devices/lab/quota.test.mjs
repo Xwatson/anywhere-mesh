@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import contract from '../contract.cjs';
-import { CodexTurns, normalizeCodexQuota } from '../../session-host/codex-turns.mjs';
-import { AntigravityTurns, normalizeAntigravityQuota } from '../../session-host/antigravity-turns.mjs';
+import { CodexTurns, normalizeCodexQuota } from '../../session-host/codex-turns.ts';
+import { AntigravityTurns, normalizeAntigravityQuota } from '../../session-host/antigravity-turns.ts';
 
 test('desktop contract validates quota route strictly', () => {
   assert.doesNotThrow(() => contract.validate('quota', {}));

@@ -3,7 +3,7 @@ import { db } from './auth-db.mjs';
 import { adminCount, checkCredentials, checkPassword, createAuthSession, createUser, deleteUser, destroyAuthSession,
   getUser, isThrottled, isThrottledKey, passwordProblem, recordFailure, recordFailureKey, setAdmin, setPassword,
   userFromToken, usernameProblem } from './auth.mjs';
-import { fields, text, uuid } from '../session-host/store.mjs';
+import { fields, text, uuid } from '../session-host/store.ts';
 import contract from './contract.cjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');

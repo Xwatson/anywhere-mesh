@@ -4,10 +4,10 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '../../workspace/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
 import { StdioClientTransport } from '../../workspace/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js';
-import { CodexAppServer } from '../../session-host/codex-app-server.mjs';
+import { CodexAppServer } from '../../session-host/codex-app-server.ts';
 import { control } from '../../execution/control.ts';
 import { canonical } from '../../execution/protocol.ts';
-import { SessionStore, uuid } from '../../session-host/store.mjs';
+import { SessionStore, uuid } from '../../session-host/store.ts';
 import { listTools, normalize } from '../../workspace/catalog.ts';
 import { WorkspaceExecutor } from '../../workspace/executor.ts';
 

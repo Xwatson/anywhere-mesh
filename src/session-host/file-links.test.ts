@@ -8,36 +8,38 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { grantFor } from '../execution/grants.ts';
-import { SessionHost } from './runtime.mjs';
-import { AntigravityTurns } from './antigravity-turns.mjs';
-import { sanitizeHostPlaceholderLinks } from './file-links.mjs';
+import { SessionHost } from './runtime.ts';
+import { AntigravityTurns } from './antigravity-turns.ts';
+import { sanitizeHostPlaceholderLinks } from './file-links.ts';
 import { renderLive, renderThread } from '../account-devices/ui/thread.js';
 
 class MiniNode {
-  constructor(tag) {
+  localName: string;
+  className = '';
+  dataset: Record<string, any> = {};
+  attributes: Record<string, string> = {};
+  style: Record<string, string> = {};
+  children: any[] = [];
+  _text = '';
+
+  constructor(tag: string) {
     this.localName = tag;
-    this.className = '';
-    this.dataset = {};
-    this.attributes = {};
-    this.style = {};
-    this.children = [];
-    this._text = '';
   }
-  set textContent(v) { this._text = String(v); this.children = []; }
-  get textContent() { return this._text + this.children.map(c => (typeof c === 'string' ? c : c.textContent)).join(''); }
-  setAttribute(k, v) { this.attributes[k] = String(v); }
-  append(...items) {
+  set textContent(v: any) { this._text = String(v); this.children = []; }
+  get textContent(): string { return this._text + this.children.map((c) => (typeof c === 'string' ? c : c.textContent)).join(''); }
+  setAttribute(k: string, v: any) { this.attributes[k] = String(v); }
+  append(...items: any[]) {
     for (const it of items) {
       if (typeof it === 'string') { if (it) this.children.push(it); }
       else if (it?.localName === '#fragment') this.children.push(...it.children);
       else if (it) this.children.push(it);
     }
   }
-  replaceChildren(...items) { this.children = []; this._text = ''; this.append(...items); }
-  querySelectorAll(pred) {
+  replaceChildren(...items: any[]) { this.children = []; this._text = ''; this.append(...items); }
+  querySelectorAll(pred: any): any[] {
     if (typeof pred === 'string') return [];
-    const out = [];
-    const visit = n => {
+    const out: any[] = [];
+    const visit = (n: any) => {
       if (!n || typeof n === 'string') return;
       if (pred(n)) out.push(n);
       for (const c of n.children || []) visit(c);
@@ -47,7 +49,7 @@ class MiniNode {
   }
 }
 
-async function waitFor(pred, timeoutMs = 5000, stepMs = 20) {
+async function waitFor<T>(pred: () => Promise<T | null | undefined | false> | T | null | undefined | false, timeoutMs = 5000, stepMs = 20): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const val = await pred();
@@ -96,11 +98,11 @@ test('sanitizeHostPlaceholderLinks strips server placeholder roots from markdown
 });
 
 test('renderThread & renderLive strip server placeholder roots, resolve local workspaceRoot, parse relative #L ranges, and sanitize copy button', () => {
-  const prevDoc = globalThis.document;
-  globalThis.document = {
-    createElement: tag => new MiniNode(tag),
-    createElementNS: (_ns, tag) => new MiniNode(tag),
-    createTextNode: str => String(str),
+  const prevDoc = (globalThis as any).document;
+  (globalThis as any).document = {
+    createElement: (tag: string) => new MiniNode(tag),
+    createElementNS: (_ns: string, tag: string) => new MiniNode(tag),
+    createTextNode: (str: string) => String(str),
     createDocumentFragment: () => new MiniNode('#fragment'),
   };
   try {
@@ -115,10 +117,9 @@ test('renderThread & renderLive strip server placeholder roots, resolve local wo
       '```',
     ].join('\n');
 
-    // 1. Web UI (no workspaceRoot): displays clean workspace-relative paths & drops bogus rawUrl
     const webBox = new MiniNode('div');
-    renderThread(webBox, [{ seq: 1, event: { type: 'assistant_text', id: 'm1', engine: 'antigravity', text: md } }], { isWeb: true });
-    const webChips = webBox.querySelectorAll(n => n.className === 'md-file');
+    renderThread(webBox as any, [{ seq: 1, event: { type: 'assistant_text', id: 'm1', engine: 'antigravity', text: md } }], { isWeb: true } as any);
+    const webChips = webBox.querySelectorAll((n: any) => n.className === 'md-file');
     assert.equal(webChips.length, 4);
     assert.equal(webChips[0].dataset.copyText, 'docs/pingcode-com-redesign-architecture.md');
     assert.equal(webChips[0].dataset.rawUrl, undefined);
@@ -132,52 +133,50 @@ test('renderThread & renderLive strip server placeholder roots, resolve local wo
     assert.equal(webChips[3].dataset.copyText, '/vol1/1000/workspace/real.txt');
     assert.equal(webChips[3].dataset.rawUrl, 'file:///vol1/1000/workspace/real.txt#L5');
 
-    // Copy-answer button cleans placeholder file:// URLs while keeping fenced code block verbatim
-    const copyBtn = webBox.querySelectorAll(n => n.className.includes('msg-copy-btn'))[0];
+    const copyBtn = webBox.querySelectorAll((n: any) => n.className.includes('msg-copy-btn'))[0];
     assert.ok(copyBtn.dataset.copyText.includes('(docs/pingcode-com-redesign-architecture.md)'));
     assert.ok(!copyBtn.dataset.copyText.includes('file:///var/lib/anywhere-wan-agy'));
     assert.ok(copyBtn.dataset.copyText.includes('WorkingDirectory=/var/lib/anywhere-wan-agy'));
 
-    // 2. macOS/Linux Desktop local project: resolves relative paths against workspaceRoot
     const posixBox = new MiniNode('div');
-    renderThread(posixBox, [{ seq: 1, event: { type: 'assistant_text', id: 'm2', engine: 'antigravity', text: md } }], {
+    renderThread(posixBox as any, [{ seq: 1, event: { type: 'assistant_text', id: 'm2', engine: 'antigravity', text: md } }], {
       isWeb: false,
       workspaceRoot: '/Users/walker/Documents/pingcode',
-    });
-    const posixChips = posixBox.querySelectorAll(n => n.className === 'md-file');
+    } as any);
+    const posixChips = posixBox.querySelectorAll((n: any) => n.className === 'md-file');
     assert.equal(posixChips[0].dataset.copyText, '/Users/walker/Documents/pingcode/docs/pingcode-com-redesign-architecture.md');
     assert.equal(posixChips[1].dataset.copyText, '/Users/walker/Documents/pingcode/docs/my notes.md');
     assert.equal(posixChips[1].dataset.lineRange, '10-20');
     assert.equal(posixChips[2].dataset.copyText, '/Users/walker/Documents/pingcode/src/index.mjs');
     assert.equal(posixChips[3].dataset.copyText, '/vol1/1000/workspace/real.txt');
 
-    // 3. Windows Desktop local project: joins with backslashes
     const winBox = new MiniNode('div');
-    renderThread(winBox, [{ seq: 1, event: { type: 'assistant_text', id: 'm3', engine: 'antigravity', text: md } }], {
+    renderThread(winBox as any, [{ seq: 1, event: { type: 'assistant_text', id: 'm3', engine: 'antigravity', text: md } }], {
       isWeb: false,
       workspaceRoot: 'D:\\Projects\\pingcode',
-    });
-    const winChips = winBox.querySelectorAll(n => n.className === 'md-file');
+    } as any);
+    const winChips = winBox.querySelectorAll((n: any) => n.className === 'md-file');
     assert.equal(winChips[0].dataset.copyText, 'D:\\Projects\\pingcode\\docs\\pingcode-com-redesign-architecture.md');
     assert.equal(winChips[1].dataset.copyText, 'D:\\Projects\\pingcode\\docs\\my notes.md');
 
-    // 4. Streaming renderLive also strips placeholder root & resolves workspaceRoot
     const liveBox = new MiniNode('div');
-    renderLive(liveBox, {
-      thinking: '',
-      text: '正在输出 [arch.md](file:///var/lib/anywhere-wan-agy/docs/arch.md#L8)',
-    }, 'Antigravity', { workspaceRoot: '/Users/walker/Documents/pingcode' });
-    const liveChips = liveBox.querySelectorAll(n => n.className === 'md-file');
+    renderLive(
+      liveBox as any,
+      { thinking: '', text: '正在输出 [arch.md](file:///var/lib/anywhere-wan-agy/docs/arch.md#L8)' },
+      'Antigravity',
+      { workspaceRoot: '/Users/walker/Documents/pingcode' } as any,
+    );
+    const liveChips = liveBox.querySelectorAll((n: any) => n.className === 'md-file');
     assert.equal(liveChips.length, 1);
     assert.equal(liveChips[0].dataset.copyText, '/Users/walker/Documents/pingcode/docs/arch.md');
     assert.equal(liveChips[0].dataset.lineRange, '8');
     assert.equal(liveChips[0].dataset.rawUrl, undefined);
   } finally {
-    globalThis.document = prevDoc;
+    (globalThis as any).document = prevDoc;
   }
 });
 
-test('AntigravityTurns instructs relative file links and strips placeholder cwd links before persisting assistant_text', async t => {
+test('AntigravityTurns instructs relative file links and strips placeholder cwd links before persisting assistant_text', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'anywhere-agy-links-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -191,20 +190,21 @@ test('AntigravityTurns instructs relative file links and strips placeholder cwd 
     workspaces: [{ id: wsId, label: 'pingcode-repo', brokerDir: join(dir, 'broker'), grant }],
     launchLimiterOptions: { minDelayMs: 0, maxDelayMs: 0 },
   });
-  host.broker = async (_w, method) => (method === 'workspace'
-    ? { phase: 'ready', confirmed: true, label: 'pingcode-repo', grant, blockers: [], unknownOperations: [], activeOperations: [], sandbox: { network: true, readOnly: false } }
-    : { ok: true });
+  host.broker = async (_w, method) =>
+    method === 'workspace'
+      ? { phase: 'ready', confirmed: true, label: 'pingcode-repo', grant, blockers: [], unknownOperations: [], activeOperations: [], sandbox: { network: true, readOnly: false } }
+      : { ok: true };
   host.preloadProjectDocs = async () => [];
   t.after(() => host.close());
 
   let capturedSystemPrompt = '';
   const agySock = join(dir, 'agy.sock');
-  const server = createNetServer(sock => {
+  const server = createNetServer((sock) => {
     sock.on('error', () => {});
     const rl = createInterface({ input: sock });
-    const send = obj => { if (!sock.destroyed) sock.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n'); };
-    let sid = null;
-    rl.on('line', line => {
+    const send = (obj: unknown) => { if (!sock.destroyed) sock.write(JSON.stringify({ jsonrpc: '2.0', ...(obj as any) }) + '\n'); };
+    let sid: string | null = null;
+    rl.on('line', (line) => {
       const m = JSON.parse(line);
       if (m.method === 'initialize') { send({ id: m.id, result: { protocolVersion: 1 } }); return; }
       if (m.method === 'session/new') {
@@ -224,14 +224,14 @@ test('AntigravityTurns instructs relative file links and strips placeholder cwd 
       }
     });
   });
-  await new Promise(r => server.listen(agySock, r));
+  await new Promise<void>((r) => server.listen(agySock, r));
   t.after(() => server.close());
 
   host.antigravity = new AntigravityTurns(host, agySock, dir, { mcpDir: dir });
   const session = host.create({ requestId: randomUUID(), workspaceId: wsId, title: 'link-test', options: { agent: 'antigravity' } });
   await host.send(session.id, { requestId: randomUUID(), text: '生成架构文档' });
 
-  const endRow = await waitFor(() => host.store.page(session.id, 0).events.find(r => r.event.type === 'turn_end'));
+  const endRow = await waitFor(() => host.store.page(session.id, 0).events.find((r) => r.event.type === 'turn_end'));
   assert.equal(endRow.event.ok, true);
 
   assert.match(capturedSystemPrompt, /workspace-relative markdown links/);
@@ -240,8 +240,8 @@ test('AntigravityTurns instructs relative file links and strips placeholder cwd 
   assert.ok(capturedSystemPrompt.includes('简体中文'));
 
   const persistedText = host.store.page(session.id, 0).events
-    .filter(r => r.event.type === 'assistant_text')
-    .map(r => r.event.text)
+    .filter((r) => r.event.type === 'assistant_text')
+    .map((r) => r.event.text)
     .join('');
   assert.ok(persistedText.includes('[pingcode-com-redesign-architecture.md](docs/pingcode-com-redesign-architecture.md)'), persistedText);
   assert.ok(persistedText.includes('[local.md](docs/local.md#L5-L9)'), persistedText);

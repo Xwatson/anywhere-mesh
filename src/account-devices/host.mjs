@@ -9,9 +9,9 @@ import { Rpc } from '../execution/rpc.ts';
 import { serveControl } from '../execution/control.ts';
 import { grantFor } from '../execution/grants.ts';
 import { TERMINAL } from '../execution/protocol.ts';
-import { SessionHost } from '../session-host/runtime.mjs';
-import { TurnLaunchLimiter } from '../session-host/launch-limiter.mjs';
-import { fields, uuid } from '../session-host/store.mjs';
+import { SessionHost } from '../session-host/runtime.ts';
+import { TurnLaunchLimiter } from '../session-host/launch-limiter.ts';
+import { fields, uuid } from '../session-host/store.ts';
 import { register } from '../desktop-commander/adapter.ts';
 import { CAPABILITIES } from '../execution/protocol.ts';
 import { NetworkLeases } from './network-leases.mjs';
@@ -27,8 +27,8 @@ for (const c of ['workspace.grants.v1', 'history.archive.v1', 'review.v1']) if (
 
 export async function startServer(config) {
   const network = config.windowsNetwork ? new NetworkLeases(config.windowsNetwork) : null;
-  const CodexTurns = config.codexSocket ? (await import('../session-host/codex-turns.mjs')).CodexTurns : null;
-  const AntigravityTurns = config.antigravitySocket ? (await import('../session-host/antigravity-turns.mjs')).AntigravityTurns : null;
+  const CodexTurns = config.codexSocket ? (await import('../session-host/codex-turns.ts')).CodexTurns : null;
+  const AntigravityTurns = config.antigravitySocket ? (await import('../session-host/antigravity-turns.ts')).AntigravityTurns : null;
   const accounts = new Map(), projects = new Map(), opening = new Map(), online = new Map(), streams = new Set();
   const launchLimiter = new TurnLaunchLimiter(config.launchLimiter);
   const workspaceLocks = new Map();

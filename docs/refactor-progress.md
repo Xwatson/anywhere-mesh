@@ -24,13 +24,13 @@
 - [x] **1.5 `src/browser/` & `src/plugins/` 迁移至 `.ts` + 共享 MCP 退避增强**（参考 Orca `shared-mcp-processes.ts` 为本地命令型 MCP 插件加入失败冷却退避防重启风暴与配置指纹重载）
 
 ### Phase 2：`src/session-host/` 深度重构与 TS 迁移（吸收 Orca CLI/Agent 精华）
-- [ ] **2.1 传输与公共桥接层**：
+- [x] **2.1 传输与公共桥接层**：
   - `src/session-host/transport/ndjson-framer.ts`（带字节上限与前缀分类降级的 NDJSON 解析器 + 背压写入，参考 Orca `acp-oversized-lines.ts`）
   - `src/session-host/transport/mcp-bridge-server.ts`（Antigravity 与 Claude 复用的 per-turn Unix socket HTTP MCP 服务端，统一工具预算/票据/Workspace 锁/落盘消费）
   - `src/session-host/engines/types.ts`（统一 `TurnEngine` 接口）
-- [ ] **2.2 核心模块迁移至 `.ts`**：`store.ts`、`memory.ts`、`questions.ts`、`tool-budget.ts`、`launch-limiter.ts`、`file-links.ts`、`mock.ts`、`runtime.ts`、`main.ts`（`SessionHost` 改为注册式 `engines` 路由，支持 codex / antigravity / claude）
-- [ ] **2.3 Codex 引擎迁移与加固** (`src/session-host/engines/codex/` + 兼容导出)：`codex-app-server.ts` 接入 `ndjson-framer.ts`，`codex-turns.ts` 瘦身并实现 `TurnEngine`。
-- [ ] **2.4 ACP Core + Antigravity Dialect 重构** (`src/session-host/engines/acp/` + 兼容导出)：
+- [x] **2.2 核心模块迁移至 `.ts`**：`store.ts`、`memory.ts`、`questions.ts`、`tool-budget.ts`、`launch-limiter.ts`、`file-links.ts`、`mock.ts`、`runtime.ts`、`main.ts`（`SessionHost` 改为注册式 `engines` 路由，支持 codex / antigravity / claude）
+- [x] **2.3 Codex 引擎迁移与加固** (`src/session-host/engines/codex/` + 兼容导出)：`codex-app-server.ts` 接入 `ndjson-framer.ts`，`codex-turns.ts` 瘦身并实现 `TurnEngine`。
+- [x] **2.4 ACP Core + Antigravity Dialect 重构** (`src/session-host/engines/acp/` + 兼容导出)：
   - `acp-connection.ts`（接入 `ndjson-framer.ts`）
   - `dialects/acp-dialect.ts` & `dialects/antigravity-dialect.ts`：
     - 开启 `clientCapabilities: { elicitation: { form: {} } }`，支持单回合原生表单问答（同时向后兼容 `interaction_` 与旧版 `next_turn` fallback）；

@@ -10,15 +10,15 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import { grantFor } from '../../execution/grants.ts';
-import { SessionHost } from '../../session-host/runtime.mjs';
-import { AntigravityTurns } from '../../session-host/antigravity-turns.mjs';
-import { validateOptions } from '../../session-host/store.mjs';
+import { SessionHost } from '../../session-host/runtime.ts';
+import { AntigravityTurns } from '../../session-host/antigravity-turns.ts';
+import { validateOptions } from '../../session-host/store.ts';
 import {
   AUTONOMOUS_DONE_MARKER,
   TurnToolGuard,
   hasAutonomousDoneMarker,
   stripAutonomousDoneMarker,
-} from '../../session-host/tool-budget.mjs';
+} from '../../session-host/tool-budget.ts';
 
 const require = createRequire(import.meta.url);
 const contract = require('../contract.cjs');

@@ -7,9 +7,9 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { createRequire } from 'node:module';
-import { SessionStore } from '../../session-host/store.mjs';
-import { CodexTurns } from '../../session-host/codex-turns.mjs';
-import { AntigravityTurns } from '../../session-host/antigravity-turns.mjs';
+import { SessionStore } from '../../session-host/store.ts';
+import { CodexTurns } from '../../session-host/codex-turns.ts';
+import { AntigravityTurns } from '../../session-host/antigravity-turns.ts';
 
 const require = createRequire(import.meta.url);
 const contract = require('../contract.cjs');

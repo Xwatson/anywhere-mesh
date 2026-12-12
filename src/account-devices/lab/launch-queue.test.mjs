@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { TurnLaunchLimiter } from '../../session-host/launch-limiter.mjs';
+import { TurnLaunchLimiter } from '../../session-host/launch-limiter.ts';
 
 test('TurnLaunchLimiter enforces 5-10s random stagger per engine, zero wait when idle, and compaction on cancel', async t => {
   // 1. Verify default 5000..10000ms random sampling bounds

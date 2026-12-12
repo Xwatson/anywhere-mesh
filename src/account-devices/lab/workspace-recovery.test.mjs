@@ -10,10 +10,10 @@ import { grantFor } from '../../execution/grants.ts';
 import { Journal } from '../../execution/journal.ts';
 import { id } from '../../execution/protocol.ts';
 import { register } from '../../desktop-commander/adapter.ts';
-import { AntigravityTurns } from '../../session-host/antigravity-turns.mjs';
-import { CodexTurns } from '../../session-host/codex-turns.mjs';
-import { SessionHost } from '../../session-host/runtime.mjs';
-import { TurnToolGuard } from '../../session-host/tool-budget.mjs';
+import { AntigravityTurns } from '../../session-host/antigravity-turns.ts';
+import { CodexTurns } from '../../session-host/codex-turns.ts';
+import { SessionHost } from '../../session-host/runtime.ts';
+import { TurnToolGuard } from '../../session-host/tool-budget.ts';
 import { linuxWorkspace } from '../linux-workspace.mjs';
 
 register();
@@ -307,7 +307,7 @@ test('linuxWorkspace async searchWorkspace and listDirTree work and honor AbortS
 });
 
 test('SessionStore scales capacity, subtracts freelist on remove, and prunes leaked consumed result caches', async t => {
-  const { SessionStore } = await import('../../session-host/store.mjs');
+  const { SessionStore } = await import('../../session-host/store.ts');
   const dir = mkdtempSync(join(tmpdir(), 'anywhere-store-cap-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, 'history.sqlite');

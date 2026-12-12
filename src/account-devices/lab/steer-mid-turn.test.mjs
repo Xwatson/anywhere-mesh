@@ -8,8 +8,8 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { grantFor } from '../../execution/grants.ts';
-import { SessionHost } from '../../session-host/runtime.mjs';
-import { CodexTurns } from '../../session-host/codex-turns.mjs';
+import { SessionHost } from '../../session-host/runtime.ts';
+import { CodexTurns } from '../../session-host/codex-turns.ts';
 import { renderThread } from '../ui/thread.js';
 
 const require = createRequire(import.meta.url);

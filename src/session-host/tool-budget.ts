@@ -1,11 +1,22 @@
 import { CATALOG } from '../workspace/catalog.ts';
-import { MEMORY_TOOL_NAMES } from './memory.mjs';
+import { MEMORY_TOOL_NAMES } from './memory.ts';
 
-const TOOL_BY_NAME = new Map(CATALOG.map(tool => [tool.name, tool]));
+const TOOL_BY_NAME = new Map(CATALOG.map((tool) => [tool.name, tool]));
 
 export const LOCAL_TOOL_NAMES = new Set(['session_read_attachment', 'session_show_image', ...MEMORY_TOOL_NAMES]);
 
-export const DEFAULT_TOOL_BUDGET = Object.freeze({
+export interface ToolBudgetPolicy {
+  readonly maxTotalCalls: number;
+  readonly maxMutationCalls: number;
+  readonly maxLocalCalls: number;
+  readonly warnRemainingTotal: number;
+  readonly warnRemainingMutations: number;
+  readonly maxConsecutiveFailures: number;
+  readonly maxConsecutiveIdentical: number;
+  readonly maxConsecutiveIdenticalFailures: number;
+}
+
+export const DEFAULT_TOOL_BUDGET: ToolBudgetPolicy = Object.freeze({
   maxTotalCalls: 240,
   maxMutationCalls: 120,
   maxLocalCalls: 60,
@@ -16,7 +27,7 @@ export const DEFAULT_TOOL_BUDGET = Object.freeze({
   maxConsecutiveIdenticalFailures: 3,
 });
 
-export const DEFAULT_AUTONOMOUS_TOOL_BUDGET = Object.freeze({
+export const DEFAULT_AUTONOMOUS_TOOL_BUDGET: ToolBudgetPolicy = Object.freeze({
   maxTotalCalls: 500,
   maxMutationCalls: 250,
   maxLocalCalls: 120,
@@ -36,24 +47,27 @@ export const AUTONOMOUS_INSTRUCTIONS =
   'When approaching the per-turn tool budget, wrap up the current milestone cleanly and summarize remaining tasks — the host will automatically start a fresh continuation turn with a reset tool budget (and auto-compact context when needed). ' +
   `Only stop early if you hit a genuine blocker requiring user input, or when the entire requested goal is completely finished and verified, in which case end your final message on its own last line with ${AUTONOMOUS_DONE_MARKER}.`;
 
-export function hasAutonomousDoneMarker(text) {
+export function hasAutonomousDoneMarker(text: unknown): boolean {
   if (typeof text !== 'string' || !text.trim()) return false;
   return AUTONOMOUS_DONE_TAIL_RE.test(text);
 }
 
-export function stripAutonomousDoneMarker(text) {
+export function stripAutonomousDoneMarker(text: unknown): string {
   if (typeof text !== 'string') return '';
   return text.replace(AUTONOMOUS_DONE_TAIL_RE, '').trimEnd();
 }
 
-function parseIntInRange(value, min, max) {
+function parseIntInRange(value: unknown, min: number, max: number): number | undefined {
   if (value === undefined || value === null || value === '') return undefined;
   const n = Number(value);
   if (!Number.isInteger(n) || n < min || n > max) return undefined;
   return n;
 }
 
-export function resolveToolBudget(overrides = {}, env = process.env) {
+export function resolveToolBudget(
+  overrides: Partial<ToolBudgetPolicy> | Record<string, any> = {},
+  env: Record<string, string | undefined> = process.env,
+): ToolBudgetPolicy {
   const src = overrides && typeof overrides === 'object' ? overrides : {};
   const maxTotalCalls =
     parseIntInRange(src.maxTotalCalls, 1, 2000) ??
@@ -72,14 +86,16 @@ export function resolveToolBudget(overrides = {}, env = process.env) {
     DEFAULT_TOOL_BUDGET.maxLocalCalls;
 
   const explicitWarnTotal = parseIntInRange(src.warnRemainingTotal, 0, 2000);
-  const warnRemainingTotal = explicitWarnTotal !== undefined
-    ? Math.min(explicitWarnTotal, Math.max(0, maxTotalCalls - 1))
-    : Math.min(DEFAULT_TOOL_BUDGET.warnRemainingTotal, Math.max(0, Math.floor(maxTotalCalls / 3)));
+  const warnRemainingTotal =
+    explicitWarnTotal !== undefined
+      ? Math.min(explicitWarnTotal, Math.max(0, maxTotalCalls - 1))
+      : Math.min(DEFAULT_TOOL_BUDGET.warnRemainingTotal, Math.max(0, Math.floor(maxTotalCalls / 3)));
 
   const explicitWarnMutations = parseIntInRange(src.warnRemainingMutations, 0, 2000);
-  const warnRemainingMutations = explicitWarnMutations !== undefined
-    ? Math.min(explicitWarnMutations, Math.max(0, maxMutationCalls - 1))
-    : Math.min(DEFAULT_TOOL_BUDGET.warnRemainingMutations, Math.max(0, Math.floor(maxMutationCalls / 3)));
+  const warnRemainingMutations =
+    explicitWarnMutations !== undefined
+      ? Math.min(explicitWarnMutations, Math.max(0, maxMutationCalls - 1))
+      : Math.min(DEFAULT_TOOL_BUDGET.warnRemainingMutations, Math.max(0, Math.floor(maxMutationCalls / 3)));
 
   const maxConsecutiveFailures =
     parseIntInRange(src.maxConsecutiveFailures, 2, 100) ??
@@ -109,7 +125,7 @@ export function resolveToolBudget(overrides = {}, env = process.env) {
   });
 }
 
-export function classifyTool(toolName) {
+export function classifyTool(toolName: string): 'local' | 'read' | 'mutation' {
   if (LOCAL_TOOL_NAMES.has(toolName)) return 'local';
   if (toolName === 'session_send_attachment') return 'mutation';
   const tool = TOOL_BY_NAME.get(toolName);
@@ -117,7 +133,7 @@ export function classifyTool(toolName) {
   return 'mutation';
 }
 
-export function isMutationTool(toolName) {
+export function isMutationTool(toolName: string): boolean {
   return classifyTool(toolName) === 'mutation';
 }
 
@@ -129,12 +145,12 @@ const IDENTITY_KEYS = [
   'processId', 'afterSeq', 'target', 'tabId', 'url', 'action', 'ref', 'selector', 'kind',
 ];
 
-function truncateString(str, maxChars) {
+function truncateString(str: string, maxChars: number): string {
   if (str.length <= maxChars) return str;
   return `${str.slice(0, maxChars)}… [truncated, ${str.length} chars]`;
 }
 
-export function summarizeCallArgs(args, maxBytes = 4096) {
+export function summarizeCallArgs(args: any, maxBytes = 4096): Record<string, any> {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return {};
   try {
     if (Buffer.byteLength(JSON.stringify(args), 'utf8') <= maxBytes) return args;
@@ -142,19 +158,20 @@ export function summarizeCallArgs(args, maxBytes = 4096) {
     return {};
   }
   const perFieldChars = Math.max(120, Math.floor(maxBytes / 8));
-  const compact = {};
+  const compact: Record<string, any> = {};
   for (const [k, v] of Object.entries(args)) {
     if (typeof v === 'string') {
       const cap = LARGE_TEXT_KEYS.has(k) ? Math.min(perFieldChars, 240) : Math.min(perFieldChars, 512);
       compact[k] = truncateString(v, cap);
     } else if (Array.isArray(v)) {
-      const sliced = v.slice(0, 10).map(item => (typeof item === 'string' ? truncateString(item, 200) : item));
+      const sliced = v.slice(0, 10).map((item) => (typeof item === 'string' ? truncateString(item, 200) : item));
       if (v.length > 10) sliced.push(`… (+${v.length - 10} more)`);
       compact[k] = sliced;
     } else if (v && typeof v === 'object') {
-      const keys = Object.keys(v);
+      const obj = v as Record<string, any>;
+      const keys = Object.keys(obj);
       compact[k] = keys.length <= 8
-        ? Object.fromEntries(keys.map(sub => [sub, typeof v[sub] === 'string' ? truncateString(v[sub], 120) : v[sub]]))
+        ? Object.fromEntries(keys.map((sub) => [sub, typeof obj[sub] === 'string' ? truncateString(obj[sub], 120) : obj[sub]]))
         : { _keys: keys.slice(0, 8), _count: keys.length };
     } else {
       compact[k] = v;
@@ -162,7 +179,7 @@ export function summarizeCallArgs(args, maxBytes = 4096) {
   }
   if (Buffer.byteLength(JSON.stringify(compact), 'utf8') <= maxBytes) return compact;
 
-  const minimal = {};
+  const minimal: Record<string, any> = {};
   for (const k of IDENTITY_KEYS) {
     if (Object.hasOwn(args, k)) {
       const v = args[k];
@@ -170,12 +187,12 @@ export function summarizeCallArgs(args, maxBytes = 4096) {
     }
   }
   if (typeof args.command === 'string') minimal.command = truncateString(args.command, 240);
-  if (Array.isArray(args.paths)) minimal.paths = args.paths.slice(0, 5).map(p => truncateString(String(p), 160));
+  if (Array.isArray(args.paths)) minimal.paths = args.paths.slice(0, 5).map((p: any) => truncateString(String(p), 160));
   minimal._truncated = true;
   return minimal;
 }
 
-export function boundEventInput(args, maxBytes = 16384) {
+export function boundEventInput(args: any, maxBytes = 16384): Record<string, any> {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return {};
   try {
     if (Buffer.byteLength(JSON.stringify(args), 'utf8') <= maxBytes) return args;
@@ -185,8 +202,31 @@ export function boundEventInput(args, maxBytes = 16384) {
   return summarizeCallArgs(args, maxBytes);
 }
 
+export type GuardVerdict =
+  | { allowed: true }
+  | { allowed: false; code: string; terminal: boolean; modelMessage: string; notice?: Record<string, any> };
+
 export class TurnToolGuard {
-  constructor(policyOrOverrides = {}, initialCalls = [], { autonomous = false } = {}) {
+  policy: ToolBudgetPolicy;
+  autonomous: boolean;
+  readOnlyTools: Set<string>;
+  workspaceTotal: number;
+  workspaceMutations: number;
+  localTotal: number;
+  consecutiveFailures: number;
+  recentKey: string | null;
+  consecutiveIdentical: number;
+  consecutiveIdenticalFailures: number;
+  circuitBroken: boolean;
+  budgetExhaustedReason: string | null;
+  budgetWarned: boolean;
+  emittedNotices: Set<string>;
+
+  constructor(
+    policyOrOverrides: Partial<ToolBudgetPolicy> | Record<string, any> = {},
+    initialCalls: any[] = [],
+    { autonomous = false }: { autonomous?: boolean } = {},
+  ) {
     this.policy = resolveToolBudget(policyOrOverrides);
     this.autonomous = Boolean(autonomous);
     this.readOnlyTools = new Set();
@@ -212,22 +252,22 @@ export class TurnToolGuard {
     }
   }
 
-  setReadOnlyTools(names = []) {
+  setReadOnlyTools(names: string[] = []): void {
     this.readOnlyTools = new Set(names);
   }
 
-  isToolMutating(toolName) {
+  isToolMutating(toolName: string): boolean {
     if (this.readOnlyTools.has(toolName)) return false;
     return isMutationTool(toolName);
   }
 
-  markNoticeEmitted(code) {
+  markNoticeEmitted(code: string): boolean {
     if (this.emittedNotices.has(code)) return false;
     this.emittedNotices.add(code);
     return true;
   }
 
-  checkLocal() {
+  checkLocal(): GuardVerdict {
     if (this.localTotal >= this.policy.maxLocalCalls) {
       if (!this.budgetExhaustedReason) this.budgetExhaustedReason = 'local_tool_limit';
       return {
@@ -249,11 +289,11 @@ export class TurnToolGuard {
     return { allowed: true };
   }
 
-  recordLocal() {
+  recordLocal(): void {
     this.localTotal += 1;
   }
 
-  checkWorkspace(effectiveTool, inputHash) {
+  checkWorkspace(effectiveTool: string, inputHash: string): GuardVerdict {
     if (this.circuitBroken) {
       return {
         allowed: false,
@@ -320,12 +360,16 @@ export class TurnToolGuard {
     return { allowed: true };
   }
 
-  recordWorkspaceDispatched(effectiveTool) {
+  recordWorkspaceDispatched(effectiveTool: string): void {
     this.workspaceTotal += 1;
     if (this.isToolMutating(effectiveTool)) this.workspaceMutations += 1;
   }
 
-  recordWorkspaceOutcome(effectiveTool, inputHash, ok) {
+  recordWorkspaceOutcome(
+    effectiveTool: string,
+    inputHash: string,
+    ok: boolean,
+  ): { circuitTrippedNow: boolean; notice: Record<string, any> | null } {
     const wasBroken = this.circuitBroken;
     const key = `${effectiveTool}:${inputHash}`;
     if (ok) {
@@ -350,7 +394,7 @@ export class TurnToolGuard {
     };
   }
 
-  circuitNotice() {
+  circuitNotice(): Record<string, any> {
     return {
       code: 'consecutive_failures',
       level: 'warn',
@@ -361,7 +405,7 @@ export class TurnToolGuard {
     };
   }
 
-  softWarning(effectiveTool) {
+  softWarning(effectiveTool: string): string | null {
     const remTotal = Math.max(0, this.policy.maxTotalCalls - this.workspaceTotal);
     const remMut = Math.max(0, this.policy.maxMutationCalls - this.workspaceMutations);
     if (this.circuitBroken) {
@@ -414,9 +458,9 @@ export class TurnToolGuard {
   }
 }
 
-export function appendCodexWarning(reply, warning) {
+export function appendCodexWarning(reply: any, warning: string | null): any {
   if (!warning || !reply || !Array.isArray(reply.contentItems)) return reply;
-  const items = reply.contentItems.map(item => ({ ...item }));
+  const items = reply.contentItems.map((item: any) => ({ ...item }));
   for (let i = items.length - 1; i >= 0; i--) {
     if (items[i].type === 'inputText' && typeof items[i].text === 'string') {
       items[i].text = `${items[i].text}\n\n${warning}`;
@@ -427,9 +471,9 @@ export function appendCodexWarning(reply, warning) {
   return { ...reply, contentItems: items };
 }
 
-export function appendAgyWarning(reply, warning) {
+export function appendAgyWarning(reply: any, warning: string | null): any {
   if (!warning || !reply || !Array.isArray(reply.content)) return reply;
-  const items = reply.content.map(item => ({ ...item }));
+  const items = reply.content.map((item: any) => ({ ...item }));
   for (let i = items.length - 1; i >= 0; i--) {
     if (items[i].type === 'text' && typeof items[i].text === 'string') {
       items[i].text = `${items[i].text}\n\n${warning}`;

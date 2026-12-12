@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { SessionStore } from '../../session-host/store.mjs';
+import { SessionStore } from '../../session-host/store.ts';
 import {
   createSessionCache,
   createSidebarStatusTracker,

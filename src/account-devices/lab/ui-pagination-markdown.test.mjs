@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import vm from 'node:vm';
-import { SessionStore } from '../../session-host/store.mjs';
+import { SessionStore } from '../../session-host/store.ts';
 import { createTimelineAutoScroll, fmtDuration, formatTokenCount, formatTurnEndFullTime, formatTurnEndTime, highlightCode, renderLive, renderThread } from '../ui/thread.js';
 
 test('SessionStore.pageBefore loads tail 16 messages aligned on user_message and paginates backward losslessly', t => {
@@ -1519,7 +1519,7 @@ test('new chat default preference supports last selection, fixed model/engine, a
 });
 
 test('GPT-6.3 Astra efforts (none, ultra, persistent) are accepted by store/contract and localized in UI', async () => {
-  const { validateOptions } = await import('../../session-host/store.mjs');
+  const { validateOptions } = await import('../../session-host/store.ts');
   const { createRequire } = await import('node:module');
   const contract = createRequire(import.meta.url)('../contract.cjs');
 
