@@ -167,13 +167,22 @@ const AUTO_RESUME_ERRORS = new Set([
   'CLAUDE_MAX_TURN_TIMEOUT',
 ]);
 
+const AUTONOMOUS_DISCONNECT_ERRORS = new Set([
+  'ANTIGRAVITY_DISCONNECTED',
+  'CODEX_DISCONNECTED',
+  'CLAUDE_DISCONNECTED',
+  'HOST_RESTARTED',
+]);
+
 const DEFAULT_AUTO_RESUME = Object.freeze({
   enabled: true,
   maxAttempts: 2,
   autonomousMaxAttempts: 20,
   autonomousMaxIdleContinues: 2,
+  autonomousMaxDisconnectRetries: 3,
   autoCompactThreshold: 0.75,
   delayMs: 800,
+  disconnectWaitWorkspaceMs: 15000,
 });
 
 interface AutoResumeConfig {
@@ -181,8 +190,10 @@ interface AutoResumeConfig {
   maxAttempts: number;
   autonomousMaxAttempts: number;
   autonomousMaxIdleContinues: number;
+  autonomousMaxDisconnectRetries: number;
   autoCompactThreshold: number;
   delayMs: number;
+  disconnectWaitWorkspaceMs: number;
 }
 
 function resolveAutoResumeConfig(raw: any): AutoResumeConfig {
@@ -192,8 +203,10 @@ function resolveAutoResumeConfig(raw: any): AutoResumeConfig {
       maxAttempts: 0,
       autonomousMaxAttempts: 0,
       autonomousMaxIdleContinues: 0,
+      autonomousMaxDisconnectRetries: 0,
       autoCompactThreshold: 0,
       delayMs: 0,
+      disconnectWaitWorkspaceMs: 0,
     };
   }
   const cfg = raw && typeof raw === 'object' ? raw : {};
@@ -212,12 +225,29 @@ function resolveAutoResumeConfig(raw: any): AutoResumeConfig {
     Number.isInteger(cfg.autonomousMaxIdleContinues) && cfg.autonomousMaxIdleContinues >= 1
       ? cfg.autonomousMaxIdleContinues
       : DEFAULT_AUTO_RESUME.autonomousMaxIdleContinues;
+  const autonomousMaxDisconnectRetries =
+    Number.isInteger(cfg.autonomousMaxDisconnectRetries) && cfg.autonomousMaxDisconnectRetries >= 0
+      ? cfg.autonomousMaxDisconnectRetries
+      : DEFAULT_AUTO_RESUME.autonomousMaxDisconnectRetries;
   const autoCompactThreshold =
     Number.isFinite(cfg.autoCompactThreshold) && cfg.autoCompactThreshold >= 0 && cfg.autoCompactThreshold <= 1
       ? cfg.autoCompactThreshold
       : DEFAULT_AUTO_RESUME.autoCompactThreshold;
   const delayMs = Number.isFinite(cfg.delayMs) && cfg.delayMs >= 0 ? cfg.delayMs : DEFAULT_AUTO_RESUME.delayMs;
-  return { enabled, maxAttempts, autonomousMaxAttempts, autonomousMaxIdleContinues, autoCompactThreshold, delayMs };
+  const disconnectWaitWorkspaceMs =
+    Number.isFinite(cfg.disconnectWaitWorkspaceMs) && cfg.disconnectWaitWorkspaceMs >= 0
+      ? cfg.disconnectWaitWorkspaceMs
+      : DEFAULT_AUTO_RESUME.disconnectWaitWorkspaceMs;
+  return {
+    enabled,
+    maxAttempts,
+    autonomousMaxAttempts,
+    autonomousMaxIdleContinues,
+    autonomousMaxDisconnectRetries,
+    autoCompactThreshold,
+    delayMs,
+    disconnectWaitWorkspaceMs,
+  };
 }
 
 function timeoutReasonLabel(code: unknown): string {
@@ -230,6 +260,13 @@ function timeoutReasonLabel(code: unknown): string {
   return '超时';
 }
 
+function disconnectReasonLabel(code: unknown): string {
+  if (code === 'ANTIGRAVITY_DISCONNECTED') return 'Antigravity 后端连接意外断开';
+  if (code === 'CODEX_DISCONNECTED') return 'Codex 后端连接意外断开';
+  if (code === 'CLAUDE_DISCONNECTED') return 'Claude 后端连接意外断开';
+  return '服务端进程重启或后端连接中断';
+}
+
 function budgetReasonLabel(code: unknown): string {
   if (code === 'tool_limit') return '达到单回合工作区调用上限';
   if (code === 'mutation_limit') return '达到单回合写/执行调用上限';
@@ -239,7 +276,7 @@ function budgetReasonLabel(code: unknown): string {
 
 function buildAutoResumePrompt(reasonCode: unknown, attempt: number, maxAttempts: number): string {
   return (
-    `[自动恢复继续 · 第 ${attempt}/${maxAttempts} 次] 上一回合因${timeoutReasonLabel(reasonCode)}中断。` +
+    `[系统自动恢复通知 · 第 ${attempt}/${maxAttempts} 次] 上一回合因${timeoutReasonLabel(reasonCode)}（${reasonCode}）中断，服务端已自动恢复继续本次任务。` +
     '请先核对已有文件变更、工具记录和后台任务状态（如有后台任务请先查看其输出），不要重复执行已完成的步骤，直接从中断处继续完成剩余任务。'
   );
 }
@@ -252,6 +289,13 @@ function buildAutonomousContinuePrompt(
   compacted: boolean,
 ): string {
   const compactHint = compacted ? '（服务端已自动压缩上下文）' : '';
+  if (reasonKind === 'disconnect') {
+    return (
+      `[无人值守断连恢复 · 第 ${attempt}/${maxAttempts} 次] 上一回合因${disconnectReasonLabel(reasonCode)}意外中断${compactHint}，服务端已自动恢复连接并续跑。` +
+      '请先核对已有文件变更、git 状态、进度文档与后台任务状态，不要重复已完成步骤，直接从断点继续完成剩余任务。' +
+      `当全部目标都已彻底完成并验证通过后，请在最终回复末尾单独一行输出 ${AUTONOMOUS_DONE_MARKER} 以自动结束。`
+    );
+  }
   if (reasonKind === 'budget') {
     return (
       `[无人值守自动续跑 · 第 ${attempt}/${maxAttempts} 次] 上一回合因${budgetReasonLabel(reasonCode)}收尾${compactHint}，服务端已为你重置工具调用预算并自动继续。` +
@@ -1682,7 +1726,18 @@ export class SessionHost extends EventEmitter {
   start(): void {
     this.timer = setInterval(() => {
       for (const t of this.store.all('turns')) {
-        if (!t.consumed) this.track(this.refresh(t.id));
+        if (!t.consumed) {
+          this.track(this.refresh(t.id));
+        } else if (
+          t.autoResumeDeferred &&
+          !t.autoResumeHandled &&
+          !t.cancelRequested &&
+          !this.autoResuming.has(t.id) &&
+          t.engine &&
+          this.engines.has(t.engine)
+        ) {
+          this.scheduleAutoResume(t);
+        }
       }
     }, 600);
   }
@@ -2006,17 +2061,43 @@ export class SessionHost extends EventEmitter {
   }
 
   scheduleAutoResume(turn: any): void {
-    if (!turn || this.closing || !this.autoResume.enabled) return;
+    if (!turn || !this.autoResume.enabled) return;
     if (turn.cancelRequested || turn.circuitBroken || turn.autoResumeHandled) return;
     if (!turn.engine || !this.engines.has(turn.engine)) return;
     if (this.autoResuming.has(turn.id)) return;
 
+    const clearDeferred = () => {
+      try {
+        const latestTurn = this.store.get('turns', turn.id);
+        if (latestTurn?.autoResumeDeferred) {
+          this.store.put('turns', turn.id, { ...latestTurn, autoResumeDeferred: false });
+        }
+      } catch {}
+    };
+
+    const markDeferredForRestart = () => {
+      try {
+        const latestTurn = this.store.get('turns', turn.id);
+        if (latestTurn && !latestTurn.autoResumeHandled && !latestTurn.cancelRequested) {
+          this.store.put('turns', turn.id, { ...latestTurn, autoResumeDeferred: true });
+        }
+      } catch {}
+    };
+
     let initialSession: any;
-    try { initialSession = this.session(turn.sessionId); } catch { return; }
-    if (Array.isArray(initialSession.pendingMessages) && initialSession.pendingMessages.length > 0) return;
+    try { initialSession = this.session(turn.sessionId); } catch { clearDeferred(); return; }
+    if (Array.isArray(initialSession.pendingMessages) && initialSession.pendingMessages.length > 0) {
+      clearDeferred();
+      return;
+    }
 
     const isAutonomous = Boolean(initialSession.options?.autonomous);
     const isTimeoutResume = turn.state === 'interrupted' && AUTO_RESUME_ERRORS.has(turn.error);
+    const isDisconnectResume =
+      isAutonomous &&
+      turn.state === 'interrupted' &&
+      !isTimeoutResume &&
+      (AUTONOMOUS_DISCONNECT_ERRORS.has(turn.error) || !turn.error);
     const isBudgetContinue =
       isAutonomous &&
       turn.state === 'succeeded' &&
@@ -2033,18 +2114,49 @@ export class SessionHost extends EventEmitter {
       !isBudgetContinue &&
       toolTotal > 0;
 
-    if (!isTimeoutResume && !isBudgetContinue && !isAutonomousStepContinue) return;
-    const reasonKind = isTimeoutResume ? 'timeout' : (isBudgetContinue ? 'budget' : 'autonomous');
+    if (!isTimeoutResume && !isDisconnectResume && !isBudgetContinue && !isAutonomousStepContinue) {
+      clearDeferred();
+      return;
+    }
+
+    if (this.closing) {
+      markDeferredForRestart();
+      return;
+    }
+
+    const reasonKind = isTimeoutResume
+      ? 'timeout'
+      : isDisconnectResume
+        ? 'disconnect'
+        : isBudgetContinue
+          ? 'budget'
+          : 'autonomous';
     const maxAttempts = isAutonomous ? this.autoResume.autonomousMaxAttempts : this.autoResume.maxAttempts;
-    if (maxAttempts <= 0) return;
+    if (maxAttempts <= 0) {
+      clearDeferred();
+      return;
+    }
 
     const prevAttempts = Number.isInteger(turn.autoResumeAttempt) && turn.autoResumeAttempt >= 0 ? turn.autoResumeAttempt : 0;
     const prevIdleStreak = Number.isInteger(turn.autoResumeIdleStreak) && turn.autoResumeIdleStreak >= 0 ? turn.autoResumeIdleStreak : 0;
+    const prevDisconnectStreak =
+      Number.isInteger(turn.autoResumeDisconnectStreak) && turn.autoResumeDisconnectStreak >= 0
+        ? turn.autoResumeDisconnectStreak
+        : 0;
     const nextIdleStreak =
       reasonKind === 'autonomous'
         ? (toolMutations > 0 ? 0 : prevIdleStreak + 1)
         : (reasonKind === 'budget' ? 0 : prevIdleStreak);
+    const nextDisconnectStreak =
+      reasonKind === 'disconnect'
+        ? prevDisconnectStreak + 1
+        : (reasonKind === 'budget' || reasonKind === 'autonomous' ? 0 : prevDisconnectStreak);
     const idleStopped = reasonKind === 'autonomous' && nextIdleStreak >= this.autoResume.autonomousMaxIdleContinues;
+    const disconnectStopped =
+      reasonKind === 'disconnect' &&
+      (this.autoResume.autonomousMaxDisconnectRetries <= 0 ||
+        prevDisconnectStreak >= this.autoResume.autonomousMaxDisconnectRetries);
+    const wasDeferred = Boolean(turn.autoResumeDeferred);
 
     this.autoResuming.add(turn.id);
 
@@ -2058,7 +2170,7 @@ export class SessionHost extends EventEmitter {
         if (curSession.activeTurnId) return;
         const seqAnchor = expectedSeq ?? latestTurn.endedSeq;
         if (seqAnchor != null && curSession.lastSeq !== seqAnchor) return;
-        this.store.put('turns', turn.id, { ...latestTurn, autoResumeHandled: true });
+        this.store.put('turns', turn.id, { ...latestTurn, autoResumeHandled: true, autoResumeDeferred: false });
         this.store.append(curSession.id, { type: 'turn_notice', engine: turn.engine, ...notice });
         emitted = true;
       });
@@ -2071,6 +2183,7 @@ export class SessionHost extends EventEmitter {
     this.track(
       (async () => {
         let resumed = false;
+        let deferredForShutdown = false;
         try {
           if (idleStopped) {
             appendNoticeAndMarkHandled({
@@ -2079,6 +2192,17 @@ export class SessionHost extends EventEmitter {
               detail: `连续 ${nextIdleStreak} 轮自动续跑未产生新的文件修改或命令执行，为避免空转已自动停止。如需继续可手动点击继续执行。`,
               canContinue: true,
               continuePrompt: '请核对当前任务进度，如有未完成工作请继续推进，若已全部完成请总结并输出 [AUTONOMOUS_DONE]。',
+            });
+            return;
+          }
+          if (disconnectStopped) {
+            const limit = this.autoResume.autonomousMaxDisconnectRetries;
+            appendNoticeAndMarkHandled({
+              code: 'autonomous_disconnect_stop',
+              title: `无人值守已自动暂停（连续断连恢复已达上限 ${limit} 次）`,
+              detail: `连续因${disconnectReasonLabel(turn.error)}中断已达自动恢复上限，为避免异常空转已暂停。请检查服务端/模型状态后手动点击继续执行。`,
+              canContinue: true,
+              continuePrompt: '请先检查已有文件变更、git 状态和后台任务状态，不要重复已完成步骤，从上次中断处继续完成剩余任务。',
             });
             return;
           }
@@ -2100,27 +2224,67 @@ export class SessionHost extends EventEmitter {
             try {
               await delay(this.autoResume.delayMs, undefined, { signal: this.closeController.signal });
             } catch {
+              if (this.closing) {
+                deferredForShutdown = true;
+                markDeferredForRestart();
+              }
               return;
             }
           }
-          if (this.closing) return;
+          if (this.closing) {
+            deferredForShutdown = true;
+            markDeferredForRestart();
+            return;
+          }
           let s: any;
           let w: any;
           try {
             s = this.session(turn.sessionId);
             w = this.workspace(s.workspaceId);
           } catch {
+            clearDeferred();
             return;
           }
-          if (s.activeTurnId) return;
-          if (Array.isArray(s.pendingMessages) && s.pendingMessages.length > 0) return;
-          if (!isTimeoutResume && !s.options?.autonomous) return;
-          if (turn.endedSeq != null && s.lastSeq !== turn.endedSeq) return;
+          if (s.activeTurnId) { clearDeferred(); return; }
+          if (Array.isArray(s.pendingMessages) && s.pendingMessages.length > 0) { clearDeferred(); return; }
+          if (!isTimeoutResume && !s.options?.autonomous) { clearDeferred(); return; }
+          if (turn.endedSeq != null && s.lastSeq !== turn.endedSeq) { clearDeferred(); return; }
 
-          let remote: any;
-          try {
-            remote = await this.broker(w, 'workspace');
-          } catch {
+          const shouldWaitForWorkspace = (isDisconnectResume || wasDeferred) && this.autoResume.disconnectWaitWorkspaceMs > 0;
+          const waitDeadline = shouldWaitForWorkspace ? Date.now() + this.autoResume.disconnectWaitWorkspaceMs : 0;
+          let remote: any = null;
+          let brokerFailed = false;
+          while (true) {
+            brokerFailed = false;
+            try {
+              remote = await this.broker(w, 'workspace');
+            } catch {
+              brokerFailed = true;
+              remote = null;
+            }
+            if (this.closing) {
+              deferredForShutdown = true;
+              markDeferredForRestart();
+              return;
+            }
+            const curHasUnknown = remote
+              ? (Array.isArray(remote.unknownOperations) ? remote.unknownOperations.length > 0 : Boolean(remote.blockers?.length))
+              : false;
+            const curModeOk = remote ? ['read', 'edit', 'execute'].includes(remote.grant?.mode) : true;
+            if (!brokerFailed && remote?.confirmed && !curHasUnknown && curModeOk) break;
+            if (!brokerFailed && (curHasUnknown || !curModeOk)) break;
+            if (!shouldWaitForWorkspace || Date.now() >= waitDeadline) break;
+            try {
+              await delay(500, undefined, { signal: this.closeController.signal });
+            } catch {
+              if (this.closing) {
+                deferredForShutdown = true;
+                markDeferredForRestart();
+              }
+              return;
+            }
+          }
+          if (brokerFailed || !remote) {
             appendNoticeAndMarkHandled({
               code: 'auto_resume_skipped',
               title: isTimeoutResume ? '检测到超时中断，设备暂不可用未自动恢复' : '设备暂不可用，无人值守已暂停',
@@ -2130,13 +2294,18 @@ export class SessionHost extends EventEmitter {
             });
             return;
           }
-          if (this.closing) return;
+          if (this.closing) {
+            deferredForShutdown = true;
+            markDeferredForRestart();
+            return;
+          }
           if (
             this.config.requireDeviceBinding &&
             (remote.grant.accountId !== s.accountId ||
               remote.grant.deviceId !== s.deviceId ||
               remote.grant.workspaceId !== s.workspaceId)
           ) {
+            clearDeferred();
             return;
           }
           const hasUnknown = Array.isArray(remote.unknownOperations) ? remote.unknownOperations.length > 0 : Boolean(remote.blockers?.length);
@@ -2155,8 +2324,8 @@ export class SessionHost extends EventEmitter {
             });
             return;
           }
-          try { this.store.ensureCapacity(1024 * 1024); } catch { return; }
-          if (this.store.all('turns').length >= 2000) return;
+          try { this.store.ensureCapacity(1024 * 1024); } catch { clearDeferred(); return; }
+          if (this.store.all('turns').length >= 2000) { clearDeferred(); return; }
 
           let expectedSeq = turn.endedSeq ?? s.lastSeq;
           let autoCompacted = false;
@@ -2179,13 +2348,17 @@ export class SessionHost extends EventEmitter {
             } catch (err: any) {
               console.warn('auto-compact before autonomous continue failed:', err?.message || err);
             }
-            if (this.closing) return;
-            try { s = this.session(turn.sessionId); } catch { return; }
-            if (s.activeTurnId) return;
-            if (Array.isArray(s.pendingMessages) && s.pendingMessages.length > 0) return;
-            if (!isTimeoutResume && !s.options?.autonomous) return;
+            if (this.closing) {
+              deferredForShutdown = true;
+              markDeferredForRestart();
+              return;
+            }
+            try { s = this.session(turn.sessionId); } catch { clearDeferred(); return; }
+            if (s.activeTurnId) { clearDeferred(); return; }
+            if (Array.isArray(s.pendingMessages) && s.pendingMessages.length > 0) { clearDeferred(); return; }
+            if (!isTimeoutResume && !s.options?.autonomous) { clearDeferred(); return; }
             const afterEvents = this.store.page(s.id, expectedSeq).events;
-            if (afterEvents.some((r) => r?.event?.type && r.event.type !== 'context_compacted')) return;
+            if (afterEvents.some((r) => r?.event?.type && r.event.type !== 'context_compacted')) { clearDeferred(); return; }
             expectedSeq = s.lastSeq;
           }
 
@@ -2201,23 +2374,32 @@ export class SessionHost extends EventEmitter {
             if (expectedSeq != null && curSession.lastSeq !== expectedSeq) return null;
 
             const nextTurnId = randomUUID();
-            this.store.put('turns', turn.id, { ...latestTurn, autoResumeHandled: true, autoResumedTurnId: nextTurnId });
-            const noticeCode = isTimeoutResume ? 'auto_resume' : 'auto_continue';
+            this.store.put('turns', turn.id, {
+              ...latestTurn,
+              autoResumeHandled: true,
+              autoResumeDeferred: false,
+              autoResumedTurnId: nextTurnId,
+            });
+            const noticeCode = isTimeoutResume || isDisconnectResume ? 'auto_resume' : 'auto_continue';
             const noticeTitle = isTimeoutResume
               ? `中断后系统已自动恢复继续（第 ${nextAttempt}/${maxAttempts} 次）`
-              : `无人值守自动续跑（第 ${nextAttempt}/${maxAttempts} 次）`;
+              : isDisconnectResume
+                ? `无人值守断连后已自动恢复续跑（第 ${nextAttempt}/${maxAttempts} 次）`
+                : `无人值守自动续跑（第 ${nextAttempt}/${maxAttempts} 次）`;
             const noticeDetail = isTimeoutResume
               ? `上一回合因${timeoutReasonLabel(turn.error)}中断，服务端已自动发起续跑${autoCompacted ? '（已自动压缩上下文）' : ''}（先核对后台任务与已有进度）。`
-              : reasonKind === 'budget'
-                ? `上一回合${budgetReasonLabel(turn.budgetExhausted)}，服务端已重置工具预算并自动续跑${autoCompacted ? '（已自动压缩上下文）' : ''}。`
-                : `上一阶段已完成，无人值守模式已自动发起下一轮继续推进${autoCompacted ? '（已自动压缩上下文）' : ''}。`;
+              : isDisconnectResume
+                ? `上一回合因${disconnectReasonLabel(turn.error)}意外中断，服务端已自动恢复连接并继续推进${autoCompacted ? '（已自动压缩上下文）' : ''}。`
+                : reasonKind === 'budget'
+                  ? `上一回合${budgetReasonLabel(turn.budgetExhausted)}，服务端已重置工具预算并自动续跑${autoCompacted ? '（已自动压缩上下文）' : ''}。`
+                  : `上一阶段已完成，无人值守模式已自动发起下一轮继续推进${autoCompacted ? '（已自动压缩上下文）' : ''}。`;
             this.store.append(s.id, {
               type: 'turn_notice',
               code: noticeCode,
               engine: turn.engine,
               attempt: nextAttempt,
               maxAttempts,
-              reason: isTimeoutResume ? turn.error : (turn.budgetExhausted ?? reasonKind),
+              reason: isTimeoutResume || isDisconnectResume ? (turn.error || 'HOST_RESTARTED') : (turn.budgetExhausted ?? reasonKind),
               fromTurnId: turn.id,
               toTurnId: nextTurnId,
               title: noticeTitle,
@@ -2236,13 +2418,20 @@ export class SessionHost extends EventEmitter {
               engine: turn.engine,
               text: isTimeoutResume
                 ? buildAutoResumePrompt(turn.error, nextAttempt, maxAttempts)
-                : buildAutonomousContinuePrompt(reasonKind, turn.budgetExhausted, nextAttempt, maxAttempts, autoCompacted),
+                : buildAutonomousContinuePrompt(
+                    reasonKind,
+                    isDisconnectResume ? turn.error : turn.budgetExhausted,
+                    nextAttempt,
+                    maxAttempts,
+                    autoCompacted,
+                  ),
               attachments: [],
               calls: [],
               autoResume: true,
               autoResumeKind: reasonKind,
               autoResumeAttempt: nextAttempt,
               autoResumeIdleStreak: nextIdleStreak,
+              autoResumeDisconnectStreak: nextDisconnectStreak,
               autoResumeRootTurnId: turn.autoResumeRootTurnId ?? turn.id,
               autoResumeFromTurnId: turn.id,
               historyBefore: latestSession.lastSeq,
@@ -2254,14 +2443,18 @@ export class SessionHost extends EventEmitter {
             return created;
           });
 
-          if (!nextTurn || this.closing) return;
+          if (!nextTurn || this.closing) {
+            if (!nextTurn && !this.closing) clearDeferred();
+            return;
+          }
           resumed = true;
           this.emit('events', s.id);
           this.emit('state');
           this.scheduleAiTurn(nextTurn);
         } finally {
           this.autoResuming.delete(turn.id);
-          if (!resumed && !this.closing) {
+          if (!resumed && !deferredForShutdown && !this.closing) {
+            clearDeferred();
             this.drainPendingMessages(turn.sessionId, turn);
           }
         }

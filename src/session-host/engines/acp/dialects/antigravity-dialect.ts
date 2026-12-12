@@ -325,6 +325,10 @@ export function extractScheduleWaitMs(
       }
     }
   }
+  const cronExpr = input?.CronExpression ?? input?.cronExpression;
+  if (typeof cronExpr === 'string' && cronExpr.trim()) {
+    return Math.min(Math.max(idleTimeoutMs, 20 * 60 * 1000), maxScheduleIdleMs);
+  }
   return 0;
 }
 

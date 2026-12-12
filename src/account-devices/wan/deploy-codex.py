@@ -119,6 +119,15 @@ try:
         control("enable", "--now", "anywhere-wan-agy.socket")
     if has_claude:
         control("enable", "--now", "anywhere-wan-claude.socket")
+    needrestart_dir = Path("/etc/needrestart/conf.d")
+    if needrestart_dir.is_dir():
+        nr_conf = needrestart_dir / "99-anywhere-wan.conf"
+        nr_conf.write_text(
+            "# Prevent unattended-upgrades / needrestart from killing active Telra / Anywhere WAN\n"
+            "# session host, EasyTier network, or per-turn AI CLI sandbox services mid-turn.\n"
+            "$nrconf{override_rc}{qr(^anywhere-wan-)} = 0;\n"
+        )
+        nr_conf.chmod(0o644)
     control("restart", service)
     subprocess.run(["curl", "-fsS", "--retry", "12", "--retry-all-errors", "--retry-delay", "1", "--max-time", "4",
                     "--cacert", "/etc/anywhere-wan/ca.crt", "-o", "/dev/null", "https://127.0.0.1:18443/"], check=True)
