@@ -518,3 +518,36 @@ test('inline rename Escape cancels, blank input cancels silently, blur preserves
   assert.equal(els.sessionTitle.hidden, false);
   assert.equal(calls.notifications.at(-1), 'NETWORK_DOWN');
 });
+
+test('Phase 5 UI includes frameless 36px titlebar, Orca shell-frame card tokens, theme switcher, and unified 3-tab right tool dock', () => {
+  assert.match(indexHtml, /id="window-titlebar"/);
+  assert.match(indexHtml, /id="win-minimize"/);
+  assert.match(indexHtml, /id="win-maximize"/);
+  assert.match(indexHtml, /id="win-close"/);
+  assert.match(indexHtml, /id="titlebar-theme-btn"/);
+  assert.match(indexHtml, /id="tool-dock-toggle"/);
+  assert.match(indexHtml, /id="dock-tab-browser"/);
+  assert.match(indexHtml, /id="dock-tab-plugins"/);
+  assert.match(indexHtml, /id="dock-tab-memory"/);
+  assert.match(indexHtml, /id="dock-panel-browser"/);
+  assert.match(indexHtml, /id="dock-panel-plugins"/);
+  assert.match(indexHtml, /id="dock-panel-memory"/);
+
+  assert.match(styleCss, /--shell-frame:/);
+  assert.match(styleCss, /--shell-card-radius:/);
+  assert.match(styleCss, /--titlebar-height:\s*36px/);
+  assert.match(styleCss, /\.window-titlebar\b/);
+  assert.match(styleCss, /-webkit-app-region:\s*drag/);
+  assert.match(styleCss, /\[data-theme="dark"\]/);
+  assert.match(styleCss, /\.dock-tabs-bar\b/);
+  assert.match(styleCss, /\.thread-engine-pill\b/);
+
+  assert.match(appSrc, /windowControl/);
+  assert.match(appSrc, /applyWindowState/);
+  assert.match(appSrc, /setToolDockTab/);
+  assert.match(appSrc, /renderDockContextCard/);
+  assert.match(appSrc, /renderDockPluginsPanel/);
+  assert.match(appSrc, /loadDockMemoryPanel/);
+  assert.match(appSrc, /initThemeControls/);
+});
+

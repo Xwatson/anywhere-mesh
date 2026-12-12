@@ -68,7 +68,31 @@
   <symbol id="i-zoom-out" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5M7.5 10.5h6"/></symbol>
   <symbol id="i-steer" viewBox="0 0 24 24"><path d="M13 3 4.5 14h6.5l-1 7L19.5 10H13z"/></symbol>
   <symbol id="i-queue" viewBox="0 0 24 24"><path d="M4 7h12M4 12h12M4 17h7m5-1h5m-2.5-2.5v5"/></symbol>
+  <symbol id="i-panel-right" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></symbol>
+  <symbol id="i-brain" viewBox="0 0 24 24"><path d="M9.5 4.5a3.5 3.5 0 0 0-3.3 4.6A3.2 3.2 0 0 0 5 15a3.4 3.4 0 0 0 4.5 4.5M14.5 4.5a3.5 3.5 0 0 1 3.3 4.6A3.2 3.2 0 0 1 19 15a3.4 3.4 0 0 1-4.5 4.5M12 4.5v15M8.5 9.5h3.5M12 14h3.5"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.2"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0"/><circle cx="16.8" cy="9.5" r="2.5"/><path d="M16.5 14.2a4.3 4.3 0 0 1 4 4.8"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 19h16M7 16v-5m5 5V7m5 9v-8"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 3v2m0 14v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M3 12h2m14 0h2M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></symbol>
+  <symbol id="i-win-min" viewBox="0 0 16 16"><path d="M3.5 8.5h9"/></symbol>
+  <symbol id="i-win-max" viewBox="0 0 16 16"><rect x="3.5" y="3.5" width="9" height="9" rx="1.4"/></symbol>
+  <symbol id="i-win-restore" viewBox="0 0 16 16"><rect x="3" y="5" width="7.5" height="7.5" rx="1.2"/><path d="M5.5 5V4.2A1.2 1.2 0 0 1 6.7 3h5.1A1.2 1.2 0 0 1 13 4.2v5.1a1.2 1.2 0 0 1-1.2 1.2H10.5"/></symbol>
+  <symbol id="i-win-close" viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></symbol>
 </defs></svg>
+<header id="window-titlebar" class="window-titlebar" aria-label="窗口标题栏" hidden>
+  <div class="titlebar-left">
+    <span class="brand-mark titlebar-brand-mark" aria-hidden="true"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-brand"></use></svg></span>
+    <span class="titlebar-name">Telra</span>
+    <span id="titlebar-subtitle" class="titlebar-subtitle" hidden></span>
+  </div>
+  <div id="titlebar-drag" class="titlebar-drag" aria-hidden="true"></div>
+  <div class="titlebar-controls">
+    <button id="titlebar-theme-btn" class="titlebar-btn titlebar-util-btn" type="button" title="切换浅色/深色主题" aria-label="切换浅色/深色主题"><svg class="icon" aria-hidden="true" focusable="false"><use id="titlebar-theme-icon" href="#i-moon"></use></svg></button>
+    <button id="win-minimize" class="titlebar-btn" type="button" title="最小化" aria-label="最小化"><svg class="icon win-icon" aria-hidden="true" focusable="false"><use href="#i-win-min"></use></svg></button>
+    <button id="win-maximize" class="titlebar-btn" type="button" title="最大化" aria-label="最大化"><svg class="icon win-icon" aria-hidden="true" focusable="false"><use id="win-maximize-icon" href="#i-win-max"></use></svg></button>
+    <button id="win-close" class="titlebar-btn win-close-btn" type="button" title="关闭窗口" aria-label="关闭窗口"><svg class="icon win-icon" aria-hidden="true" focusable="false"><use href="#i-win-close"></use></svg></button>
+  </div>
+</header>
 <main id="signin">
   <div class="wordmark login-brand"><span class="brand-mark" aria-hidden="true"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-brand"></use></svg></span><span>Telra</span></div>
   <section id="restoring" aria-labelledby="restore-title" hidden>
@@ -107,7 +131,10 @@
   <button id="rail-scrim" aria-label="关闭侧栏" tabindex="-1" hidden></button>
   <aside id="rail" aria-label="工作区侧栏">
     <div class="rail-head"><div class="wordmark"><span class="brand-mark" aria-hidden="true"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-brand"></use></svg></span><span>Telra</span></div>
-      <button id="hide-rail" class="icon-button" title="收起侧栏" aria-label="收起侧栏"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-panel"></use></svg></button>
+      <div class="rail-head-actions">
+        <button id="rail-theme-btn" class="icon-button" type="button" title="切换浅色/深色主题" aria-label="切换浅色/深色主题"><svg class="icon" aria-hidden="true" focusable="false"><use id="rail-theme-icon" href="#i-moon"></use></svg></button>
+        <button id="hide-rail" class="icon-button" title="收起侧栏" aria-label="收起侧栏"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-panel"></use></svg></button>
+      </div>
     </div>
     <nav class="rail-actions" aria-label="对话">
       <button id="new-chat" class="nav-action new-action"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-new"></use></svg><span>新对话</span><kbd aria-hidden="true">Ctrl N</kbd></button>
@@ -139,6 +166,7 @@
           <span id="browser-dock-label">浏览器</span>
         </button>
         <button id="device-status" class="presence-chip" aria-haspopup="dialog"><i id="status-dot" class="dot"></i><span id="target">本机</span><span id="presence">连接中</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-down"></use></svg></button>
+        <button id="tool-dock-toggle" class="icon-button topbar-dock-btn" type="button" aria-pressed="false" title="打开右侧工具面板（浏览器 / 插件 / 记忆）" aria-label="打开右侧工具面板"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-panel-right"></use></svg></button>
       </div>
     </header>
     <div class="workspace-stage">
@@ -238,12 +266,12 @@
         <div class="management-title-group">
           <h1>系统管理</h1>
           <div class="admin-tabs" role="tablist" aria-label="管理分类">
-            <button id="admin-tab-users" class="admin-tab active" type="button" role="tab" aria-selected="true">账号管理</button>
-            <button id="admin-tab-devices" class="admin-tab" type="button" role="tab" aria-selected="false">设备管理</button>
-            <button id="admin-tab-usage" class="admin-tab" type="button" role="tab" aria-selected="false">用量统计</button>
+            <button id="admin-tab-users" class="admin-tab active" type="button" role="tab" aria-selected="true"><svg class="icon tab-icon" aria-hidden="true" focusable="false"><use href="#i-users"></use></svg><span>账号管理</span></button>
+            <button id="admin-tab-devices" class="admin-tab" type="button" role="tab" aria-selected="false"><svg class="icon tab-icon" aria-hidden="true" focusable="false"><use href="#i-devices"></use></svg><span>设备管理</span></button>
+            <button id="admin-tab-usage" class="admin-tab" type="button" role="tab" aria-selected="false"><svg class="icon tab-icon" aria-hidden="true" focusable="false"><use href="#i-chart"></use></svg><span>用量统计</span></button>
           </div>
         </div>
-        <button id="back-chat" class="secondary">返回对话</button>
+        <button id="back-chat" class="secondary"><svg class="icon btn-icon" aria-hidden="true" focusable="false"><use href="#i-back"></use></svg><span>返回对话</span></button>
       </div>
       <p id="admin-feedback" class="admin-feedback" role="status" hidden></p>
       <p id="fleet-error" class="error-banner" role="status" hidden>暂时无法同步管理数据，稍后会自动重试。</p>
@@ -280,44 +308,115 @@
       </div>
     </section>
       </div>
-      <div id="browser-resizer" class="browser-resizer" role="separator" aria-orientation="vertical" aria-label="调整侧边浏览器宽度" tabindex="0" hidden></div>
-      <aside id="browser-dock" class="browser-dock" aria-label="内置开发浏览器" hidden>
-        <div class="browser-dock-bar">
-          <div class="browser-dock-nav">
-            <button id="browser-nav-back" class="icon-button browser-dock-btn" type="button" title="后退" aria-label="后退" disabled><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-back"></use></svg></button>
-            <button id="browser-nav-forward" class="icon-button browser-dock-btn" type="button" title="前进" aria-label="前进" disabled><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
-            <button id="browser-nav-reload" class="icon-button browser-dock-btn" type="button" title="刷新" aria-label="刷新"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg></button>
+      <div id="browser-resizer" class="browser-resizer" role="separator" aria-orientation="vertical" aria-label="调整右侧工具面板宽度" tabindex="0" hidden></div>
+      <aside id="browser-dock" class="browser-dock" aria-label="右侧工具面板" hidden>
+        <div class="dock-tabs-bar" role="tablist" aria-label="右侧工具分类">
+          <div class="dock-tabs">
+            <button id="dock-tab-browser" class="dock-tab active" type="button" role="tab" aria-selected="true" hidden>
+              <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-globe"></use></svg>
+              <span>浏览器</span>
+            </button>
+            <button id="dock-tab-plugins" class="dock-tab" type="button" role="tab" aria-selected="false" hidden>
+              <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plug"></use></svg>
+              <span>插件</span>
+              <span id="dock-plugins-badge" class="dock-tab-badge" hidden>0</span>
+            </button>
+            <button id="dock-tab-memory" class="dock-tab" type="button" role="tab" aria-selected="false">
+              <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-brain"></use></svg>
+              <span>记忆与上下文</span>
+            </button>
           </div>
-          <form id="browser-url-form" class="browser-url-form">
-            <input id="browser-url-input" type="text" inputmode="url" spellcheck="false" autocomplete="off" maxlength="4096" aria-label="内置浏览器地址栏" placeholder="输入网址，例如 http://localhost:3000">
-          </form>
-          <select id="browser-tab-select" class="browser-tab-select" aria-label="切换标签页" title="切换标签页" hidden></select>
-          <button id="browser-dock-close" class="icon-button browser-dock-btn" type="button" title="收起侧边浏览器" aria-label="收起侧边浏览器"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>
+          <button id="browser-dock-close" class="icon-button browser-dock-btn" type="button" title="收起右侧工具面板" aria-label="收起右侧工具面板"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>
         </div>
-        <div id="browser-viewport" class="browser-viewport">
-          <div id="browser-empty-state" class="browser-empty-state">
-            <div class="browser-empty-icon" aria-hidden="true"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-globe"></use></svg></div>
-            <strong>内置浏览器已就绪</strong>
-            <p>可在上方地址栏输入网址，或让 AI 打开网页进行预览与联调。</p>
+
+        <section id="dock-panel-browser" class="dock-panel dock-panel-browser" role="tabpanel" aria-labelledby="dock-tab-browser">
+          <div class="browser-dock-bar">
+            <div class="browser-dock-nav">
+              <button id="browser-nav-back" class="icon-button browser-dock-btn" type="button" title="后退" aria-label="后退" disabled><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-back"></use></svg></button>
+              <button id="browser-nav-forward" class="icon-button browser-dock-btn" type="button" title="前进" aria-label="前进" disabled><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
+              <button id="browser-nav-reload" class="icon-button browser-dock-btn" type="button" title="刷新" aria-label="刷新"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg></button>
+            </div>
+            <form id="browser-url-form" class="browser-url-form">
+              <input id="browser-url-input" type="text" inputmode="url" spellcheck="false" autocomplete="off" maxlength="4096" aria-label="内置浏览器地址栏" placeholder="输入网址，例如 http://localhost:3000">
+            </form>
+            <select id="browser-tab-select" class="browser-tab-select" aria-label="切换标签页" title="切换标签页" hidden></select>
           </div>
-        </div>
+          <div id="browser-viewport" class="browser-viewport">
+            <div id="browser-empty-state" class="browser-empty-state">
+              <div class="browser-empty-icon" aria-hidden="true"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-globe"></use></svg></div>
+              <strong>内置浏览器已就绪</strong>
+              <p>可在上方地址栏输入网址，或让 AI 打开网页进行预览与联调。</p>
+            </div>
+          </div>
+        </section>
+
+        <section id="dock-panel-plugins" class="dock-panel dock-panel-scroll" role="tabpanel" aria-labelledby="dock-tab-plugins" hidden>
+          <div class="dock-section-head">
+            <div class="dock-section-title">
+              <strong>本地 MCP 插件与工具</strong>
+              <small id="dock-plugins-summary" class="muted">本机工具与服务状态</small>
+            </div>
+            <div class="dock-section-actions">
+              <button id="dock-plugins-refresh" class="icon-button browser-dock-btn" type="button" title="刷新插件状态" aria-label="刷新插件状态"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg></button>
+              <button id="dock-plugins-manage" class="secondary dock-mini-btn" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-sliders"></use></svg><span>管理</span></button>
+            </div>
+          </div>
+          <div id="dock-plugins-list" class="dock-list"></div>
+        </section>
+
+        <section id="dock-panel-memory" class="dock-panel dock-panel-scroll" role="tabpanel" aria-labelledby="dock-tab-memory" hidden>
+          <div class="dock-card dock-ctx-card">
+            <div class="dock-card-head">
+              <span class="dock-card-title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-gauge"></use></svg><span>当前会话上下文</span></span>
+              <strong id="dock-ctx-pct" class="dock-ctx-pct">—</strong>
+            </div>
+            <div class="ctx-pop-bar"><div id="dock-ctx-fill" class="ctx-pop-fill"></div></div>
+            <div id="dock-ctx-usage" class="dock-ctx-usage">选择或发起对话后查看上下文用量</div>
+            <div class="dock-ctx-actions">
+              <button id="dock-ctx-compact-btn" class="secondary dock-mini-btn" type="button" disabled><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-compress"></use></svg><span id="dock-ctx-compact-label">压缩上下文</span></button>
+              <span id="dock-ctx-status" class="muted dock-ctx-status"></span>
+            </div>
+          </div>
+          <div class="dock-card dock-mem-card">
+            <div class="dock-card-head">
+              <div class="dock-subtabs" role="tablist" aria-label="记忆作用域">
+                <button id="dock-mem-scope-workspace" class="dock-subtab active" type="button" role="tab" aria-selected="true"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-folder"></use></svg><span>项目记忆</span></button>
+                <button id="dock-mem-scope-user" class="dock-subtab" type="button" role="tab" aria-selected="false"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-spark"></use></svg><span>全局偏好</span></button>
+              </div>
+              <button id="dock-mem-refresh" class="icon-button browser-dock-btn" type="button" title="刷新记忆" aria-label="刷新记忆"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg></button>
+            </div>
+            <div class="dock-mem-meta">
+              <span id="dock-mem-quota" class="memory-quota"></span>
+              <button id="dock-mem-open-dialog" class="dock-link-btn" type="button">完整编辑</button>
+            </div>
+            <div id="dock-mem-list" class="dock-mem-list"></div>
+            <form id="dock-mem-form" class="dock-mem-form">
+              <input id="dock-mem-key" type="text" maxlength="80" placeholder="记忆键（如 deploy、code-style）" autocomplete="off">
+              <textarea id="dock-mem-content" rows="2" maxlength="500" placeholder="快速添加一条记忆要点…"></textarea>
+              <div class="dock-mem-form-foot">
+                <span id="dock-mem-feedback" class="muted"></span>
+                <button id="dock-mem-save" class="primary dock-mini-btn" type="submit"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plus"></use></svg><span>保存</span></button>
+              </div>
+            </form>
+          </div>
+        </section>
       </aside>
     </div>
   </section>
 </main>
 
 <dialog id="search-dialog" aria-labelledby="search-heading">
-  <div class="dialog-head"><h2 id="search-heading">搜索会话</h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
+  <div class="dialog-head"><h2 id="search-heading" class="dialog-title-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-search"></use></svg><span>搜索会话</span></h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
   <label class="search-field"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-search"></use></svg><input id="search-input" type="search" autocomplete="off" aria-label="搜索会话、项目或设备" placeholder="搜索会话、项目或设备"></label>
   <div id="search-results" class="dialog-list"></div>
 </dialog>
 <dialog id="devices-dialog" aria-labelledby="devices-heading">
-  <div class="dialog-head"><h2 id="devices-heading">我的设备</h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
+  <div class="dialog-head"><h2 id="devices-heading" class="dialog-title-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-devices"></use></svg><span>我的设备</span></h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
   <p id="devices-session-note" class="devices-session-note" hidden></p>
   <div id="devices" class="dialog-list"></div>
 </dialog>
 <dialog id="account-dialog" aria-labelledby="account-heading">
-  <div class="dialog-head"><h2 id="account-heading">账户</h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
+  <div class="dialog-head"><h2 id="account-heading" class="dialog-title-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-users"></use></svg><span>账户</span></h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
   <p id="signed-user" class="account-info"></p>
   <p id="account-feedback" role="status"></p>
   <button class="menu-row" id="settings-project"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-lock"></use></svg><span>本机项目权限</span><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-right"></use></svg></button>
@@ -349,7 +448,7 @@
   </form>
 </dialog>
 <dialog id="project-dialog" class="project-dialog" aria-labelledby="project-heading">
-  <div class="dialog-head"><h2 id="project-heading">项目与权限</h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
+  <div class="dialog-head"><h2 id="project-heading" class="dialog-title-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-folder"></use></svg><span>项目与权限</span></h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
   <div class="dialog-body">
     <label for="project" id="project-caption">本机项目</label><select id="project"></select>
     <p id="project-identity"></p>
@@ -368,7 +467,7 @@
         </div>
         <button id="project-memory-clear" class="secondary danger-text memory-clear-btn" type="button" hidden>清空</button>
       </div>
-      <p class="memory-hint">跨会话自动加载（Codex / Antigravity 共享）；新会话首轮也会自动读取项目根目录的 AGENTS.md / CLAUDE.md / GEMINI.md。</p>
+      <p class="memory-hint">跨会话自动加载（Codex / Antigravity / Claude 共享）；新会话首轮也会自动读取项目根目录的 AGENTS.md / CLAUDE.md / GEMINI.md。</p>
       <div id="project-memory-list" class="memory-list"></div>
       <div class="memory-editor">
         <input id="project-memory-key" type="text" maxlength="80" placeholder="主题键（如 deploy、代码规范）" autocomplete="off">
@@ -391,7 +490,7 @@
   </div>
 </dialog>
 <dialog id="user-memory-dialog" class="memory-dialog" aria-labelledby="user-memory-heading">
-  <div class="dialog-head"><h2 id="user-memory-heading">全局偏好记忆</h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
+  <div class="dialog-head"><h2 id="user-memory-heading" class="dialog-title-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-brain"></use></svg><span>全局偏好记忆</span></h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
   <div class="dialog-body">
     <div class="memory-head">
       <span id="user-memory-quota" class="memory-quota"></span>
@@ -480,7 +579,7 @@
 </dialog>
 <dialog id="quota-dialog" class="quota-dialog" aria-labelledby="quota-heading">
   <div class="dialog-head">
-    <h2 id="quota-heading">使用额度</h2>
+    <h2 id="quota-heading" class="dialog-title-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-gauge"></use></svg><span>使用额度</span></h2>
     <div class="quota-head-actions">
       <button id="refresh-quota" class="icon-button" type="button" title="刷新额度" aria-label="刷新额度"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg></button>
       <button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>

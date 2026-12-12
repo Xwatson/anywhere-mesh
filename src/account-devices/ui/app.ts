@@ -292,6 +292,17 @@ let browserDockOpen = false;
 let browserDockSyncRaf: any = null;
 let browserDockLastSyncKey = '';
 let browserDockDragging = false;
+let toolDockTab: 'browser' | 'plugins' | 'memory' = native ? 'browser' : 'memory';
+let dockMemoryScope: 'workspace' | 'user' = 'workspace';
+let dockMemoryToken = 0;
+let dockMemoryLoadedKey = '';
+let windowState: { maximized: boolean; fullscreen: boolean; platform: string; frameless: boolean } = {
+  maximized: false,
+  fullscreen: false,
+  platform: native?.platform || '',
+  frameless: Boolean(native?.frameless),
+};
+const THEME_STORAGE_KEY = 'telra-theme';
 const BROWSER_DOCK_WIDTH_KEY = 'anywhere-browser-dock-width';
 const RAIL_WIDTH_KEY = 'anywhere-rail-width';
 const RAIL_DEFAULT_WIDTH = 252;
@@ -1189,13 +1200,14 @@ function tickQueueCountdowns() {
 setInterval(tickQueueCountdowns, 250);
 
 function applyStreamMessage(msg) {
+  if (msg?.type === 'window_state') { applyWindowState(msg.payload); return; }
   if (msg?.type === 'connect_progress') { updateConnectProgress(msg.payload); return; }
   if (msg?.type === 'update_state') { applyUpdateState(msg.payload); return; }
   if (msg?.type === 'browser_state') {
     if (state) state.localBrowser = msg.payload;
     renderBrowserSummary();
-    if (!msg.payload?.builtin?.enabled && !browserDockState?.hasActivePage && browserDockOpen) {
-      browserDockOpen = false;
+    if (!msg.payload?.builtin?.enabled && !browserDockState?.hasActivePage && browserDockOpen && toolDockTab === 'browser') {
+      toolDockTab = native ? 'plugins' : 'memory';
     }
     renderBrowserDockUI();
     if ($('browser-dialog')?.open) void refreshBrowserStatus();
@@ -1204,8 +1216,10 @@ function applyStreamMessage(msg) {
   if (msg?.type === 'plugins_state') {
     if (state) state.localPlugins = msg.payload;
     renderPluginsSummary();
+    renderBrowserDockUI();
     if ($('devices-dialog')?.open) renderDevices();
     if ($('plugins-dialog')?.open && !pluginsBusy) void refreshPluginsStatus();
+    if (browserDockOpen && toolDockTab === 'plugins' && !pluginsBusy) void refreshPluginsStatus();
     return;
   }
   if (msg?.type === 'builtin_browser_state') {
@@ -2439,6 +2453,16 @@ function createThreadRow(s) {
   b.dataset.session = s.id;
   b.title = online ? `${s.title}（双击重命名）` : s.title;
   b.append(element('span', s.title));
+  if (s.options?.autonomous) {
+    const autoDot = element('i', undefined, 'thread-auto-dot');
+    autoDot.title = '无人值守模式已开启';
+    autoDot.setAttribute('aria-label', '无人值守');
+    b.append(autoDot);
+  }
+  const agentTag = s.options?.agent === 'claude' ? 'Claude' : s.options?.agent === 'antigravity' ? 'Agy' : s.options?.agent === 'codex' ? 'Codex' : '';
+  if (agentTag) {
+    b.append(element('span', agentTag, 'thread-engine-pill'));
+  }
   appendThreadStatusIndicator(b, s);
   if (selected === s.id && tab === 'chat') b.setAttribute('aria-current', 'page');
   b.onclick = e => {
@@ -2780,7 +2804,7 @@ function renderQuotaSummary() {
   const engines = availableEngines();
   btn.hidden = !engines.length;
   if (!engines.length) return;
-  const list = quotaData?.engines ?? [];
+  const list = Array.isArray(quotaData?.engines) ? quotaData.engines : [];
   const active = list.find(e => e.engine === activeEngine() && e.status === 'ok' && e.groups?.length);
   const pool = active ? [active] : list.filter(e => e.status === 'ok' && e.groups?.length);
   const remaining = pool.flatMap(e => e.groups.flatMap(g => g.windows.map(w => w.remainingPercent))).filter(n => typeof n === 'number');
@@ -3500,7 +3524,7 @@ function renderContextMeter() {
       ? '根据最近一次回复的用量计算，不额外请求'
       : '发送一条消息后自动统计当前上下文用量';
 
-  const hasThread = Boolean(s.codexThreadId || s.agySessionId);
+  const hasThread = Boolean(s.codexThreadId || s.agySessionId || s.claudeSessionId);
   const compactBtn = $('ctx-compact-btn');
   compactBtn.disabled = !online || busy || isCompacting || Boolean(s.activeTurn) || !hasThread;
   $('ctx-compact-label').textContent = isCompacting ? '正在压缩…' : '压缩上下文';
@@ -3518,6 +3542,7 @@ function renderContextMeter() {
   stEl.textContent = showStatus ? compactStatusText : '';
   stEl.className = 'ctx-compact-status' + (compactStatusKind ? ' ' + compactStatusKind : '');
   if (ctxPopoverOpen && !pop.hidden) positionCtxPopover();
+  renderDockContextCard();
 }
 async function triggerCompactContext() {
   const s = thread();
@@ -3764,6 +3789,12 @@ function render() {
   $('status-dot').className = 'dot ' + (d?.online && online ? 'online' : 'offline');
   $('status-dot').hidden = !d;
   $('device-status').title = d ? deviceName(d) + ' · ' + status(d) : '我的设备';
+  const tbSub = $('titlebar-subtitle');
+  if (tbSub) {
+    const subText = p ? `${p.label} · ${deviceName(d)}` : (d ? deviceName(d) : '');
+    tbSub.textContent = subText;
+    tbSub.hidden = !subText;
+  }
   renderNotice(s, p, d);
   $('chat').classList.toggle('home', home);
   $('welcome').hidden = !home; $('welcome-title').textContent = webEmpty ? '从桌面开启对话' : '从哪里开始？';
@@ -6960,6 +6991,7 @@ function renderPluginsDialog() {
   const regBtn = $('plugins-registry-btn');
   if (regBtn) regBtn.disabled = pluginsBusy || pluginsRegistrySearching;
   renderPluginsSummary();
+  renderDockPluginsPanel();
 }
 
 async function refreshPluginsStatus() {
@@ -7148,7 +7180,7 @@ function applySavedBrowserDockWidth() {
 function syncBrowserDockNow(force = false) {
   if (!native) return;
   const canShow = Boolean(state?.user && !$('app').hidden && tab === 'chat' && (isBuiltinBrowserEnabled() || browserDockState?.hasActivePage));
-  const open = Boolean(canShow && browserDockOpen);
+  const open = Boolean(canShow && browserDockOpen && toolDockTab === 'browser');
   const covered = !open || isBrowserDockCovered();
   let bounds;
   if (open) {
@@ -7187,38 +7219,261 @@ function scheduleBrowserDockSync(force = false) {
   });
 }
 
-function setBrowserDockOpen(open) {
+function canUseDockBrowserTab() {
+  return Boolean(native && (isBuiltinBrowserEnabled() || browserDockState?.hasActivePage));
+}
+
+function resolveAvailableDockTab(preferred?: 'browser' | 'plugins' | 'memory'): 'browser' | 'plugins' | 'memory' {
+  if (preferred === 'browser' && canUseDockBrowserTab()) return 'browser';
+  if (preferred === 'plugins' && native) return 'plugins';
+  if (preferred === 'memory') return 'memory';
+  if (toolDockTab === 'browser' && canUseDockBrowserTab()) return 'browser';
+  if (toolDockTab === 'plugins' && native) return 'plugins';
+  if (canUseDockBrowserTab()) return 'browser';
+  if (native) return 'plugins';
+  return 'memory';
+}
+
+function setToolDockTab(nextTab: 'browser' | 'plugins' | 'memory') {
+  toolDockTab = resolveAvailableDockTab(nextTab);
+  renderBrowserDockUI();
+  scheduleBrowserDockSync(true);
+  if (browserDockOpen && toolDockTab === 'plugins' && native && !pluginsStatus && !pluginsBusy) {
+    void refreshPluginsStatus();
+  }
+  if (browserDockOpen && toolDockTab === 'memory') {
+    void loadDockMemoryPanel(true);
+  }
+}
+
+function setBrowserDockOpen(open: boolean, preferredTab?: 'browser' | 'plugins' | 'memory') {
   const next = Boolean(open);
-  if (next && !narrow.matches && window.innerWidth < 1160) {
-    $('app').classList.add('folded');
+  if (next) {
+    toolDockTab = resolveAvailableDockTab(preferredTab ?? toolDockTab);
+    if (!narrow.matches && window.innerWidth < 1180) {
+      $('app').classList.add('folded');
+    }
   }
   browserDockOpen = next;
   renderBrowserDockUI();
   scheduleBrowserDockSync(true);
+  if (next && toolDockTab === 'plugins' && native && !pluginsStatus && !pluginsBusy) {
+    void refreshPluginsStatus();
+  }
+  if (next && toolDockTab === 'memory') {
+    void loadDockMemoryPanel(true);
+  }
+}
+
+function renderDockContextCard() {
+  const card = document.querySelector('#dock-panel-memory .dock-ctx-card');
+  const pctEl = $('dock-ctx-pct');
+  const fillEl = $('dock-ctx-fill');
+  const usageEl = $('dock-ctx-usage');
+  const btn = $('dock-ctx-compact-btn');
+  const label = $('dock-ctx-compact-label');
+  const stEl = $('dock-ctx-status');
+  if (!card || !pctEl || !fillEl || !usageEl || !btn) return;
+  const s = thread();
+  const eng = activeEngine();
+  const hasAI = Boolean(eng && eng !== 'mock');
+  if (!state?.user || !s || !hasAI) {
+    card.className = 'dock-card dock-ctx-card';
+    pctEl.textContent = '—';
+    fillEl.style.width = '0%';
+    usageEl.textContent = '选择或发起对话后查看当前会话上下文用量';
+    btn.disabled = true;
+    if (label) label.textContent = '压缩上下文';
+    if (stEl) stEl.textContent = '';
+    return;
+  }
+  const ctx = resolveSessionContext(s);
+  const hasUsed = Boolean(ctx && typeof ctx.used === 'number');
+  const win = ctx?.window ?? null;
+  const pct = hasUsed && win > 0 ? Math.min(100, Math.max(0, Math.round((ctx.used / win) * 100))) : null;
+  const level = pct == null ? '' : pct >= 85 ? 'danger' : pct >= 65 ? 'warn' : '';
+  const isCompacting = Boolean(compactingSessionId === s.id || s.compacting);
+  card.className = 'dock-card dock-ctx-card' + (level ? ' ' + level : '');
+  pctEl.textContent = pct != null ? pct + '%' : '—';
+  fillEl.style.width = (pct ?? 0) + '%';
+  usageEl.textContent = hasUsed
+    ? (win ? `已使用 ${formatTokenCount(ctx.used)} / ${formatTokenCount(win)} tokens` : `已使用 ${formatTokenCount(ctx.used)} tokens`)
+    : '发送一条消息后自动统计上下文用量';
+  const hasThread = Boolean(s.codexThreadId || s.agySessionId || s.claudeSessionId);
+  btn.disabled = !online || busy || isCompacting || Boolean(s.activeTurn) || !hasThread;
+  if (label) label.textContent = isCompacting ? '正在压缩…' : '压缩上下文';
+  if (stEl) {
+    const showStatus = compactStatusSessionId === s.id && Boolean(compactStatusText);
+    stEl.textContent = showStatus ? compactStatusText : (ctx?.compactedAt ? '已压缩历史上下文' : '');
+  }
+}
+
+function renderDockPluginsPanel() {
+  const listEl = $('dock-plugins-list');
+  const summaryEl = $('dock-plugins-summary');
+  const badgeEl = $('dock-plugins-badge');
+  if (!listEl) return;
+  const sum = pluginsStatus?.summary ?? state?.localPlugins ?? null;
+  const enabledCount = Number(sum?.enabledCount ?? 0);
+  if (badgeEl) {
+    badgeEl.hidden = enabledCount <= 0;
+    badgeEl.textContent = String(enabledCount);
+  }
+  if (summaryEl) {
+    summaryEl.textContent = sum
+      ? `已启用 ${enabledCount} / ${Number(sum.totalCount ?? pluginsStatus?.plugins?.length ?? 0)} 个插件 · ${Number(sum.toolCount ?? 0)} 个工具`
+      : '本机 MCP 插件与工具';
+  }
+  if (!native) {
+    listEl.replaceChildren(element('p', '本地 MCP 插件仅在桌面客户端可用。', 'list-empty'));
+    return;
+  }
+  const items = Array.isArray(pluginsStatus?.plugins) ? pluginsStatus.plugins : [];
+  if (!items.length) {
+    const empty = element('div', undefined, 'dock-card');
+    empty.append(
+      element('p', pluginsStatus ? '尚未安装本地 MCP 插件。可点击右上角「管理」从预设或官方 Registry 一键安装。' : '正在读取本机插件列表…', 'dock-plugin-desc'),
+    );
+    listEl.replaceChildren(empty);
+    return;
+  }
+  listEl.replaceChildren(...items.map(plugin => {
+    const card = element('article', undefined, 'dock-plugin-row');
+    const head = element('div', undefined, 'dock-plugin-head');
+    const titleWrap = element('div', undefined, 'dock-plugin-title');
+    titleWrap.append(element('strong', plugin.name || plugin.id));
+    if (plugin.status === 'connected') titleWrap.append(element('span', '已连接', 'browser-pill on'));
+    else if (plugin.status === 'error') titleWrap.append(element('span', '异常', 'browser-pill warn'));
+    const toggleLabel = element('label', undefined, 'toggle-switch');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = Boolean(plugin.enabled);
+    cb.disabled = pluginsBusy;
+    cb.setAttribute('aria-label', `切换插件 ${plugin.name || plugin.id}`);
+    cb.onchange = (e: any) => {
+      const nextOn = Boolean(e.target.checked);
+      if (nextOn && plugin.risk === 'high') {
+        const ok = confirm(`「${plugin.name}」属于高权限插件。确定启用吗？`);
+        if (!ok) { e.target.checked = false; return; }
+      }
+      void runPluginAction(async () => {
+        const res = await action('pluginsSetEnabled', { pluginId: plugin.id, enabled: nextOn });
+        if (res?.status) pluginsStatus = res.status;
+        return res?.status ?? null;
+      });
+    };
+    toggleLabel.append(cb, element('span', undefined, 'toggle-track'));
+    head.append(titleWrap, toggleLabel);
+    card.append(head);
+    if (plugin.description) card.append(element('p', plugin.description, 'dock-plugin-desc'));
+    const foot = element('div', undefined, 'dock-plugin-foot');
+    const enabledTools = (plugin.tools || []).filter(t => t.enabled && !t.blockedByReadOnly).length;
+    foot.append(element('span', `${plugin.transport === 'http' ? 'HTTP' : 'stdio'} · ${enabledTools} 工具`));
+    const testBtn = element('button', '测试', 'dock-link-btn');
+    testBtn.type = 'button';
+    testBtn.disabled = pluginsBusy;
+    testBtn.onclick = () => void runPluginAction(async () => {
+      const res = await action('pluginsTest', { pluginId: plugin.id });
+      if (res?.status) pluginsStatus = res.status;
+      return res?.status ?? null;
+    });
+    foot.append(testBtn);
+    card.append(foot);
+    return card;
+  }));
+}
+
+function renderDockMemoryItems(scope: 'workspace' | 'user', workspaceId: string | null, data: any) {
+  const listEl = $('dock-mem-list');
+  const quotaEl = $('dock-mem-quota');
+  if (!listEl || !quotaEl) return;
+  const limits = data?.limits ?? (scope === 'user' ? { maxItems: 10, maxTotalBytes: 2048 } : { maxItems: 30, maxTotalBytes: 8192 });
+  quotaEl.textContent = `${data?.count ?? 0}/${limits.maxItems} 条 · ${fmtSize(data?.usedBytes ?? 0)} / ${fmtSize(limits.maxTotalBytes)}`;
+  const items = Array.isArray(data?.items) ? data.items : [];
+  if (!items.length) {
+    listEl.replaceChildren(element('p', scope === 'user' ? '暂无全局偏好。' : '当前项目暂无记忆，可在下方快速添加。', 'list-empty memory-empty'));
+    return;
+  }
+  listEl.replaceChildren(...items.map(item => {
+    const card = element('div', undefined, 'memory-item');
+    const head = element('div', undefined, 'memory-item-head');
+    head.append(element('strong', item.key));
+    const delBtn = element('button', '删除', 'memory-item-btn danger-text');
+    delBtn.type = 'button';
+    delBtn.onclick = () => {
+      void (async () => {
+        try {
+          await action('memoriesDelete', { scope, ...(workspaceId ? { workspaceId } : {}), key: item.key });
+          await loadDockMemoryPanel(true);
+        } catch (err: any) {
+          if ($('dock-mem-feedback')) $('dock-mem-feedback').textContent = message(err);
+        }
+      })();
+    };
+    head.append(delBtn);
+    card.append(head, element('p', item.content, 'memory-item-body'));
+    return card;
+  }));
+}
+
+async function loadDockMemoryPanel(force = false) {
+  if (!state?.user || !browserDockOpen || toolDockTab !== 'memory') return;
+  const p = project();
+  const scope: 'workspace' | 'user' = dockMemoryScope === 'workspace' && p ? 'workspace' : 'user';
+  const wsId = scope === 'workspace' ? p.id : null;
+  const key = `${state.user.id}:${scope}:${wsId || ''}`;
+  const wsBtn = $('dock-mem-scope-workspace');
+  const userBtn = $('dock-mem-scope-user');
+  if (wsBtn) {
+    wsBtn.disabled = !p;
+    wsBtn.classList.toggle('active', scope === 'workspace');
+    wsBtn.setAttribute('aria-selected', String(scope === 'workspace'));
+  }
+  if (userBtn) {
+    userBtn.classList.toggle('active', scope === 'user');
+    userBtn.setAttribute('aria-selected', String(scope === 'user'));
+  }
+  const contentInput = $('dock-mem-content');
+  if (contentInput) contentInput.maxLength = scope === 'user' ? 300 : 500;
+  if (!force && key === dockMemoryLoadedKey) return;
+  dockMemoryLoadedKey = key;
+  const token = ++dockMemoryToken;
+  const listEl = $('dock-mem-list');
+  if (listEl) listEl.replaceChildren(element('p', '正在加载记忆…', 'list-empty memory-empty'));
+  try {
+    const data = await action('memoriesList', { scope, ...(wsId ? { workspaceId: wsId } : {}) });
+    if (token !== dockMemoryToken) return;
+    renderDockMemoryItems(scope, wsId, data);
+  } catch (err: any) {
+    if (token !== dockMemoryToken) return;
+    if (listEl) listEl.replaceChildren(element('p', message(err) || '加载失败', 'inline-error'));
+  }
 }
 
 function renderBrowserDockChromeOnly() {
   const btn = $('browser-dock-toggle');
   const dot = $('browser-dock-dot');
   const label = $('browser-dock-label');
-  if (!btn || !dot || !label) return;
   const enabled = isBuiltinBrowserEnabled();
   const hasPage = Boolean(browserDockState?.hasActivePage);
   const showChip = Boolean(native && state?.user && tab === 'chat' && (enabled || hasPage));
-  btn.hidden = !showChip;
-  if (!showChip) return;
-
-  dot.hidden = !hasPage;
-  dot.className = 'dot' + (hasPage ? ' online' : '');
-  label.textContent = hasPage ? '浏览器已打开' : '浏览器';
-  btn.className = 'browser-topbar-chip' + (hasPage ? ' has-page' : '') + (browserDockOpen ? ' open' : '') + (browserDockState?.loading ? ' loading' : '');
-  btn.setAttribute('aria-pressed', String(browserDockOpen));
-  const activeTitle = browserDockState?.activeTitle || '';
-  const activeUrl = isRealDockUrl(browserDockState?.activeUrl) ? browserDockState.activeUrl : '';
-  const pageInfo = activeTitle && activeUrl && activeTitle !== activeUrl ? `${activeTitle} (${activeUrl})` : (activeTitle || activeUrl);
-  btn.title = pageInfo
-    ? `${browserDockOpen ? '收起侧边浏览器' : '点击展开侧边浏览器'} · ${pageInfo}`
-    : (browserDockOpen ? '收起侧边浏览器' : '打开侧边内置浏览器');
+  if (btn && dot && label) {
+    btn.hidden = !showChip;
+    if (showChip) {
+      dot.hidden = !hasPage;
+      dot.className = 'dot' + (hasPage ? ' online' : '');
+      label.textContent = hasPage ? '浏览器已打开' : '浏览器';
+      const browserActive = Boolean(browserDockOpen && toolDockTab === 'browser');
+      btn.className = 'browser-topbar-chip' + (hasPage ? ' has-page' : '') + (browserActive ? ' open' : '') + (browserDockState?.loading ? ' loading' : '');
+      btn.setAttribute('aria-pressed', String(browserActive));
+      const activeTitle = browserDockState?.activeTitle || '';
+      const activeUrl = isRealDockUrl(browserDockState?.activeUrl) ? browserDockState.activeUrl : '';
+      const pageInfo = activeTitle && activeUrl && activeTitle !== activeUrl ? `${activeTitle} (${activeUrl})` : (activeTitle || activeUrl);
+      btn.title = pageInfo
+        ? `${browserActive ? '收起侧边浏览器' : '点击展开侧边浏览器'} · ${pageInfo}`
+        : (browserActive ? '收起侧边浏览器' : '打开侧边内置浏览器');
+    }
+  }
 
   const backBtn = $('browser-nav-back');
   const fwdBtn = $('browser-nav-forward');
@@ -7226,6 +7481,7 @@ function renderBrowserDockChromeOnly() {
   const urlInput = $('browser-url-input');
   const tabSel = $('browser-tab-select');
   const empty = $('browser-empty-state');
+  const activeUrl = isRealDockUrl(browserDockState?.activeUrl) ? browserDockState.activeUrl : '';
   if (backBtn) backBtn.disabled = !browserDockState?.canGoBack;
   if (fwdBtn) fwdBtn.disabled = !browserDockState?.canGoForward;
   if (reloadBtn) {
@@ -7264,12 +7520,46 @@ function renderBrowserDockChromeOnly() {
 function renderBrowserDockUI() {
   const dock = $('browser-dock');
   const resizer = $('browser-resizer');
-  const enabled = isBuiltinBrowserEnabled();
-  const hasPage = Boolean(browserDockState?.hasActivePage);
-  const showPanel = Boolean(native && state?.user && !$('app').hidden && tab === 'chat' && browserDockOpen && (enabled || hasPage));
+  const toggleBtn = $('tool-dock-toggle');
+  const canShowDock = Boolean(state?.user && !$('app').hidden && tab === 'chat');
+  const showPanel = Boolean(canShowDock && browserDockOpen);
+  if (toggleBtn) {
+    toggleBtn.hidden = !canShowDock;
+    toggleBtn.classList.toggle('open', showPanel);
+    toggleBtn.setAttribute('aria-pressed', String(showPanel));
+    toggleBtn.title = showPanel ? '收起右侧工具面板' : '打开右侧工具面板（浏览器 / 插件 / 记忆）';
+  }
+  if (showPanel) {
+    toolDockTab = resolveAvailableDockTab(toolDockTab);
+  }
   if (dock) dock.hidden = !showPanel;
   if (resizer) resizer.hidden = !showPanel;
+
+  const showBrowserTab = canUseDockBrowserTab();
+  const showPluginsTab = Boolean(native);
+  const tabDefs: Array<['browser' | 'plugins' | 'memory', boolean]> = [
+    ['browser', showBrowserTab],
+    ['plugins', showPluginsTab],
+    ['memory', true],
+  ];
+  for (const [name, visible] of tabDefs) {
+    const tBtn = $(`dock-tab-${name}`);
+    const panel = $(`dock-panel-${name}`);
+    const active = showPanel && toolDockTab === name;
+    if (tBtn) {
+      tBtn.hidden = !visible;
+      tBtn.classList.toggle('active', active);
+      tBtn.setAttribute('aria-selected', String(active));
+    }
+    if (panel) panel.hidden = !active;
+  }
+
   renderBrowserDockChromeOnly();
+  renderDockPluginsPanel();
+  renderDockContextCard();
+  if (showPanel && toolDockTab === 'memory') {
+    void loadDockMemoryPanel(false);
+  }
   scheduleBrowserDockSync();
 }
 
@@ -7278,8 +7568,11 @@ function applyBuiltinBrowserState(snap) {
   const prevOpen = browserDockOpen;
   browserDockState = snap;
   if (typeof snap.open === 'boolean' && snap.open !== prevOpen) {
-    if (snap.open && !narrow.matches && window.innerWidth < 1160) {
-      $('app').classList.add('folded');
+    if (snap.open) {
+      toolDockTab = 'browser';
+      if (!narrow.matches && window.innerWidth < 1180) {
+        $('app').classList.add('folded');
+      }
     }
     browserDockOpen = snap.open;
   }
@@ -7287,18 +7580,217 @@ function applyBuiltinBrowserState(snap) {
   if ($('browser-dialog')?.open) renderBrowserDialog();
 }
 
-if (native) {
-  applySavedBrowserDockWidth();
-  $('browser-dock-toggle').onclick = () => setBrowserDockOpen(!browserDockOpen);
+function applyWindowState(snap: any) {
+  if (snap && typeof snap === 'object') {
+    windowState = {
+      maximized: Boolean(snap.maximized),
+      fullscreen: Boolean(snap.fullscreen),
+      platform: typeof snap.platform === 'string' ? snap.platform : windowState.platform,
+      frameless: typeof snap.frameless === 'boolean' ? snap.frameless : windowState.frameless,
+    };
+  }
+  const previewFrameless = (() => {
+    try { return new URLSearchParams(location.search).get('frameless') === '1'; } catch { return false; }
+  })();
+  const showBar = Boolean((windowState.frameless || previewFrameless) && !windowState.fullscreen);
+  const bar = $('window-titlebar');
+  if (bar) bar.hidden = !showBar;
+  document.body.classList.toggle('has-titlebar', showBar);
+  document.body.classList.toggle('window-maximized', Boolean(windowState.maximized));
+  document.body.classList.toggle('window-fullscreen', Boolean(windowState.fullscreen));
+  const maxIcon = $('win-maximize-icon');
+  const maxBtn = $('win-maximize');
+  if (maxIcon) maxIcon.setAttribute('href', windowState.maximized ? '#i-win-restore' : '#i-win-max');
+  if (maxBtn) {
+    const label = windowState.maximized ? '还原窗口' : '最大化';
+    maxBtn.title = label;
+    maxBtn.setAttribute('aria-label', label);
+  }
+  scheduleBrowserDockSync(true);
+}
+
+function currentResolvedTheme(): 'light' | 'dark' {
+  const attr = document.documentElement.dataset.theme;
+  if (attr === 'dark' || attr === 'light') return attr;
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function syncThemeIcons() {
+  const dark = currentResolvedTheme() === 'dark';
+  const href = dark ? '#i-sun' : '#i-moon';
+  const label = dark ? '切换到浅色模式' : '切换到深色模式';
+  for (const [iconId, btnId] of [['titlebar-theme-icon', 'titlebar-theme-btn'], ['rail-theme-icon', 'rail-theme-btn']]) {
+    const useEl = $(iconId);
+    const btnEl = $(btnId);
+    if (useEl) useEl.setAttribute('href', href);
+    if (btnEl) {
+      btnEl.title = label;
+      btnEl.setAttribute('aria-label', label);
+    }
+  }
+}
+
+function applyThemePreference(mode: 'light' | 'dark' | 'system', persist = true) {
+  if (mode === 'light' || mode === 'dark') {
+    document.documentElement.dataset.theme = mode;
+    if (persist) {
+      try { localStorage.setItem(THEME_STORAGE_KEY, mode); } catch {}
+    }
+  } else {
+    delete document.documentElement.dataset.theme;
+    if (persist) {
+      try { localStorage.removeItem(THEME_STORAGE_KEY); } catch {}
+    }
+  }
+  syncThemeIcons();
+}
+
+function initThemeControls() {
+  let initial: 'light' | 'dark' | 'system' = 'system';
+  try {
+    const urlTheme = new URLSearchParams(location.search).get('theme');
+    if (urlTheme === 'dark' || urlTheme === 'light') {
+      initial = urlTheme;
+    } else {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === 'dark' || saved === 'light') initial = saved;
+    }
+  } catch {}
+  applyThemePreference(initial, false);
+  window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', syncThemeIcons);
+  const toggleTheme = () => applyThemePreference(currentResolvedTheme() === 'dark' ? 'light' : 'dark', true);
+  if ($('titlebar-theme-btn')) $('titlebar-theme-btn').onclick = toggleTheme;
+  if ($('rail-theme-btn')) $('rail-theme-btn').onclick = toggleTheme;
+}
+
+function initFramelessTitlebar() {
+  applyWindowState(windowState);
+  const runWinAction = (act: string) => {
+    if (!native) {
+      if (act === 'toggleMaximize') applyWindowState({ ...windowState, maximized: !windowState.maximized });
+      return;
+    }
+    void action('windowControl', { action: act }).then(applyWindowState).catch(() => {});
+  };
+  if ($('win-minimize')) $('win-minimize').onclick = () => runWinAction('minimize');
+  if ($('win-maximize')) $('win-maximize').onclick = () => runWinAction('toggleMaximize');
+  if ($('win-close')) $('win-close').onclick = () => runWinAction('close');
+  if ($('titlebar-drag')) $('titlebar-drag').ondblclick = () => runWinAction('toggleMaximize');
+  if (native) {
+    void action('windowControl', { action: 'getState' }).then(applyWindowState).catch(() => {});
+  }
+}
+
+initThemeControls();
+initFramelessTitlebar();
+
+// Unified Right Tool Dock bindings (all platforms: desktop + web)
+applySavedBrowserDockWidth();
+if ($('tool-dock-toggle')) {
+  $('tool-dock-toggle').onclick = () => setBrowserDockOpen(!browserDockOpen);
+}
+if ($('browser-dock-close')) {
   $('browser-dock-close').onclick = () => setBrowserDockOpen(false);
+}
+if ($('dock-tab-browser')) $('dock-tab-browser').onclick = () => setToolDockTab('browser');
+if ($('dock-tab-plugins')) $('dock-tab-plugins').onclick = () => setToolDockTab('plugins');
+if ($('dock-tab-memory')) $('dock-tab-memory').onclick = () => setToolDockTab('memory');
+if ($('dock-plugins-refresh')) $('dock-plugins-refresh').onclick = () => void refreshPluginsStatus();
+if ($('dock-plugins-manage')) $('dock-plugins-manage').onclick = () => void openPluginsDialog('installed');
+if ($('dock-ctx-compact-btn')) $('dock-ctx-compact-btn').onclick = () => void triggerCompactContext();
+if ($('dock-mem-scope-workspace')) {
+  $('dock-mem-scope-workspace').onclick = () => { dockMemoryScope = 'workspace'; void loadDockMemoryPanel(true); };
+}
+if ($('dock-mem-scope-user')) {
+  $('dock-mem-scope-user').onclick = () => { dockMemoryScope = 'user'; void loadDockMemoryPanel(true); };
+}
+if ($('dock-mem-refresh')) $('dock-mem-refresh').onclick = () => void loadDockMemoryPanel(true);
+if ($('dock-mem-open-dialog')) {
+  $('dock-mem-open-dialog').onclick = () => {
+    if (dockMemoryScope === 'user' || !project()) openUserMemoryDialog();
+    else openProject(false);
+  };
+}
+if ($('dock-mem-form')) {
+  $('dock-mem-form').onsubmit = (e: any) => {
+    e.preventDefault();
+    const keyInput = $('dock-mem-key');
+    const contentInput = $('dock-mem-content');
+    const fb = $('dock-mem-feedback');
+    const k = String(keyInput?.value || '').trim();
+    const c = String(contentInput?.value || '').trim();
+    if (!k || !c) {
+      if (fb) fb.textContent = '请填写记忆键与内容';
+      return;
+    }
+    const p = project();
+    const scope: 'workspace' | 'user' = dockMemoryScope === 'workspace' && p ? 'workspace' : 'user';
+    if (fb) fb.textContent = '正在保存…';
+    void (async () => {
+      try {
+        await action('memoriesSave', { scope, ...(scope === 'workspace' && p ? { workspaceId: p.id } : {}), key: k, content: c });
+        if (keyInput) keyInput.value = '';
+        if (contentInput) contentInput.value = '';
+        if (fb) fb.textContent = '已保存';
+        await loadDockMemoryPanel(true);
+      } catch (err: any) {
+        if (fb) fb.textContent = message(err);
+      }
+    })();
+  };
+}
+{
+  const resizer = $('browser-resizer');
+  if (resizer) {
+    resizer.addEventListener('pointerdown', (e: any) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const stage = document.querySelector('.workspace-stage');
+      const dock = $('browser-dock');
+      if (!stage || !dock) return;
+      browserDockDragging = true;
+      resizer.classList.add('dragging');
+      resizer.setPointerCapture(e.pointerId);
+      scheduleBrowserDockSync(true);
+      const onMove = (ev: any) => {
+        const stageRect = stage.getBoundingClientRect();
+        const minW = 300;
+        const maxW = Math.max(360, Math.round(stageRect.width * 0.68));
+        const nextW = Math.min(maxW, Math.max(minW, Math.round(stageRect.right - ev.clientX)));
+        dock.style.setProperty('--browser-dock-width', `${nextW}px`);
+      };
+      const onEnd = () => {
+        resizer.removeEventListener('pointermove', onMove);
+        resizer.removeEventListener('pointerup', onEnd);
+        resizer.removeEventListener('pointercancel', onEnd);
+        resizer.classList.remove('dragging');
+        browserDockDragging = false;
+        const finalW = Math.round(dock.getBoundingClientRect().width);
+        if (finalW >= 300) {
+          try { localStorage.setItem(BROWSER_DOCK_WIDTH_KEY, String(finalW)); } catch {}
+        }
+        scheduleBrowserDockSync(true);
+      };
+      resizer.addEventListener('pointermove', onMove);
+      resizer.addEventListener('pointerup', onEnd);
+      resizer.addEventListener('pointercancel', onEnd);
+    });
+  }
+}
+
+if (native) {
+  $('browser-dock-toggle').onclick = () => {
+    if (browserDockOpen && toolDockTab === 'browser') setBrowserDockOpen(false);
+    else setBrowserDockOpen(true, 'browser');
+  };
   $('browser-nav-back').onclick = () => void action('browserDockNavigate', { action: 'back' }).then(applyBuiltinBrowserState).catch(() => {});
   $('browser-nav-forward').onclick = () => void action('browserDockNavigate', { action: 'forward' }).then(applyBuiltinBrowserState).catch(() => {});
   $('browser-nav-reload').onclick = () => void action('browserDockNavigate', { action: 'reload' }).then(applyBuiltinBrowserState).catch(() => {});
-  $('browser-tab-select').onchange = e => {
+  $('browser-tab-select').onchange = (e: any) => {
     const tabId = e.target.value;
     if (tabId) void action('browserDockNavigate', { action: 'selectTab', tabId }).then(applyBuiltinBrowserState).catch(() => {});
   };
-  $('browser-url-form').onsubmit = e => {
+  $('browser-url-form').onsubmit = (e: any) => {
     e.preventDefault();
     const input = $('browser-url-input');
     const normalized = normalizeDockUrlInput(input.value);
@@ -7311,40 +7803,6 @@ if (native) {
     const ro = new ResizeObserver(() => scheduleBrowserDockSync());
     ro.observe($('browser-viewport'));
   }
-  const resizer = $('browser-resizer');
-  resizer.addEventListener('pointerdown', e => {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    const stage = document.querySelector('.workspace-stage');
-    const dock = $('browser-dock');
-    if (!stage || !dock) return;
-    browserDockDragging = true;
-    resizer.classList.add('dragging');
-    resizer.setPointerCapture(e.pointerId);
-    scheduleBrowserDockSync(true);
-    const onMove = ev => {
-      const stageRect = stage.getBoundingClientRect();
-      const minW = 320;
-      const maxW = Math.max(360, Math.round(stageRect.width * 0.72));
-      const nextW = Math.min(maxW, Math.max(minW, Math.round(stageRect.right - ev.clientX)));
-      dock.style.setProperty('--browser-dock-width', `${nextW}px`);
-    };
-    const onEnd = () => {
-      resizer.removeEventListener('pointermove', onMove);
-      resizer.removeEventListener('pointerup', onEnd);
-      resizer.removeEventListener('pointercancel', onEnd);
-      resizer.classList.remove('dragging');
-      browserDockDragging = false;
-      const finalW = Math.round(dock.getBoundingClientRect().width);
-      if (finalW >= 320) {
-        try { localStorage.setItem(BROWSER_DOCK_WIDTH_KEY, String(finalW)); } catch {}
-      }
-      scheduleBrowserDockSync(true);
-    };
-    resizer.addEventListener('pointermove', onMove);
-    resizer.addEventListener('pointerup', onEnd);
-    resizer.addEventListener('pointercancel', onEnd);
-  });
   void action('browserDockSync', { open: false, covered: true }).then(applyBuiltinBrowserState).catch(() => {});
 }
 if (!native) {
