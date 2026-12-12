@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import WebSocket from 'ws';
+import type WebSocketType from 'ws';
+import WebSocket from '../execution/node_modules/ws/wrapper.mjs';
 import { fail } from '../execution/protocol.ts';
 
 export function httpGetJson(
@@ -65,7 +66,7 @@ interface PendingCdp {
 export class CdpSession {
   wsUrl: string;
   timeoutMs: number;
-  ws: WebSocket | null;
+  ws: WebSocketType | null;
   nextId: number;
   pending: Map<number, PendingCdp>;
   listeners: Map<string, Set<(params?: any, sessionId?: string) => void>>;
@@ -84,7 +85,7 @@ export class CdpSession {
   async connect(): Promise<void> {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
     await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(this.wsUrl, {
+      const ws: WebSocketType = new WebSocket(this.wsUrl, {
         handshakeTimeout: 6000,
         maxPayload: 32 * 1024 * 1024,
         perMessageDeflate: false,
@@ -96,10 +97,10 @@ export class CdpSession {
         this.closed = false;
         resolve();
       });
-      ws.once('error', (err) => {
+      ws.once('error', (err: unknown) => {
         if (!opened) reject(err);
       });
-      ws.on('message', (raw) => {
+      ws.on('message', (raw: any) => {
         let msg: any;
         try {
           msg = JSON.parse(raw.toString('utf8'));

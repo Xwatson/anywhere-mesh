@@ -117,16 +117,87 @@ def add_tar_bytes(tar: tarfile.TarFile, arcname: str, data: bytes, mode: int = 0
     tar.addfile(info, io.BytesIO(data))
 
 
-def ensure_built_runtime(src_root: Path):
-    build_script = src_root / "scripts" / "build-runtime.ts"
+def find_node_bin() -> str:
     node_bin = os.environ.get("NODE_BIN") or shutil.which("node")
     if not node_bin:
         nvm_node = Path.home() / ".nvm/versions/node/v24.21.0/bin/node"
         if nvm_node.exists():
             node_bin = str(nvm_node)
     if not node_bin:
-        raise SystemExit("node executable not found; required to compile TypeScript runtime")
-    subprocess.run([node_bin, str(build_script)], cwd=str(src_root), check=True)
+        raise SystemExit("node executable not found; required to build and verify TypeScript runtime")
+    return node_bin
+
+
+def ensure_built_runtime(src_root: Path):
+    build_script = src_root / "scripts" / "build-runtime.ts"
+    subprocess.run([find_node_bin(), str(build_script)], cwd=str(src_root), check=True)
+
+
+def verify_app_bundle(out_path: Path):
+    """Extract bundle into an isolated temp dir (no parent node_modules) and verify ESM imports."""
+    verify_js = r"""
+import fs from 'node:fs';
+import { builtinModules } from 'node:module';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const root = process.argv[1];
+const builtins = new Set([...builtinModules, ...builtinModules.map((m) => `node:${m}`), 'electron']);
+const files = [];
+function walk(dir) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (e.name === 'node_modules') continue;
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) walk(full);
+    else if (/\.(mjs|cjs|js)$/.test(e.name)) files.push(full);
+  }
+}
+walk(path.join(root, 'src'));
+
+const problems = [];
+for (const f of files) {
+  const rel = path.relative(root, f);
+  const code = fs.readFileSync(f, 'utf8');
+  const re = /(?:(?:import|export)\s+[^;\n]*?\sfrom\s+|import\s+|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']/g;
+  let m;
+  while ((m = re.exec(code)) !== null) {
+    const spec = m[1];
+    if (builtins.has(spec) || spec.startsWith('http://') || spec.startsWith('https://')) continue;
+    if (spec.startsWith('./') || spec.startsWith('../')) {
+      const target = path.resolve(path.dirname(f), spec);
+      if (!fs.existsSync(target) && !spec.includes('lab/')) {
+        problems.push(`missing relative import: ${rel} -> ${spec}`);
+      }
+    } else {
+      problems.push(`disallowed bare import in standalone bundle: ${rel} -> ${spec}`);
+    }
+  }
+}
+if (problems.length) {
+  console.error(problems.join('\n'));
+  process.exit(1);
+}
+
+const skipRuntime = new Set([
+  'src/desktop/main.cjs',
+  'src/desktop/preload.cjs',
+  'src/desktop/apply-update.mjs',
+  'src/desktop/builtin-browser.cjs',
+  'src/account-devices/preload.cjs',
+  'src/account-devices/windows/controller.mjs',
+  'src/account-devices/linux/controller.mjs',
+  'src/account-devices/linux-agent.mjs',
+]);
+for (const f of files.sort()) {
+  const rel = path.relative(root, f);
+  if (rel.startsWith('src/account-devices/ui/') || skipRuntime.has(rel)) continue;
+  await import(pathToFileURL(f).href);
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="telra-verify-bundle-") as tmp:
+        with tarfile.open(out_path, "r:gz") as tf:
+            tf.extractall(tmp)
+        subprocess.run([find_node_bin(), "--input-type=module", "-e", verify_js, tmp], check=True)
 
 
 def build_app_bundle(
@@ -183,6 +254,7 @@ def build_app_bundle(
                         0o644,
                     )
 
+    verify_app_bundle(out_path)
     return {
         "path": out_path,
         "sha256": sha256_file(out_path),
