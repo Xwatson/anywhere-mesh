@@ -89,6 +89,8 @@ const toolFields: Record<string, readonly string[]> = {
   browser_tab_action: ['target', 'action', 'tabId', 'url'],
   // User-installed local MCP plugins (gated strictly by local device PluginManager)
   plugin_invoke: ['pluginId', 'toolName', 'arguments'],
+  plugin_read_resource: ['pluginId', 'uri'],
+  plugin_get_prompt: ['pluginId', 'name', 'arguments'],
 };
 
 const BG_TOOLS = new Set(['bg_start', 'bg_list', 'bg_output', 'bg_input', 'bg_stop']);
@@ -163,6 +165,24 @@ export function validate(request: ExecutionRequest, grant: WorkspaceGrant): void
     if (!p.arguments || typeof p.arguments !== 'object' || Array.isArray(p.arguments)) fail('INVALID_FIELDS');
     if (Buffer.byteLength(JSON.stringify(p.arguments), 'utf8') > 196608) fail('REQUEST_TOO_LARGE');
     if (Buffer.byteLength(JSON.stringify(request)) > 262144) fail('REQUEST_TOO_LARGE');
+    return;
+  }
+  if (a.tool === 'plugin_read_resource') {
+    string(p.pluginId, 24);
+    if (!PLUGIN_ID_RE.test(p.pluginId)) fail('INVALID_PLUGIN_ID');
+    string(p.uri, 2048);
+    if (/[\r\n\0]/.test(p.uri)) fail('INVALID_FIELDS');
+    return;
+  }
+  if (a.tool === 'plugin_get_prompt') {
+    string(p.pluginId, 24);
+    if (!PLUGIN_ID_RE.test(p.pluginId)) fail('INVALID_PLUGIN_ID');
+    string(p.name, 128);
+    if (/[\x00-\x1f]/.test(p.name)) fail('INVALID_FIELDS');
+    if (p.arguments !== undefined && (!p.arguments || typeof p.arguments !== 'object' || Array.isArray(p.arguments))) {
+      fail('INVALID_FIELDS');
+    }
+    if (Buffer.byteLength(JSON.stringify(request)) > 65536) fail('REQUEST_TOO_LARGE');
     return;
   }
   if (BROWSER_TOOLS.has(a.tool)) {

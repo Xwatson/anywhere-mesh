@@ -3,9 +3,23 @@ import { fail, canonical } from '../execution/protocol.ts';
 import { compressPluginImage } from './image-compress.ts';
 import { createMcpPluginClient } from './mcp-client.ts';
 import type { McpPluginClient } from './mcp-client.ts';
+import {
+  refreshOAuthToken,
+  revokeOAuthToken,
+  startLoopbackOAuthFlow,
+  summarizeOAuthState,
+  type FetchLike,
+  type LoopbackOAuthFlowHandle,
+} from './oauth.ts';
 import { detectRuntimes, getPluginPresets, searchMcpRegistry } from './presets.ts';
-import { PluginStore, parseMcpJsonImport, sanitizePluginId } from './store.ts';
-import type { PluginConfig, SecretProtection } from './store.ts';
+import { PluginStore, parseMcpSmartImport, sanitizePluginId } from './store.ts';
+import type { PluginConfig, PluginWorkspaceScope, SecretProtection } from './store.ts';
+
+export interface WorkspaceScopeContext {
+  workspaceId?: string | null;
+  localId?: string | null;
+  workspaceRoot?: string | null;
+}
 
 export const MAX_EXPOSED_TOOLS = 96;
 export const MAX_SANDBOX_TOOLS_BYTES = 180000;
@@ -31,6 +45,18 @@ export interface PluginManagerOptions {
   platform?: NodeJS.Platform;
   baseCooldownMs?: number;
   maxCooldownMs?: number;
+  fetchFn?: FetchLike | null;
+}
+
+export function isPluginEnabledForWorkspace(plugin: PluginConfig, ctx?: WorkspaceScopeContext | null): boolean {
+  if (!plugin.enabled) return false;
+  const scope = plugin.workspaceScope || 'all';
+  if (scope === 'all' || !ctx) return true;
+  const ids = new Set(plugin.workspaceIds || []);
+  const matched =
+    (typeof ctx.workspaceId === 'string' && ctx.workspaceId && ids.has(ctx.workspaceId)) ||
+    (typeof ctx.localId === 'string' && ctx.localId && ids.has(ctx.localId));
+  return scope === 'only' ? Boolean(matched) : !matched;
 }
 
 /**
@@ -142,7 +168,9 @@ export class PluginManager {
   platform: NodeJS.Platform;
   baseCooldownMs: number;
   maxCooldownMs: number;
+  fetchFn: FetchLike | null;
   clients: Map<string, McpPluginClient>;
+  oauthFlows: Map<string, LoopbackOAuthFlowHandle>;
   cachedTools: Map<string, any[]>;
   exposedIndex: Map<string, { pluginId: string; toolName: string; readOnly: boolean }>;
   cooldowns: Map<string, PluginCooldownState>;
@@ -159,6 +187,7 @@ export class PluginManager {
     platform = process.platform,
     baseCooldownMs = DEFAULT_BASE_COOLDOWN_MS,
     maxCooldownMs = DEFAULT_MAX_COOLDOWN_MS,
+    fetchFn = null,
   }: PluginManagerOptions = {}) {
     this.stateDir = stateDir;
     this.toolsDir = toolsDir;
@@ -168,7 +197,9 @@ export class PluginManager {
     this.platform = platform;
     this.baseCooldownMs = Math.max(0, baseCooldownMs);
     this.maxCooldownMs = Math.max(this.baseCooldownMs, maxCooldownMs);
+    this.fetchFn = fetchFn;
     this.clients = new Map();
+    this.oauthFlows = new Map();
     this.cachedTools = new Map();
     this.exposedIndex = new Map();
     this.cooldowns = new Map();
@@ -234,6 +265,28 @@ export class PluginManager {
     }
   }
 
+  private async getValidAuthHeader(pluginId: string): Promise<string | null> {
+    const plugin = this.store.get(pluginId);
+    const oauth = plugin?.oauth;
+    if (!oauth?.accessToken) return null;
+    const expiring = Boolean(oauth.expiresAt && oauth.expiresAt <= Date.now() + 60_000);
+    if (expiring && oauth.refreshToken) {
+      const refreshed = await this.refreshPluginOAuth(pluginId).catch(() => null);
+      if (refreshed) return refreshed;
+    }
+    const latest = this.store.get(pluginId)?.oauth;
+    if (!latest?.accessToken) return null;
+    return `${latest.tokenType || 'Bearer'} ${latest.accessToken}`;
+  }
+
+  private async refreshPluginOAuth(pluginId: string): Promise<string | null> {
+    const plugin = this.store.get(pluginId);
+    if (!plugin?.oauth?.refreshToken) return null;
+    const next = await refreshOAuthToken(plugin.oauth, { ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}) });
+    this.store.patch(pluginId, { oauth: next });
+    return `${next.tokenType || 'Bearer'} ${next.accessToken}`;
+  }
+
   getClient(plugin: PluginConfig): McpPluginClient {
     const fingerprint = computePluginConfigFingerprint(plugin);
     let client = this.clients.get(plugin.id);
@@ -248,6 +301,9 @@ export class PluginManager {
     }
     client = createMcpPluginClient(plugin, {
       toolsDir: this.toolsDir,
+      ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}),
+      getAuthHeader: plugin.transport === 'http' ? () => this.getValidAuthHeader(plugin.id) : null,
+      onAuthRefresh: plugin.transport === 'http' ? () => this.refreshPluginOAuth(plugin.id) : null,
       onStateChange: () => {
         this.rebuildIndex();
         this.onChange?.(this.publicState());
@@ -277,14 +333,14 @@ export class PluginManager {
     }
   }
 
-  exposedTools(): any[] {
+  exposedTools(workspaceCtx?: WorkspaceScopeContext | null): any[] {
     const usedNames = new Set<string>();
     const out: any[] = [];
     let bytes = 2;
     this.toolsTruncated = false;
 
     for (const plugin of this.store.list()) {
-      if (!plugin.enabled) continue;
+      if (!isPluginEnabledForWorkspace(plugin, workspaceCtx)) continue;
       const client = this.clients.get(plugin.id);
       if (!client || client.status !== 'ready' || !Array.isArray(client.tools)) continue;
       const disabled = new Set(plugin.disabledTools || []);
@@ -323,12 +379,65 @@ export class PluginManager {
     return out;
   }
 
-  publicState() {
+  exposedResources(workspaceCtx?: WorkspaceScopeContext | null): any[] {
+    const out: any[] = [];
+    for (const plugin of this.store.list()) {
+      if (!isPluginEnabledForWorkspace(plugin, workspaceCtx)) continue;
+      const client = this.clients.get(plugin.id);
+      if (!client || client.status !== 'ready' || !Array.isArray(client.resources)) continue;
+      for (const r of client.resources) {
+        if (!r || typeof r.uri !== 'string' || !r.uri) continue;
+        out.push({
+          pluginId: plugin.id,
+          pluginName: plugin.name,
+          uri: r.uri,
+          name: String(r.name || r.uri).slice(0, 120),
+          ...(typeof r.description === 'string' ? { description: r.description.slice(0, 260) } : {}),
+          ...(typeof r.mimeType === 'string' ? { mimeType: r.mimeType.slice(0, 100) } : {}),
+        });
+        if (out.length >= 64) return out;
+      }
+    }
+    return out;
+  }
+
+  exposedPrompts(workspaceCtx?: WorkspaceScopeContext | null): any[] {
+    const out: any[] = [];
+    for (const plugin of this.store.list()) {
+      if (!isPluginEnabledForWorkspace(plugin, workspaceCtx)) continue;
+      const client = this.clients.get(plugin.id);
+      if (!client || client.status !== 'ready' || !Array.isArray(client.prompts)) continue;
+      for (const pr of client.prompts) {
+        if (!pr || typeof pr.name !== 'string' || !pr.name) continue;
+        out.push({
+          pluginId: plugin.id,
+          pluginName: plugin.name,
+          name: pr.name,
+          ...(typeof pr.description === 'string' ? { description: pr.description.slice(0, 260) } : {}),
+          ...(Array.isArray(pr.arguments)
+            ? {
+                arguments: pr.arguments.slice(0, 16).map((a: any) => ({
+                  name: String(a?.name || ''),
+                  ...(typeof a?.description === 'string' ? { description: a.description.slice(0, 140) } : {}),
+                  ...(typeof a?.required === 'boolean' ? { required: a.required } : {}),
+                })),
+              }
+            : {}),
+        });
+        if (out.length >= 64) return out;
+      }
+    }
+    return out;
+  }
+
+  publicState(workspaceCtx?: WorkspaceScopeContext | null) {
     const all = this.store.list();
     const active: any[] = [];
     let toolCount = 0;
+    let resourceCount = 0;
+    let promptCount = 0;
     for (const p of all) {
-      if (!p.enabled) continue;
+      if (!isPluginEnabledForWorkspace(p, workspaceCtx)) continue;
       const client = this.clients.get(p.id);
       const disabled = new Set(p.disabledTools || []);
       const ready = client?.status === 'ready';
@@ -337,15 +446,22 @@ export class PluginManager {
             (t) => t?.name && !disabled.has(t.name) && (p.access !== 'read' || isToolDeclaredReadOnly(t)),
           ).length
         : 0;
+      const rCnt = ready ? (client.resources?.length ?? 0) : 0;
+      const prCnt = ready ? (client.prompts?.length ?? 0) : 0;
       toolCount += activeTools;
+      resourceCount += rCnt;
+      promptCount += prCnt;
       active.push({
         id: p.id,
         name: p.name,
         category: p.category,
         risk: p.risk,
         access: p.access,
+        workspaceScope: p.workspaceScope || 'all',
         status: client?.status ?? 'idle',
         toolCount: activeTools,
+        ...(rCnt ? { resourceCount: rCnt } : {}),
+        ...(prCnt ? { promptCount: prCnt } : {}),
         ...(client?.instructions ? { instructions: client.instructions.slice(0, 300) } : {}),
       });
     }
@@ -353,6 +469,8 @@ export class PluginManager {
       installedCount: all.length,
       enabledCount: active.length,
       toolCount,
+      resourceCount,
+      promptCount,
       truncated: this.toolsTruncated,
       active,
     };
@@ -376,6 +494,9 @@ export class PluginManager {
         status: 'idle' as const,
         lastError: null,
         toolCount: 0,
+        resourceCount: 0,
+        promptCount: 0,
+        authRequired: false,
         serverInfo: null,
         instructions: '',
         pid: null,
@@ -398,6 +519,11 @@ export class PluginManager {
         headers: p.headers || {},
         access: p.access,
         disabledTools: p.disabledTools,
+        workspaceScope: p.workspaceScope || 'all',
+        workspaceIds: p.workspaceIds || [],
+        oauthClientId: p.oauthClientId || '',
+        oauth: p.transport === 'http' ? summarizeOAuthState(p.oauth, runtimeSnap.authRequired) : { state: 'none' },
+        oauthInFlight: this.oauthFlows.has(p.id),
         timeoutMs: p.timeoutMs,
         setupHint: p.setupHint,
         homepage: p.homepage,
@@ -407,6 +533,15 @@ export class PluginManager {
           ...(cooldownRemainingMs > 0 ? { cooldownRemainingMs } : {}),
         },
         tools,
+        resources: (client?.resources ?? []).slice(0, 24).map((r) => ({
+          uri: r.uri,
+          name: r.name || r.uri,
+          description: String(r.description || '').slice(0, 160),
+        })),
+        prompts: (client?.prompts ?? []).slice(0, 24).map((pr) => ({
+          name: pr.name,
+          description: String(pr.description || '').slice(0, 160),
+        })),
         logs: (client?.logs ?? []).slice(-40),
       };
     });
@@ -440,15 +575,93 @@ export class PluginManager {
     return { plugin: saved, status: this.uiStatus() };
   }
 
-  async importJson(rawJson: string) {
+  async importJson(rawJson: string, customName?: string) {
     const existingIds = new Set(this.store.list().map((p) => p.id));
-    const parsed = parseMcpJsonImport(rawJson, existingIds);
+    const parsed = parseMcpSmartImport(rawJson, existingIds, customName);
     const added: PluginConfig[] = [];
     for (const item of parsed) {
       added.push(this.store.upsert(item));
     }
     this.notifyChanged();
     return { added: added.map((p) => p.id), status: this.uiStatus() };
+  }
+
+  setWorkspaceScope(id: string, workspaceScope: PluginWorkspaceScope, workspaceIds: string[] = []) {
+    const plugin = this.store.get(id);
+    if (!plugin) fail('PLUGIN_NOT_FOUND');
+    this.store.patch(id, {
+      workspaceScope,
+      workspaceIds: Array.isArray(workspaceIds) ? workspaceIds : [],
+    });
+    this.notifyChanged();
+    return { ok: true, status: this.uiStatus() };
+  }
+
+  async startOAuthSignIn(id: string): Promise<{ authUrl: string; status: any }> {
+    const plugin = this.store.get(id);
+    if (!plugin) fail('PLUGIN_NOT_FOUND');
+    if (plugin.transport !== 'http' || !plugin.url) fail('OAUTH_HTTP_ONLY');
+
+    const prevFlow = this.oauthFlows.get(id);
+    if (prevFlow) {
+      prevFlow.cancel();
+      this.oauthFlows.delete(id);
+    }
+
+    const client = this.clients.get(id);
+    const flow = await startLoopbackOAuthFlow({
+      mcpUrl: plugin.url,
+      wwwAuthenticate: client?.lastWwwAuthenticate ?? null,
+      manualClientId: plugin.oauthClientId || null,
+      ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}),
+    });
+    this.oauthFlows.set(id, flow);
+    this.notifyChanged();
+
+    void flow.completion
+      .then(async (record) => {
+        if (this.oauthFlows.get(id) === flow) this.oauthFlows.delete(id);
+        this.store.patch(id, { oauth: record });
+        const latest = this.store.get(id);
+        const existingClient = this.clients.get(id);
+        if (existingClient) {
+          existingClient.authRequired = false;
+          existingClient.close(false);
+          this.clients.delete(id);
+        }
+        this.resetCooldown(id);
+        if (latest?.enabled) {
+          await this.startClientWithBackoff(latest, { force: true }).catch(() => {});
+        }
+        this.notifyChanged();
+      })
+      .catch(() => {
+        if (this.oauthFlows.get(id) === flow) this.oauthFlows.delete(id);
+        this.notifyChanged();
+      });
+
+    return { authUrl: flow.authUrl, status: this.uiStatus() };
+  }
+
+  async signOutOAuth(id: string) {
+    const plugin = this.store.get(id);
+    if (!plugin) fail('PLUGIN_NOT_FOUND');
+    const prevFlow = this.oauthFlows.get(id);
+    if (prevFlow) {
+      prevFlow.cancel();
+      this.oauthFlows.delete(id);
+    }
+    if (plugin.oauth) {
+      await revokeOAuthToken(plugin.oauth, { ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}) }).catch(() => {});
+      this.store.patch(id, { oauth: null });
+    }
+    const existingClient = this.clients.get(id);
+    if (existingClient) {
+      existingClient.close(true);
+      this.clients.delete(id);
+    }
+    this.notifyChanged();
+    return { ok: true, status: this.uiStatus() };
   }
 
   async installPreset(presetId: string) {
@@ -660,10 +873,11 @@ export class PluginManager {
     pluginId: string,
     toolName: string,
     args: Record<string, any> = {},
-    { signal = null }: { signal?: AbortSignal | null } = {},
+    { signal = null, workspaceCtx = null }: { signal?: AbortSignal | null; workspaceCtx?: WorkspaceScopeContext | null } = {},
   ): Promise<Record<string, any>> {
     const plugin = this.store.get(pluginId);
     if (!plugin || !plugin.enabled) fail('PLUGIN_DISABLED');
+    if (!isPluginEnabledForWorkspace(plugin, workspaceCtx)) fail('PLUGIN_OUT_OF_SCOPE');
     if ((plugin.disabledTools || []).includes(toolName)) fail('PLUGIN_TOOL_DISABLED');
 
     const client = await this.startClientWithBackoff(plugin);
@@ -687,7 +901,84 @@ export class PluginManager {
     };
   }
 
+  async readResource(
+    pluginId: string,
+    uri: string,
+    { signal = null, workspaceCtx = null }: { signal?: AbortSignal | null; workspaceCtx?: WorkspaceScopeContext | null } = {},
+  ): Promise<Record<string, any>> {
+    const plugin = this.store.get(pluginId);
+    if (!plugin || !plugin.enabled) fail('PLUGIN_DISABLED');
+    if (!isPluginEnabledForWorkspace(plugin, workspaceCtx)) fail('PLUGIN_OUT_OF_SCOPE');
+    if (typeof uri !== 'string' || !uri.trim() || uri.length > 2048) fail('INVALID_RESOURCE_URI');
+    const client = await this.startClientWithBackoff(plugin);
+    const res = await client.readResource(uri.trim(), { signal });
+    const rawList = Array.isArray(res?.contents) ? res.contents : [];
+    const normalizedItems: any[] = [];
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      if (typeof item.text === 'string') {
+        normalizedItems.push({ type: 'text', text: `[Resource ${item.uri || uri}]\n${item.text}` });
+      } else if (typeof item.blob === 'string' && typeof item.mimeType === 'string' && item.mimeType.startsWith('image/')) {
+        normalizedItems.push({ type: 'image', data: item.blob, mimeType: item.mimeType });
+      } else {
+        normalizedItems.push({ type: 'text', text: `[Resource ${item.uri || uri} (${item.mimeType || 'binary'})]` });
+      }
+    }
+    const content = await this.normalizeContent(normalizedItems);
+    return {
+      version: 1,
+      ok: true,
+      calls: 1,
+      response: { content },
+    };
+  }
+
+  async getPrompt(
+    pluginId: string,
+    promptName: string,
+    args: Record<string, string> = {},
+    { signal = null, workspaceCtx = null }: { signal?: AbortSignal | null; workspaceCtx?: WorkspaceScopeContext | null } = {},
+  ): Promise<Record<string, any>> {
+    const plugin = this.store.get(pluginId);
+    if (!plugin || !plugin.enabled) fail('PLUGIN_DISABLED');
+    if (!isPluginEnabledForWorkspace(plugin, workspaceCtx)) fail('PLUGIN_OUT_OF_SCOPE');
+    if (typeof promptName !== 'string' || !promptName.trim() || promptName.length > 128) fail('INVALID_PROMPT_NAME');
+    const client = await this.startClientWithBackoff(plugin);
+    const safeArgs: Record<string, string> = {};
+    if (args && typeof args === 'object' && !Array.isArray(args)) {
+      for (const [k, v] of Object.entries(args)) {
+        if (k && v !== undefined && v !== null) safeArgs[k] = String(v);
+      }
+    }
+    const res = await client.getPrompt(promptName.trim(), safeArgs, { signal });
+    const parts: string[] = [];
+    if (typeof res?.description === 'string' && res.description.trim()) {
+      parts.push(`Prompt: ${promptName.trim()}\nDescription: ${res.description.trim()}`);
+    }
+    const msgs = Array.isArray(res?.messages) ? res.messages : [];
+    for (const m of msgs) {
+      const role = m?.role ? `[${m.role}]` : '[message]';
+      const c = m?.content;
+      if (typeof c === 'string') parts.push(`${role}\n${c}`);
+      else if (c?.type === 'text' && typeof c.text === 'string') parts.push(`${role}\n${c.text}`);
+      else if (c?.type === 'resource' && c.resource?.text) parts.push(`${role} (resource ${c.resource.uri || ''})\n${c.resource.text}`);
+    }
+    const content = await this.normalizeContent([{ type: 'text', text: parts.join('\n\n') || '(empty prompt)' }]);
+    return {
+      version: 1,
+      ok: true,
+      calls: 1,
+      response: { content },
+    };
+  }
+
   async close(): Promise<void> {
+    for (const flow of this.oauthFlows.values()) {
+      try {
+        flow.cancel();
+      } catch {}
+    }
+    this.oauthFlows.clear();
     for (const client of this.clients.values()) {
       try {
         client.close(false);

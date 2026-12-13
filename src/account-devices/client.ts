@@ -9,6 +9,7 @@ import { grantFor } from '../execution/grants.ts';
 import { Rpc } from '../execution/rpc.ts';
 import { CAPABILITIES, TERMINAL } from '../execution/protocol.ts';
 import { makeLauncher, register } from '../desktop-commander/adapter.ts';
+import { readProjectMcpConfigForImport } from '../workspace/project-discovery.ts';
 import contract from './contract.cjs';
 import { rememberedLogin } from './remembered-login.ts';
 
@@ -438,7 +439,8 @@ export class DeviceClient {
     const store = new Journal(join(stateDir, 'journal.sqlite'));
     try {
       const grant = grantFor({ deviceId: signed.deviceId, accountId: String(signed.user.id), workspaceId: mapped.id }, 'revoked', 1);
-      const launch = this.launcher({ workspaceRoot: root.path, rootIdentity: root.inode, stateDir, guardedFiles: true });
+      const workspaceCtx = { workspaceId: mapped.id, localId: root.localId, workspaceRoot: root.path };
+      const launch = this.launcher({ workspaceRoot: root.path, rootIdentity: root.inode, stateDir, guardedFiles: true, workspaceId: mapped.id, localId: root.localId });
       const agent = new LocalAgent(store, grant, {
         stateDir,
         maxChildren: 1,
@@ -446,7 +448,7 @@ export class DeviceClient {
           label: root.label,
           reliability: true,
           sandbox: this.sandbox,
-          ...(this.getSandbox ? { getSandbox: this.getSandbox } : {}),
+          ...(this.getSandbox ? { getSandbox: () => this.getSandbox(workspaceCtx) } : {}),
           ...(this.onGrantChange ? { onGrantChange: (g: any) => this.onGrantChange(g, stateDir) } : {}),
           ...(this.onClose ? { onClose: () => this.onClose(stateDir) } : {}),
         },
@@ -763,7 +765,30 @@ export class DeviceClient {
     }
     if (method === 'pluginsImportJson') {
       if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
-      return this.pluginManager.importJson(p.json);
+      return this.pluginManager.importJson(p.json, p.name);
+    }
+    if (method === 'pluginsOAuthStart') {
+      if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
+      return this.pluginManager.startOAuthSignIn(p.pluginId);
+    }
+    if (method === 'pluginsOAuthSignOut') {
+      if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
+      return this.pluginManager.signOutOAuth(p.pluginId);
+    }
+    if (method === 'pluginsSetWorkspaceScope') {
+      if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
+      return this.pluginManager.setWorkspaceScope(p.pluginId, p.workspaceScope, p.workspaceIds ?? []);
+    }
+    if (method === 'pluginsImportProjectMcp') {
+      if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
+      const local = this.locals.get(p.workspaceId);
+      if (!local) throw Error('ONLY_ON_BOUND_DEVICE');
+      const entries = readProjectMcpConfigForImport(local.path, {
+        serverName: p.serverName ?? null,
+        sourceFile: p.sourceFile ?? null,
+      });
+      if (!Object.keys(entries).length) throw Error('PROJECT_MCP_NOT_FOUND');
+      return this.pluginManager.importJson(JSON.stringify({ mcpServers: entries }));
     }
     if (method === 'pluginsInstallPreset') {
       if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');

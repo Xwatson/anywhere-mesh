@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { applyHunks, parsePatch } from '../workspace/patch.ts';
 import { WORKSPACE_CATALOG, PROCESS_TOOL_NAMES } from '../workspace/catalog.ts';
 import { BackgroundProcessManager } from '../workspace/bg-processes.ts';
+import { discoverProjectContext } from '../workspace/project-discovery.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -524,11 +525,14 @@ export function linuxWorkspace({ browserManager = null, pluginManager = null }: 
     }
     return mgr;
   };
-  const buildSandbox = () => {
+  const buildSandbox = (ctx?: any) => {
     const browserTools = browserManager?.supportedTools?.() ?? [];
     const browserInfo = browserManager?.publicState?.() ?? null;
-    const pluginTools = pluginManager?.exposedTools?.() ?? [];
-    const pluginInfo = pluginManager?.publicState?.() ?? null;
+    const pluginTools = pluginManager?.exposedTools?.(ctx) ?? [];
+    const pluginResources = pluginManager?.exposedResources?.(ctx) ?? [];
+    const pluginPrompts = pluginManager?.exposedPrompts?.(ctx) ?? [];
+    const pluginInfo = pluginManager?.publicState?.(ctx) ?? null;
+    const discovered = ctx?.workspaceRoot ? discoverProjectContext(ctx.workspaceRoot) : null;
     return {
       platform: 'linux',
       shell: '/bin/bash',
@@ -538,13 +542,22 @@ export function linuxWorkspace({ browserManager = null, pluginManager = null }: 
       supportedTools: [...BASE_TOOLS, ...browserTools],
       ...(browserInfo ? { browser: browserInfo } : {}),
       ...(pluginTools.length ? { pluginTools } : {}),
+      ...(pluginResources.length ? { pluginResources } : {}),
+      ...(pluginPrompts.length ? { pluginPrompts } : {}),
       ...(pluginInfo ? { plugins: pluginInfo } : {}),
+      ...(discovered?.skills?.length ? { projectSkills: discovered.skills } : {}),
+      ...(discovered?.mcpConfigs?.length ? { projectMcpConfigs: discovered.mcpConfigs } : {}),
     };
   };
 
   const launcher = profile => {
     const bgKey = profile.stateDir || profile.workspaceRoot;
     const bg = getBg(bgKey);
+    const workspaceCtx = {
+      workspaceId: profile.workspaceId ?? null,
+      localId: profile.localId ?? null,
+      workspaceRoot: profile.workspaceRoot ?? null,
+    };
     return (op, grant) => {
       const root = realpathSync(profile.workspaceRoot);
       const rootIdentity = profile.rootIdentity ?? identifyLinuxRoot(root);
@@ -563,10 +576,30 @@ export function linuxWorkspace({ browserManager = null, pluginManager = null }: 
         if (!pluginManager) fail('PLUGINS_NOT_AVAILABLE');
         const pArgs = req.args.arguments ?? {};
         const pluginReadOnly = pluginManager.isToolReadOnly(pArgs.pluginId, pArgs.toolName);
-        const execPlugin = async (signal) => pluginManager.execute(pArgs.pluginId, pArgs.toolName, pArgs.arguments ?? {}, { signal });
+        const execPlugin = async (signal) => pluginManager.execute(pArgs.pluginId, pArgs.toolName, pArgs.arguments ?? {}, { signal, workspaceCtx });
         return pluginReadOnly
           ? { mutates: false, maxResultBytes: 360000, read: execPlugin }
           : { mutates: true, maxResultBytes: 360000, perform: execPlugin };
+      }
+
+      if (tool === 'plugin_read_resource') {
+        if (!pluginManager) fail('PLUGINS_NOT_AVAILABLE');
+        const pArgs = req.args.arguments ?? {};
+        return {
+          mutates: false,
+          maxResultBytes: 360000,
+          read: async (signal) => pluginManager.readResource(pArgs.pluginId, pArgs.uri, { signal, workspaceCtx }),
+        };
+      }
+
+      if (tool === 'plugin_get_prompt') {
+        if (!pluginManager) fail('PLUGINS_NOT_AVAILABLE');
+        const pArgs = req.args.arguments ?? {};
+        return {
+          mutates: false,
+          maxResultBytes: 360000,
+          read: async (signal) => pluginManager.getPrompt(pArgs.pluginId, pArgs.name, pArgs.arguments ?? {}, { signal, workspaceCtx }),
+        };
       }
 
       if (isBrowserRead || isBrowserWrite) {

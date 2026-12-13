@@ -267,8 +267,12 @@ export interface PerTurnMcpServerOptions {
   mcpDir: string;
   socketPrefix: string;
   tools: any[];
+  resources?: any[];
+  prompts?: any[];
   strictSchema?: boolean;
   onToolCall: (params: any) => Promise<any>;
+  onReadResource?: (params: any) => Promise<any>;
+  onGetPrompt?: (params: any) => Promise<any>;
 }
 
 /**
@@ -283,6 +287,8 @@ export async function startPerTurnMcpBridgeServer(
     const raw = { name, description, inputSchema };
     return options.strictSchema ? normalizeMcpToolForStrictSchema(raw) : raw;
   });
+  const exposedResources = Array.isArray(options.resources) ? options.resources : [];
+  const exposedPrompts = Array.isArray(options.prompts) ? options.prompts : [];
 
   const server = http.createServer(async (req, res) => {
     const reply = (status: number, obj: unknown): void => {
@@ -316,6 +322,51 @@ export async function startPerTurnMcpBridgeServer(
         return reply(200, {
           result: { isError: true, content: [{ type: 'text', text: err?.message || 'Tool execution failed' }] },
         });
+      }
+    }
+    if (msg.method === 'resources/list') {
+      return reply(200, {
+        result: {
+          resources: exposedResources.map((r: any) => ({
+            uri: r.uri,
+            name: r.name || r.uri,
+            ...(r.description ? { description: `[Plugin: ${r.pluginName || r.pluginId}] ${r.description}` } : { description: `[Plugin: ${r.pluginName || r.pluginId}]` }),
+            ...(r.mimeType ? { mimeType: r.mimeType } : {}),
+          })),
+        },
+      });
+    }
+    if (msg.method === 'resources/read') {
+      if (!options.onReadResource) {
+        return reply(200, { error: { code: -32601, message: 'Resources not supported' } });
+      }
+      try {
+        const result = await options.onReadResource(msg.params ?? {});
+        return reply(200, { result });
+      } catch (err: any) {
+        return reply(200, { error: { code: -32000, message: err?.message || 'Resource read failed' } });
+      }
+    }
+    if (msg.method === 'prompts/list') {
+      return reply(200, {
+        result: {
+          prompts: exposedPrompts.map((p: any) => ({
+            name: `${p.pluginId}:${p.name}`,
+            ...(p.description ? { description: `[Plugin: ${p.pluginName || p.pluginId}] ${p.description}` } : { description: `[Plugin: ${p.pluginName || p.pluginId}]` }),
+            ...(Array.isArray(p.arguments) ? { arguments: p.arguments } : {}),
+          })),
+        },
+      });
+    }
+    if (msg.method === 'prompts/get') {
+      if (!options.onGetPrompt) {
+        return reply(200, { error: { code: -32601, message: 'Prompts not supported' } });
+      }
+      try {
+        const result = await options.onGetPrompt(msg.params ?? {});
+        return reply(200, { result });
+      } catch (err: any) {
+        return reply(200, { error: { code: -32000, message: err?.message || 'Prompt fetch failed' } });
       }
     }
     reply(200, { error: { code: -32601, message: 'Method not found' } });
@@ -508,6 +559,24 @@ export class McpWorkspaceBridge {
     const callId = String(params?._meta?.progressToken || `${this.callIdPrefix}-${t.id.slice(0, 8)}-${++run.callSeq}`);
     if (!run.tools.has(tool)) {
       return { isError: true, content: [{ type: 'text', text: 'Tool unavailable on this device.' }] };
+    }
+
+    if (tool === 'plugin_list_resources' || tool === 'plugin_list_prompts') {
+      const localVerdict = run.guard.checkLocal();
+      if (!localVerdict.allowed) {
+        this.emitNoticeOnce(t, run.guard, localVerdict.notice);
+        return { isError: true, content: [{ type: 'text', text: localVerdict.modelMessage }] };
+      }
+      run.guard.recordLocal();
+      const filterId = typeof args.pluginId === 'string' && args.pluginId.trim() ? args.pluginId.trim() : '';
+      const rawItems =
+        tool === 'plugin_list_resources'
+          ? (Array.isArray(run.sandbox?.pluginResources) ? run.sandbox.pluginResources : [])
+          : (Array.isArray(run.sandbox?.pluginPrompts) ? run.sandbox.pluginPrompts : []);
+      const filtered = filterId ? rawItems.filter((item: any) => item?.pluginId === filterId) : rawItems;
+      const text = JSON.stringify(filtered, null, 2);
+      this.event(t, { type: 'tool_call', id: callId, name: tool, input: boundEventInput(args), status: 'completed', output: text.slice(0, 4500) });
+      return { content: [{ type: 'text', text }] };
     }
 
     if (tool === 'session_read_attachment') {
@@ -863,20 +932,66 @@ export class McpWorkspaceBridge {
     tools: any[],
     options: { mcpDir: string; socketPrefix: string; strictSchema?: boolean },
   ): Promise<PerTurnMcpServerHandle> {
+    const pluginResources: any[] = Array.isArray(run?.sandbox?.pluginResources) ? run.sandbox.pluginResources : [];
+    const pluginPrompts: any[] = Array.isArray(run?.sandbox?.pluginPrompts) ? run.sandbox.pluginPrompts : [];
+    const enqueueCall = (params: any) => {
+      const work = run.queue.then(() => this.invokeMcpTool(t, run, params));
+      run.queue = work.catch(() => {});
+      return work;
+    };
     return startPerTurnMcpBridgeServer({
       mcpDir: options.mcpDir,
       socketPrefix: options.socketPrefix,
       tools,
+      resources: pluginResources,
+      prompts: pluginPrompts,
       strictSchema: options.strictSchema,
       onToolCall: async (params) => {
         const toolName = String(params?.name ?? '');
-        const isLocalRead = toolName === 'session_read_attachment' || toolName === 'memory_list';
+        const isLocalRead =
+          toolName === 'session_read_attachment' ||
+          toolName === 'memory_list' ||
+          toolName === 'plugin_list_resources' ||
+          toolName === 'plugin_list_prompts';
         if (isLocalRead) {
           return this.invokeMcpTool(t, run, params);
         }
-        const work = run.queue.then(() => this.invokeMcpTool(t, run, params));
-        run.queue = work.catch(() => {});
-        return work;
+        return enqueueCall(params);
+      },
+      onReadResource: async (params) => {
+        const uri = String(params?.uri || '').trim();
+        const hit = pluginResources.find((r) => r?.uri === uri);
+        if (!hit) throw Error(`Resource not found: ${uri}`);
+        const res = await enqueueCall({
+          name: 'plugin_read_resource',
+          arguments: { pluginId: hit.pluginId, uri },
+        });
+        const texts = (res?.content ?? [])
+          .filter((x: any) => x?.type === 'text' && typeof x.text === 'string')
+          .map((x: any) => x.text)
+          .join('\n');
+        return { contents: [{ uri, ...(hit.mimeType ? { mimeType: hit.mimeType } : {}), text: texts }] };
+      },
+      onGetPrompt: async (params) => {
+        const rawName = String(params?.name || '').trim();
+        const colon = rawName.indexOf(':');
+        const hit =
+          colon > 0
+            ? pluginPrompts.find((p) => p?.pluginId === rawName.slice(0, colon) && p?.name === rawName.slice(colon + 1))
+            : pluginPrompts.find((p) => p?.name === rawName);
+        if (!hit) throw Error(`Prompt not found: ${rawName}`);
+        const res = await enqueueCall({
+          name: 'plugin_get_prompt',
+          arguments: { pluginId: hit.pluginId, name: hit.name, arguments: params?.arguments ?? {} },
+        });
+        const texts = (res?.content ?? [])
+          .filter((x: any) => x?.type === 'text' && typeof x.text === 'string')
+          .map((x: any) => x.text)
+          .join('\n');
+        return {
+          ...(hit.description ? { description: hit.description } : {}),
+          messages: [{ role: 'user', content: { type: 'text', text: texts } }],
+        };
       },
     });
   }

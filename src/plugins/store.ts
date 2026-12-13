@@ -2,13 +2,17 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fail } from '../execution/protocol.ts';
+import type { PluginOAuthRecord } from './oauth.ts';
 
 export const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 const VALID_TRANSPORTS = new Set(['stdio', 'http']);
 const VALID_CATEGORIES = new Set(['browser', 'computer-use', 'general']);
 const VALID_RISKS = new Set(['low', 'medium', 'high']);
 const VALID_ACCESS = new Set(['full', 'read']);
+const VALID_WORKSPACE_SCOPES = new Set(['all', 'only', 'except']);
 export const MAX_PLUGINS = 32;
+
+export type PluginWorkspaceScope = 'all' | 'only' | 'except';
 
 export interface PluginConfig {
   id: string;
@@ -26,6 +30,10 @@ export interface PluginConfig {
   headers: Record<string, string>;
   access: 'full' | 'read';
   disabledTools: string[];
+  workspaceScope: PluginWorkspaceScope;
+  workspaceIds: string[];
+  oauthClientId: string;
+  oauth: PluginOAuthRecord | null;
   timeoutMs: number;
   setupHint: string;
   homepage: string;
@@ -133,6 +141,48 @@ export function normalizePluginConfig(input: any, existing: PluginConfig | null 
     ...new Set(disabledTools.map((x) => String(x || '').trim()).filter((x) => x && x.length <= 128)),
   ].slice(0, 256);
 
+  const workspaceScope = (
+    VALID_WORKSPACE_SCOPES.has(input.workspaceScope)
+      ? input.workspaceScope
+      : (existing?.workspaceScope ?? 'all')
+  ) as PluginWorkspaceScope;
+
+  let workspaceIds: string[] = Array.isArray(input.workspaceIds)
+    ? input.workspaceIds
+    : Array.isArray(existing?.workspaceIds)
+      ? existing.workspaceIds
+      : [];
+  workspaceIds = [
+    ...new Set(workspaceIds.map((x) => String(x || '').trim()).filter((x) => x && x.length <= 128 && !/[\r\n\0]/.test(x))),
+  ].slice(0, 64);
+
+  const oauthClientId =
+    input.oauthClientId !== undefined
+      ? String(input.oauthClientId || '').trim().slice(0, 256)
+      : (existing?.oauthClientId ?? '');
+
+  let oauth: PluginOAuthRecord | null = existing?.oauth ?? null;
+  if (input.oauth === null) {
+    oauth = null;
+  } else if (input.oauth && typeof input.oauth === 'object' && typeof input.oauth.accessToken === 'string' && input.oauth.accessToken) {
+    oauth = {
+      accessToken: String(input.oauth.accessToken),
+      ...(typeof input.oauth.refreshToken === 'string' && input.oauth.refreshToken ? { refreshToken: String(input.oauth.refreshToken) } : {}),
+      ...(typeof input.oauth.tokenType === 'string' ? { tokenType: String(input.oauth.tokenType) } : {}),
+      ...(typeof input.oauth.expiresAt === 'number' && Number.isFinite(input.oauth.expiresAt) ? { expiresAt: input.oauth.expiresAt } : {}),
+      ...(typeof input.oauth.scope === 'string' ? { scope: String(input.oauth.scope) } : {}),
+      issuer: String(input.oauth.issuer || ''),
+      resource: String(input.oauth.resource || ''),
+      authorizationEndpoint: String(input.oauth.authorizationEndpoint || ''),
+      tokenEndpoint: String(input.oauth.tokenEndpoint || ''),
+      ...(typeof input.oauth.revocationEndpoint === 'string' ? { revocationEndpoint: String(input.oauth.revocationEndpoint) } : {}),
+      ...(typeof input.oauth.registrationEndpoint === 'string' ? { registrationEndpoint: String(input.oauth.registrationEndpoint) } : {}),
+      clientId: String(input.oauth.clientId || ''),
+      ...(typeof input.oauth.clientSecret === 'string' && input.oauth.clientSecret ? { clientSecret: String(input.oauth.clientSecret) } : {}),
+      updatedAt: Number(input.oauth.updatedAt) || Date.now(),
+    };
+  }
+
   let command = '';
   let args: string[] = [];
   let cwd = '';
@@ -175,6 +225,10 @@ export function normalizePluginConfig(input: any, existing: PluginConfig | null 
     headers,
     access,
     disabledTools,
+    workspaceScope,
+    workspaceIds,
+    oauthClientId,
+    oauth: normalizedTransport === 'http' ? oauth : null,
     timeoutMs,
     setupHint,
     homepage,
@@ -195,21 +249,142 @@ function inferCategoryAndRisk(id: string, entry: any): { category: PluginConfig[
   return { category: 'general', risk: 'low' };
 }
 
-export function parseMcpJsonImport(rawText: string, existingIds: Set<string> = new Set()): PluginConfig[] {
-  if (typeof rawText !== 'string' || !rawText.trim() || rawText.length > 128 * 1024) {
-    fail('INVALID_PLUGIN_JSON');
+function stripJsonc(raw: string): string {
+  let out = '';
+  let inStr = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    const next = raw[i + 1];
+    if (inStr) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < raw.length && raw[i] !== '\n') i++;
+      if (i < raw.length) out += '\n';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < raw.length - 1 && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+      i += 1;
+      continue;
+    }
+    out += ch;
   }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function joinShellLines(raw: string): string[] {
+  const lines = raw.split(/\r?\n/);
+  const out: string[] = [];
+  let acc = '';
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!acc && (!trimmed || trimmed.startsWith('#'))) continue;
+    if (trimmed.endsWith('\\') && !trimmed.endsWith('\\\\')) {
+      acc += (acc ? ' ' : '') + trimmed.slice(0, -1).trim();
+    } else {
+      out.push((acc ? acc + ' ' : '') + trimmed);
+      acc = '';
+    }
+  }
+  if (acc) out.push(acc);
+  return out;
+}
+
+function tokenizeCommandLine(line: string): string[] {
+  const tokens: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let hasToken = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < line.length && ['"', '\\', '$', '`'].includes(line[i + 1]!)) {
+        cur += line[++i]!;
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(cur);
+  return tokens;
+}
+
+function deriveNameFromUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const hostParts = u.hostname.split('.').filter(Boolean);
+    const meaningful = hostParts.filter((p) => !['www', 'mcp', 'api', 'app', 'com', 'org', 'io', 'ai', 'dev', 'net'].includes(p.toLowerCase()));
+    if (meaningful.length) return meaningful[0]!;
+    const seg = u.pathname.split('/').filter((s) => s && s.toLowerCase() !== 'mcp' && s.toLowerCase() !== 'sse')[0];
+    if (seg) return seg;
+    return hostParts[0] || 'remote-mcp';
+  } catch {
+    return 'remote-mcp';
+  }
+}
+
+function deriveNameFromCommand(cmd: string, args: string[]): string {
+  for (const a of args) {
+    if (!a || a.startsWith('-')) continue;
+    const clean = a
+      .replace(/^@[^/]+\//, '')
+      .replace(/@[^/]+$/, '')
+      .replace(/^(?:mcp-server-|server-|mcp-)/i, '')
+      .replace(/(?:-mcp|-server)$/i, '');
+    if (clean && /[a-z0-9]/i.test(clean)) return clean.slice(0, 32);
+  }
+  const base = cmd.split(/[\\/]/).pop() || 'custom-mcp';
+  return base.replace(/\.(?:exe|cmd|bat|mjs|js|ts|py|sh)$/i, '') || 'custom-mcp';
+}
+
+function tryParseJsonConfig(rawText: string, used: Set<string>): PluginConfig[] | null {
+  const trimmed = rawText.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('"')) return null;
   let parsed: any;
   try {
-    parsed = JSON.parse(rawText);
+    const candidate = trimmed.startsWith('"') ? `{${trimmed}}` : trimmed;
+    parsed = JSON.parse(stripJsonc(candidate));
   } catch {
-    fail('INVALID_PLUGIN_JSON');
+    return null;
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) fail('INVALID_PLUGIN_JSON');
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
 
-  const used = new Set(existingIds);
   const candidates: PluginConfig[] = [];
-
   const mapSource =
     parsed.mcpServers && typeof parsed.mcpServers === 'object' && !Array.isArray(parsed.mcpServers)
       ? parsed.mcpServers
@@ -217,52 +392,224 @@ export function parseMcpJsonImport(rawText: string, existingIds: Set<string> = n
         ? parsed.servers
         : null;
 
-  if (mapSource) {
-    for (const [key, entry] of Object.entries<any>(mapSource)) {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-      const id = sanitizePluginId(key, used);
-      used.add(id);
-      const inferred = inferCategoryAndRisk(id, entry);
-      const transport =
-        entry.url || entry.serverUrl || entry.type === 'http' || entry.type === 'streamable-http' ? 'http' : 'stdio';
-      candidates.push(
-        normalizePluginConfig({
-          id,
-          name: String(entry.name || key).slice(0, 64),
-          description: String(entry.description || '').slice(0, 280),
-          category: entry.category || inferred.category,
-          risk: entry.risk || inferred.risk,
-          enabled: false,
-          transport,
-          ...(transport === 'stdio'
-            ? { command: entry.command, args: Array.isArray(entry.args) ? entry.args : [], cwd: entry.cwd || '', env: entry.env || {} }
-            : { url: entry.url || entry.serverUrl, headers: entry.headers || {} }),
-        }),
-      );
-    }
-  } else if (parsed.command || parsed.url || parsed.serverUrl) {
-    const id = sanitizePluginId(parsed.id || parsed.name || 'custom-mcp', used);
-    const inferred = inferCategoryAndRisk(id, parsed);
-    const transport = parsed.url || parsed.serverUrl ? 'http' : 'stdio';
+  const pushEntry = (key: string, entry: any) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
+    if (!entry.command && !entry.url && !entry.serverUrl) return;
+    const id = sanitizePluginId(entry.id || key, used);
+    used.add(id);
+    const inferred = inferCategoryAndRisk(id, entry);
+    const transport =
+      entry.url || entry.serverUrl || entry.type === 'http' || entry.type === 'streamable-http' || entry.type === 'sse'
+        ? 'http'
+        : 'stdio';
     candidates.push(
       normalizePluginConfig({
         id,
-        name: String(parsed.name || id).slice(0, 64),
-        description: String(parsed.description || '').slice(0, 280),
-        category: parsed.category || inferred.category,
-        risk: parsed.risk || inferred.risk,
+        name: String(entry.name || key).slice(0, 64),
+        description: String(entry.description || '').slice(0, 280),
+        category: entry.category || inferred.category,
+        risk: entry.risk || inferred.risk,
         enabled: false,
         transport,
         ...(transport === 'stdio'
-          ? { command: parsed.command, args: Array.isArray(parsed.args) ? parsed.args : [], cwd: parsed.cwd || '', env: parsed.env || {} }
-          : { url: parsed.url || parsed.serverUrl, headers: parsed.headers || {} }),
+          ? { command: entry.command, args: Array.isArray(entry.args) ? entry.args : [], cwd: entry.cwd || '', env: entry.env || {} }
+          : { url: entry.url || entry.serverUrl, headers: entry.headers || {} }),
       }),
     );
+  };
+
+  if (mapSource) {
+    for (const [key, entry] of Object.entries<any>(mapSource)) pushEntry(key, entry);
+  } else if (parsed.command || parsed.url || parsed.serverUrl) {
+    pushEntry(parsed.id || parsed.name || 'custom-mcp', parsed);
+  } else {
+    for (const [key, entry] of Object.entries<any>(parsed)) pushEntry(key, entry);
+  }
+  return candidates.length ? candidates : null;
+}
+
+function parseMcpCliLine(line: string, used: Set<string>): PluginConfig | null {
+  const tokens = tokenizeCommandLine(line);
+  if (!tokens.length) return null;
+
+  // 1. Bare HTTP/HTTPS URL
+  if (tokens.length === 1 && /^https?:\/\//i.test(tokens[0]!)) {
+    const url = normalizeHttpUrl(tokens[0]!);
+    const rawName = deriveNameFromUrl(url);
+    const id = sanitizePluginId(rawName, used);
+    used.add(id);
+    return normalizePluginConfig({
+      id,
+      name: rawName,
+      transport: 'http',
+      url,
+      enabled: false,
+      ...inferCategoryAndRisk(id, { url }),
+    });
   }
 
-  if (!candidates.length) fail('INVALID_PLUGIN_JSON');
-  if (candidates.length > 16) fail('PLUGIN_LIMIT_EXCEEDED');
-  return candidates;
+  // 2. `claude mcp add ...` or `codex mcp add ...`
+  const first = tokens[0]!.toLowerCase();
+  if ((first === 'claude' || first === 'codex') && tokens[1]?.toLowerCase() === 'mcp' && tokens[2]?.toLowerCase() === 'add') {
+    const env: Record<string, string> = {};
+    const headers: Record<string, string> = {};
+    let transportHint = '';
+    let explicitUrl = '';
+    const positional: string[] = [];
+    let afterDashDash = false;
+    const afterArgs: string[] = [];
+
+    for (let i = 3; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (afterDashDash) {
+        afterArgs.push(tok);
+        continue;
+      }
+      if (tok === '--') {
+        afterDashDash = true;
+        continue;
+      }
+      if (tok === '-t' || tok === '--transport') {
+        transportHint = String(tokens[++i] || '').toLowerCase();
+        continue;
+      }
+      if (tok === '-s' || tok === '--scope' || tok === '--bearer-token-env-var') {
+        i++;
+        continue;
+      }
+      if (tok === '--url') {
+        explicitUrl = String(tokens[++i] || '').trim();
+        continue;
+      }
+      if (tok === '-e' || tok === '--env') {
+        const kv = String(tokens[++i] || '');
+        const eq = kv.indexOf('=');
+        if (eq > 0) env[kv.slice(0, eq).trim()] = kv.slice(eq + 1);
+        continue;
+      }
+      if (tok === '-H' || tok === '--header') {
+        const hv = String(tokens[++i] || '');
+        const col = hv.indexOf(':');
+        if (col > 0) headers[hv.slice(0, col).trim()] = hv.slice(col + 1).trim();
+        continue;
+      }
+      if (tok.startsWith('-')) continue;
+      positional.push(tok);
+    }
+
+    const name = positional[0];
+    if (!name) return null;
+    const id = sanitizePluginId(name, used);
+    used.add(id);
+
+    const urlCandidate = explicitUrl || (positional[1] && /^https?:\/\//i.test(positional[1]) ? positional[1] : '');
+    if (urlCandidate || transportHint === 'http' || transportHint === 'sse' || transportHint === 'streamable-http') {
+      const url = normalizeHttpUrl(urlCandidate || positional[1] || '');
+      return normalizePluginConfig({
+        id,
+        name,
+        transport: 'http',
+        url,
+        headers,
+        enabled: false,
+        ...inferCategoryAndRisk(id, { url }),
+      });
+    }
+
+    const cmdParts = afterArgs.length ? afterArgs : positional.slice(1);
+    if (!cmdParts.length) return null;
+    const [command, ...args] = cmdParts;
+    return normalizePluginConfig({
+      id,
+      name,
+      transport: 'stdio',
+      command,
+      args,
+      env,
+      enabled: false,
+      ...inferCategoryAndRisk(id, { command, args }),
+    });
+  }
+
+  // 3. Bare stdio launch command (with optional leading KEY=VALUE env assignments)
+  const env: Record<string, string> = {};
+  let idx = 0;
+  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!)) {
+    const kv = tokens[idx++]!;
+    const eq = kv.indexOf('=');
+    env[kv.slice(0, eq)] = kv.slice(eq + 1);
+  }
+  const cmdParts = tokens.slice(idx);
+  if (!cmdParts.length) return null;
+  const [command, ...args] = cmdParts;
+  if (!command || command.startsWith('-') || /[{}\[\]"',]/.test(command)) return null;
+  const KNOWN_RUNNERS = new Set([
+    'npx', 'uvx', 'uv', 'node', 'python', 'python3', 'deno', 'bun', 'docker',
+    'pnpm', 'yarn', 'npm', 'cargo', 'go', 'ruby', 'php', 'java', 'mcp-remote',
+  ]);
+  const looksLikePath = /^(\/|\.\.?\/|~\/|[A-Za-z]:\\)/.test(command);
+  const baseCmd = command.split(/[\\/]/).pop()?.toLowerCase().replace(/\.(exe|cmd|bat)$/i, '') || '';
+  if (!looksLikePath && !KNOWN_RUNNERS.has(baseCmd)) return null;
+  if (!looksLikePath && args.length === 0) return null;
+  const rawName = deriveNameFromCommand(command, args);
+  const id = sanitizePluginId(rawName, used);
+  used.add(id);
+  return normalizePluginConfig({
+    id,
+    name: rawName,
+    transport: 'stdio',
+    command,
+    args,
+    env,
+    enabled: false,
+    ...inferCategoryAndRisk(id, { command, args }),
+  });
+}
+
+/**
+ * Orca-style smart MCP paste parser: supports JSON/JSONC `mcpServers` blocks, single server objects,
+ * bare HTTP(S) URLs, `claude mcp add` / `codex mcp add` lines, and bare stdio commands (`npx`/`uvx`/etc.).
+ */
+export function parseMcpSmartImport(
+  rawText: string,
+  existingIds: Set<string> = new Set(),
+  customName?: string,
+): PluginConfig[] {
+  if (typeof rawText !== 'string' || !rawText.trim() || rawText.length > 128 * 1024) {
+    fail('INVALID_PLUGIN_JSON');
+  }
+  const trimmed = rawText.trim();
+  const used = new Set(existingIds);
+
+  const jsonParsed = tryParseJsonConfig(trimmed, used);
+  if (jsonParsed && jsonParsed.length) {
+    if (jsonParsed.length > 16) fail('PLUGIN_LIMIT_EXCEEDED');
+    if (customName && customName.trim() && jsonParsed.length === 1) {
+      jsonParsed[0]!.name = customName.trim().slice(0, 64);
+    }
+    return jsonParsed;
+  }
+  // If the input clearly looks like malformed JSON, fail loudly rather than falling back to CLI parsing.
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    fail('INVALID_PLUGIN_JSON');
+  }
+
+  const lines = joinShellLines(rawText);
+  const results: PluginConfig[] = [];
+  for (const line of lines) {
+    const item = parseMcpCliLine(line, used);
+    if (item) results.push(item);
+    if (results.length > 16) fail('PLUGIN_LIMIT_EXCEEDED');
+  }
+  if (!results.length) fail('INVALID_PLUGIN_JSON');
+  if (customName && customName.trim() && results.length === 1) {
+    results[0]!.name = customName.trim().slice(0, 64);
+  }
+  return results;
+}
+
+export function parseMcpJsonImport(rawText: string, existingIds: Set<string> = new Set()): PluginConfig[] {
+  return parseMcpSmartImport(rawText, existingIds);
 }
 
 export class PluginStore {
@@ -282,13 +629,21 @@ export class PluginStore {
   sealSecrets(plugin: PluginConfig): Record<string, any> {
     const hasEnv = Object.keys(plugin.env || {}).length > 0;
     const hasHeaders = Object.keys(plugin.headers || {}).length > 0;
-    if (!this.secretProtection || (!hasEnv && !hasHeaders)) {
+    const hasOAuth = Boolean(plugin.oauth?.accessToken);
+    if (!this.secretProtection || (!hasEnv && !hasHeaders && !hasOAuth)) {
       return plugin;
     }
     try {
-      const payload = Buffer.from(JSON.stringify({ env: plugin.env || {}, headers: plugin.headers || {} }), 'utf8');
+      const payload = Buffer.from(
+        JSON.stringify({
+          env: plugin.env || {},
+          headers: plugin.headers || {},
+          ...(hasOAuth ? { oauth: plugin.oauth } : {}),
+        }),
+        'utf8',
+      );
       const sealed = this.secretProtection.seal(payload).toString('base64');
-      return { ...plugin, env: {}, headers: {}, sealedSecrets: sealed };
+      return { ...plugin, env: {}, headers: {}, oauth: null, sealedSecrets: sealed };
     } catch {
       return plugin;
     }
@@ -307,6 +662,7 @@ export class PluginStore {
         ...rest,
         env: opened.env && typeof opened.env === 'object' ? opened.env : rest.env || {},
         headers: opened.headers && typeof opened.headers === 'object' ? opened.headers : rest.headers || {},
+        oauth: opened.oauth && typeof opened.oauth === 'object' ? opened.oauth : rest.oauth || null,
       };
     } catch {
       const { sealedSecrets: _ignored, ...rest } = raw;

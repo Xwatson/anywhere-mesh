@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { browserInstructions, pluginInstructions } from '../../../workspace/catalog.ts';
+import { browserInstructions, pluginInstructions, projectSkillsInstructions } from '../../../workspace/catalog.ts';
 import { buildMemoryInstructions } from '../../memory.ts';
 import {
   AUTONOMOUS_INSTRUCTIONS,
@@ -570,12 +570,14 @@ export class ClaudeTurns implements TurnEngine {
       });
       const browserHint = browserInstructions(tools.sandbox);
       const pluginHint = pluginInstructions(tools.sandbox);
+      const skillsHint = projectSkillsInstructions(tools.sandbox);
       const autonomousHint = opts.autonomous ? AUTONOMOUS_INSTRUCTIONS : '';
       const appendSystemPrompt = [
         deviceInstructions(hasAtts, this.cwd),
         THINKING_LANGUAGE_INSTRUCTIONS,
         browserHint,
         pluginHint,
+        skillsHint,
         memoryInstructions,
         autonomousHint,
       ]

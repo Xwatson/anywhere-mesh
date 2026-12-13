@@ -20,6 +20,9 @@ export interface PluginClientSnapshot {
   status: 'idle' | 'starting' | 'ready' | 'error';
   lastError: string | null;
   toolCount: number;
+  resourceCount: number;
+  promptCount: number;
+  authRequired: boolean;
   serverInfo: any;
   instructions: string;
   pid: number | null;
@@ -28,15 +31,21 @@ export interface PluginClientSnapshot {
 export interface McpPluginClient {
   config: PluginConfig;
   tools: any[];
+  resources: any[];
+  prompts: any[];
   logs: PluginLogEntry[];
   status: 'idle' | 'starting' | 'ready' | 'error';
   lastError: string | null;
+  authRequired: boolean;
+  lastWwwAuthenticate: string | null;
   serverInfo: any;
   instructions: string;
   configFingerprint?: string;
   snapshot(): PluginClientSnapshot;
   ensureStarted(): Promise<any[]>;
   callTool(name: string, args?: Record<string, any>, opts?: { signal?: AbortSignal | null }): Promise<any>;
+  readResource(uri: string, opts?: { signal?: AbortSignal | null }): Promise<any>;
+  getPrompt(name: string, args?: Record<string, string>, opts?: { signal?: AbortSignal | null }): Promise<any>;
   close(resetStatus?: boolean): void;
 }
 
@@ -44,6 +53,9 @@ export interface McpClientOptions {
   toolsDir?: string | null;
   onLog?: ((line: string) => void) | null;
   onStateChange?: ((snap: PluginClientSnapshot) => void) | null;
+  getAuthHeader?: (() => Promise<string | null> | string | null) | null;
+  onAuthRefresh?: (() => Promise<string | null>) | null;
+  fetchFn?: ((input: string | URL, init?: RequestInit) => Promise<Response>) | null;
 }
 
 function prependPathDir(dir: string | null | undefined, pathStr: string, platform: NodeJS.Platform = process.platform): string {
@@ -200,11 +212,16 @@ class StdioMcpClient implements McpPluginClient {
   nextId: number;
   pending: Map<number, PendingRpc>;
   tools: any[];
+  resources: any[];
+  prompts: any[];
+  capabilities: Record<string, any>;
   serverInfo: any;
   instructions: string;
   logs: PluginLogEntry[];
   status: 'idle' | 'starting' | 'ready' | 'error';
   lastError: string | null;
+  authRequired: boolean;
+  lastWwwAuthenticate: string | null;
   startPromise: Promise<any[]> | null;
   closing: boolean;
 
@@ -218,11 +235,16 @@ class StdioMcpClient implements McpPluginClient {
     this.nextId = 0;
     this.pending = new Map();
     this.tools = [];
+    this.resources = [];
+    this.prompts = [];
+    this.capabilities = {};
     this.serverInfo = null;
     this.instructions = '';
     this.logs = [];
     this.status = 'idle';
     this.lastError = null;
+    this.authRequired = false;
+    this.lastWwwAuthenticate = null;
     this.startPromise = null;
     this.closing = false;
   }
@@ -246,6 +268,9 @@ class StdioMcpClient implements McpPluginClient {
       status: this.status,
       lastError: this.lastError,
       toolCount: this.tools.length,
+      resourceCount: this.resources.length,
+      promptCount: this.prompts.length,
+      authRequired: false,
       serverInfo: this.serverInfo,
       instructions: this.instructions,
       pid: this.child?.pid ?? null,
@@ -290,7 +315,16 @@ class StdioMcpClient implements McpPluginClient {
           this.pushLog(`[stdout] ${trimmed}`);
           return;
         }
-        if (msg.id === undefined || msg.id === null) return;
+        if (msg.id === undefined || msg.id === null) {
+          if (msg.method === 'notifications/tools/list_changed' && this.status === 'ready') {
+            void this.refreshTools().then(() => this.onStateChange?.(this.snapshot())).catch(() => {});
+          } else if (msg.method === 'notifications/resources/list_changed' && this.status === 'ready') {
+            void this.refreshResources().then(() => this.onStateChange?.(this.snapshot())).catch(() => {});
+          } else if (msg.method === 'notifications/prompts/list_changed' && this.status === 'ready') {
+            void this.refreshPrompts().then(() => this.onStateChange?.(this.snapshot())).catch(() => {});
+          }
+          return;
+        }
         const entry = this.pending.get(msg.id);
         if (!entry) return;
         this.pending.delete(msg.id);
@@ -344,17 +378,20 @@ class StdioMcpClient implements McpPluginClient {
       const init = await this.request(
         'initialize',
         {
-          protocolVersion: '2024-11-05',
+          protocolVersion: '2025-06-18',
           capabilities: {},
-          clientInfo: { name: 'telra-plugins', version: '0.9.0' },
+          clientInfo: { name: 'telra-plugins', version: '0.12.0' },
         },
         { timeoutMs: STARTUP_TIMEOUT_MS },
       );
 
+      this.capabilities = init?.capabilities && typeof init.capabilities === 'object' ? init.capabilities : {};
       this.serverInfo = init?.serverInfo ?? null;
       this.instructions = typeof init?.instructions === 'string' ? init.instructions.slice(0, 1200) : '';
       this.notify('notifications/initialized', {});
       await this.refreshTools();
+      if (this.capabilities.resources) await this.refreshResources().catch(() => {});
+      if (this.capabilities.prompts) await this.refreshPrompts().catch(() => {});
       this.setStatus('ready', null);
       return this.tools;
     })().catch((err: any) => {
@@ -378,6 +415,32 @@ class StdioMcpClient implements McpPluginClient {
     }
     this.tools = allTools;
     return this.tools;
+  }
+
+  async refreshResources(): Promise<any[]> {
+    const all: any[] = [];
+    let cursor: string | null | undefined;
+    for (let page = 0; page < 4; page++) {
+      const res = await this.request('resources/list', cursor ? { cursor } : {}, { timeoutMs: 15000 });
+      if (Array.isArray(res?.resources)) all.push(...res.resources);
+      cursor = typeof res?.nextCursor === 'string' && res.nextCursor ? res.nextCursor : null;
+      if (!cursor || all.length >= 64) break;
+    }
+    this.resources = all.slice(0, 64);
+    return this.resources;
+  }
+
+  async refreshPrompts(): Promise<any[]> {
+    const all: any[] = [];
+    let cursor: string | null | undefined;
+    for (let page = 0; page < 4; page++) {
+      const res = await this.request('prompts/list', cursor ? { cursor } : {}, { timeoutMs: 15000 });
+      if (Array.isArray(res?.prompts)) all.push(...res.prompts);
+      cursor = typeof res?.nextCursor === 'string' && res.nextCursor ? res.nextCursor : null;
+      if (!cursor || all.length >= 64) break;
+    }
+    this.prompts = all.slice(0, 64);
+    return this.prompts;
   }
 
   notify(method: string, params?: Record<string, any>): void {
@@ -445,6 +508,16 @@ class StdioMcpClient implements McpPluginClient {
     return this.request('tools/call', { name, arguments: args }, { timeoutMs: this.config.timeoutMs || 60000, signal });
   }
 
+  async readResource(uri: string, { signal = null }: { signal?: AbortSignal | null } = {}): Promise<any> {
+    await this.ensureStarted();
+    return this.request('resources/read', { uri }, { timeoutMs: this.config.timeoutMs || 45000, signal });
+  }
+
+  async getPrompt(name: string, args: Record<string, string> = {}, { signal = null }: { signal?: AbortSignal | null } = {}): Promise<any> {
+    await this.ensureStarted();
+    return this.request('prompts/get', { name, arguments: args }, { timeoutMs: this.config.timeoutMs || 45000, signal });
+  }
+
   close(resetStatus = true): void {
     this.closing = true;
     this.startPromise = null;
@@ -472,6 +545,8 @@ class StdioMcpClient implements McpPluginClient {
     }
     if (resetStatus) {
       this.tools = [];
+      this.resources = [];
+      this.prompts = [];
       this.setStatus('idle', null);
     }
   }
@@ -501,29 +576,52 @@ class HttpMcpClient implements McpPluginClient {
   config: PluginConfig;
   onLog: ((line: string) => void) | null;
   onStateChange: ((snap: PluginClientSnapshot) => void) | null;
+  getAuthHeader: (() => Promise<string | null> | string | null) | null;
+  onAuthRefresh: (() => Promise<string | null>) | null;
+  fetchFn: (input: string | URL, init?: RequestInit) => Promise<Response>;
   nextId: number;
   sessionId: string | null;
+  protocolVersion: string;
   tools: any[];
+  resources: any[];
+  prompts: any[];
+  capabilities: Record<string, any>;
   serverInfo: any;
   instructions: string;
   logs: PluginLogEntry[];
   status: 'idle' | 'starting' | 'ready' | 'error';
   lastError: string | null;
+  authRequired: boolean;
+  lastWwwAuthenticate: string | null;
   startPromise: Promise<any[]> | null;
+  rehandshaking: Promise<void> | null;
 
-  constructor(config: PluginConfig, { onLog = null, onStateChange = null }: McpClientOptions = {}) {
+  constructor(
+    config: PluginConfig,
+    { onLog = null, onStateChange = null, getAuthHeader = null, onAuthRefresh = null, fetchFn = null }: McpClientOptions = {},
+  ) {
     this.config = config;
     this.onLog = onLog;
     this.onStateChange = onStateChange;
+    this.getAuthHeader = getAuthHeader;
+    this.onAuthRefresh = onAuthRefresh;
+    this.fetchFn = fetchFn || fetch;
     this.nextId = 0;
     this.sessionId = null;
+    this.protocolVersion = '2025-06-18';
     this.tools = [];
+    this.resources = [];
+    this.prompts = [];
+    this.capabilities = {};
     this.serverInfo = null;
     this.instructions = '';
     this.logs = [];
     this.status = 'idle';
     this.lastError = null;
+    this.authRequired = false;
+    this.lastWwwAuthenticate = null;
     this.startPromise = null;
+    this.rehandshaking = null;
   }
 
   pushLog(line: string): void {
@@ -545,10 +643,64 @@ class HttpMcpClient implements McpPluginClient {
       status: this.status,
       lastError: this.lastError,
       toolCount: this.tools.length,
+      resourceCount: this.resources.length,
+      promptCount: this.prompts.length,
+      authRequired: this.authRequired,
       serverInfo: this.serverInfo,
       instructions: this.instructions,
       pid: null,
     };
+  }
+
+  private hasCustomAuthorizationHeader(): boolean {
+    return Object.keys(this.config.headers || {}).some((k) => k.toLowerCase() === 'authorization');
+  }
+
+  private async resolveAuthHeader(override?: string | null): Promise<string | null> {
+    if (override) return override;
+    if (this.hasCustomAuthorizationHeader()) return null;
+    if (!this.getAuthHeader) return null;
+    try {
+      return (await this.getAuthHeader()) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async performHandshake(): Promise<void> {
+    this.sessionId = null;
+    const init = await this.postJsonRpc(
+      {
+        jsonrpc: '2.0',
+        id: ++this.nextId,
+        method: 'initialize',
+        params: {
+          protocolVersion: this.protocolVersion,
+          capabilities: {},
+          clientInfo: { name: 'telra-plugins', version: '0.12.0' },
+        },
+      },
+      { timeoutMs: 25000, expectResponse: true, allowRehandshake: false },
+    );
+    if (typeof init?.protocolVersion === 'string' && init.protocolVersion) {
+      this.protocolVersion = init.protocolVersion;
+    }
+    this.capabilities = init?.capabilities && typeof init.capabilities === 'object' ? init.capabilities : {};
+    this.serverInfo = init?.serverInfo ?? null;
+    this.instructions = typeof init?.instructions === 'string' ? init.instructions.slice(0, 1200) : '';
+    this.authRequired = false;
+    await this.notify('notifications/initialized', {});
+  }
+
+  private async replayHandshake(): Promise<void> {
+    if (this.rehandshaking) return this.rehandshaking;
+    this.pushLog('[HTTP MCP] Session expired or lost; replaying initialize handshake…');
+    this.rehandshaking = (async () => {
+      await this.performHandshake();
+    })().finally(() => {
+      this.rehandshaking = null;
+    });
+    return this.rehandshaking;
   }
 
   async postJsonRpc(
@@ -557,7 +709,17 @@ class HttpMcpClient implements McpPluginClient {
       timeoutMs = this.config.timeoutMs || 60000,
       signal = null,
       expectResponse = true,
-    }: { timeoutMs?: number; signal?: AbortSignal | null; expectResponse?: boolean } = {},
+      allowRehandshake = true,
+      allowAuthRefresh = true,
+      authHeaderOverride = null,
+    }: {
+      timeoutMs?: number;
+      signal?: AbortSignal | null;
+      expectResponse?: boolean;
+      allowRehandshake?: boolean;
+      allowAuthRefresh?: boolean;
+      authHeaderOverride?: string | null;
+    } = {},
   ): Promise<any> {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeoutMs);
@@ -565,13 +727,16 @@ class HttpMcpClient implements McpPluginClient {
     signal?.addEventListener?.('abort', onExternalAbort, { once: true });
 
     try {
+      const dynamicAuth = await this.resolveAuthHeader(authHeaderOverride);
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
+        'Mcp-Protocol-Version': this.protocolVersion,
         ...(this.config.headers || {}),
+        ...(dynamicAuth ? { Authorization: dynamicAuth } : {}),
         ...(this.sessionId ? { 'Mcp-Session-Id': this.sessionId } : {}),
       };
-      const res = await fetch(this.config.url, {
+      const res = await this.fetchFn(this.config.url, {
         method: 'POST',
         headers,
         body: JSON.stringify(payload),
@@ -579,6 +744,43 @@ class HttpMcpClient implements McpPluginClient {
       });
       const sid = res.headers.get('mcp-session-id');
       if (sid) this.sessionId = sid;
+
+      // 401 Unauthorized: attempt silent OAuth refresh once, otherwise mark authRequired for UI sign-in
+      if (res.status === 401) {
+        const wwwAuth = res.headers.get('www-authenticate');
+        if (wwwAuth) this.lastWwwAuthenticate = wwwAuth;
+        const text = await res.text().catch(() => '');
+        if (allowAuthRefresh && this.onAuthRefresh && !this.hasCustomAuthorizationHeader()) {
+          this.pushLog('[HTTP 401] Attempting OAuth token refresh…');
+          const refreshed = await this.onAuthRefresh().catch(() => null);
+          if (refreshed) {
+            return this.postJsonRpc(payload, {
+              timeoutMs,
+              signal,
+              expectResponse,
+              allowRehandshake,
+              allowAuthRefresh: false,
+              authHeaderOverride: refreshed,
+            });
+          }
+        }
+        this.authRequired = true;
+        this.pushLog(`[HTTP 401] OAuth sign-in required${text ? ': ' + text.slice(0, 180) : ''}`);
+        const err: any = Error('OAUTH_REQUIRED: 该远程 MCP 服务需要先完成浏览器 OAuth 登录授权');
+        err.code = 'OAUTH_REQUIRED';
+        throw err;
+      }
+
+      // 404 / 410 on an active Mcp-Session-Id: session expired or server restarted -> replay handshake & retry once
+      if ((res.status === 404 || res.status === 410) && this.sessionId && allowRehandshake && expectResponse) {
+        await res.text().catch(() => '');
+        await this.replayHandshake();
+        return this.postJsonRpc(
+          { ...payload, ...(payload.id !== undefined ? { id: ++this.nextId } : {}) },
+          { timeoutMs, signal, expectResponse, allowRehandshake: false, allowAuthRefresh },
+        );
+      }
+
       if (!expectResponse && (res.status === 202 || res.status === 204)) return null;
       const ctype = (res.headers.get('content-type') || '').toLowerCase();
       const text = await res.text();
@@ -586,11 +788,20 @@ class HttpMcpClient implements McpPluginClient {
         this.pushLog(`[HTTP ${res.status}] ${text.slice(0, 300)}`);
         throw Error(`MCP HTTP ${res.status}${text ? ': ' + text.slice(0, 180) : ''}`);
       }
+      this.authRequired = false;
       if (!expectResponse || !text.trim()) return null;
       const msg = ctype.includes('text/event-stream') ? parseSseJsonRpc(text, payload.id) : JSON.parse(text);
       if (!msg) throw Error('INVALID_HTTP_MCP_RESPONSE');
       if (msg.error) {
-        const err: any = Error(msg.error.message || `MCP error ${msg.error.code ?? ''}`.trim());
+        const errMsg = String(msg.error.message || '');
+        if (allowRehandshake && this.sessionId && /session\b.*(?:expired|not found|invalid|unknown)/i.test(errMsg)) {
+          await this.replayHandshake();
+          return this.postJsonRpc(
+            { ...payload, ...(payload.id !== undefined ? { id: ++this.nextId } : {}) },
+            { timeoutMs, signal, expectResponse, allowRehandshake: false, allowAuthRefresh },
+          );
+        }
+        const err: any = Error(errMsg || `MCP error ${msg.error.code ?? ''}`.trim());
         err.code = 'PLUGIN_RPC_ERROR';
         throw err;
       }
@@ -617,7 +828,7 @@ class HttpMcpClient implements McpPluginClient {
 
   async notify(method: string, params: Record<string, any> = {}): Promise<void> {
     try {
-      await this.postJsonRpc({ jsonrpc: '2.0', method, params }, { timeoutMs: 8000, expectResponse: false });
+      await this.postJsonRpc({ jsonrpc: '2.0', method, params }, { timeoutMs: 8000, expectResponse: false, allowRehandshake: false });
     } catch {}
   }
 
@@ -626,19 +837,10 @@ class HttpMcpClient implements McpPluginClient {
     if (this.startPromise) return this.startPromise;
     this.setStatus('starting', null);
     this.startPromise = (async () => {
-      const init = await this.request(
-        'initialize',
-        {
-          protocolVersion: '2025-03-26',
-          capabilities: {},
-          clientInfo: { name: 'telra-plugins', version: '0.9.0' },
-        },
-        { timeoutMs: 25000 },
-      );
-      this.serverInfo = init?.serverInfo ?? null;
-      this.instructions = typeof init?.instructions === 'string' ? init.instructions.slice(0, 1200) : '';
-      await this.notify('notifications/initialized', {});
+      await this.performHandshake();
       await this.refreshTools();
+      if (this.capabilities.resources) await this.refreshResources().catch(() => {});
+      if (this.capabilities.prompts) await this.refreshPrompts().catch(() => {});
       this.setStatus('ready', null);
       return this.tools;
     })().catch((err: any) => {
@@ -662,16 +864,55 @@ class HttpMcpClient implements McpPluginClient {
     return this.tools;
   }
 
+  async refreshResources(): Promise<any[]> {
+    const all: any[] = [];
+    let cursor: string | null | undefined;
+    for (let page = 0; page < 4; page++) {
+      const res = await this.request('resources/list', cursor ? { cursor } : {}, { timeoutMs: 15000 });
+      if (Array.isArray(res?.resources)) all.push(...res.resources);
+      cursor = typeof res?.nextCursor === 'string' && res.nextCursor ? res.nextCursor : null;
+      if (!cursor || all.length >= 64) break;
+    }
+    this.resources = all.slice(0, 64);
+    return this.resources;
+  }
+
+  async refreshPrompts(): Promise<any[]> {
+    const all: any[] = [];
+    let cursor: string | null | undefined;
+    for (let page = 0; page < 4; page++) {
+      const res = await this.request('prompts/list', cursor ? { cursor } : {}, { timeoutMs: 15000 });
+      if (Array.isArray(res?.prompts)) all.push(...res.prompts);
+      cursor = typeof res?.nextCursor === 'string' && res.nextCursor ? res.nextCursor : null;
+      if (!cursor || all.length >= 64) break;
+    }
+    this.prompts = all.slice(0, 64);
+    return this.prompts;
+  }
+
   async callTool(name: string, args: Record<string, any> = {}, { signal = null }: { signal?: AbortSignal | null } = {}): Promise<any> {
     await this.ensureStarted();
     return this.request('tools/call', { name, arguments: args }, { timeoutMs: this.config.timeoutMs || 60000, signal });
   }
 
+  async readResource(uri: string, { signal = null }: { signal?: AbortSignal | null } = {}): Promise<any> {
+    await this.ensureStarted();
+    return this.request('resources/read', { uri }, { timeoutMs: this.config.timeoutMs || 45000, signal });
+  }
+
+  async getPrompt(name: string, args: Record<string, string> = {}, { signal = null }: { signal?: AbortSignal | null } = {}): Promise<any> {
+    await this.ensureStarted();
+    return this.request('prompts/get', { name, arguments: args }, { timeoutMs: this.config.timeoutMs || 45000, signal });
+  }
+
   close(resetStatus = true): void {
     this.startPromise = null;
+    this.rehandshaking = null;
     this.sessionId = null;
     if (resetStatus) {
       this.tools = [];
+      this.resources = [];
+      this.prompts = [];
       this.setStatus('idle', null);
     }
   }

@@ -436,6 +436,14 @@
             </div>
           </div>
           <div id="dock-plugins-list" class="dock-list"></div>
+          <div id="dock-project-mcp-section" class="dock-project-mcp" hidden>
+            <div class="dock-card-head">
+              <span class="dock-card-title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-folder"></use></svg><span>项目中的 MCP 配置</span></span>
+              <button id="dock-project-mcp-import-all" class="dock-link-btn" type="button">全部导入</button>
+            </div>
+            <p class="dock-plugin-desc">检测到当前项目的 <code>.mcp.json</code>，安全起见不会自动运行；导入后默认关闭，确认后再启用。</p>
+            <div id="dock-project-mcp-list" class="dock-list"></div>
+          </div>
         </section>
 
         <section id="dock-panel-memory" class="dock-panel dock-panel-scroll" role="tabpanel" aria-labelledby="dock-tab-memory" hidden>
@@ -450,6 +458,13 @@
               <button id="dock-ctx-compact-btn" class="secondary dock-mini-btn" type="button" disabled><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-compress"></use></svg><span id="dock-ctx-compact-label">压缩上下文</span></button>
               <span id="dock-ctx-status" class="muted dock-ctx-status"></span>
             </div>
+          </div>
+          <div id="dock-skills-card" class="dock-card dock-skills-card">
+            <div class="dock-card-head">
+              <span class="dock-card-title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-spark"></use></svg><span>项目技能 (Skills)</span></span>
+              <span id="dock-skills-count" class="dock-skills-count">0</span>
+            </div>
+            <div id="dock-skills-list" class="dock-skills-list"></div>
           </div>
           <div class="dock-card dock-mem-card">
             <div class="dock-card-head">
@@ -831,7 +846,7 @@
     <div class="plugins-tabs" role="tablist">
       <button id="plugins-tab-installed" class="plugins-tab active" type="button" role="tab" aria-selected="true">已安装</button>
       <button id="plugins-tab-presets" class="plugins-tab" type="button" role="tab" aria-selected="false">推荐与开源市场</button>
-      <button id="plugins-tab-add" class="plugins-tab" type="button" role="tab" aria-selected="false">自定义 / 导入 JSON</button>
+      <button id="plugins-tab-add" class="plugins-tab" type="button" role="tab" aria-selected="false">智能粘贴 / 添加</button>
     </div>
 
     <section id="plugins-panel-installed" class="plugins-panel">
@@ -851,13 +866,13 @@
 
     <section id="plugins-panel-add" class="plugins-panel" hidden>
       <div class="plugin-form-card">
-        <h3 class="plugin-section-title">快速导入标准 MCP JSON（兼容 Cursor / Claude Desktop / Windsurf）</h3>
-        <p class="plugin-hint">直接粘贴开源项目 README 中的 <code>mcpServers</code> JSON 配置即可批量导入，导入后默认处于关闭状态，确认无误后再开启。</p>
+        <h3 class="plugin-section-title">智能粘贴导入（URL · npx/uvx · claude/codex mcp add · JSON）</h3>
+        <p class="plugin-hint">直接粘贴远程 MCP URL、<code>npx</code>/<code>uvx</code> 命令、<code>claude mcp add ...</code>、<code>codex mcp add ...</code> 或 Cursor/Claude <code>mcpServers</code> JSON（支持注释），系统会自动识别并导入（默认关闭，确认后再启用）。</p>
         <div class="plugin-form-field">
-          <textarea id="plugins-import-json" placeholder='{"mcpServers":{"chrome-devtools":{"command":"npx","args":["-y","chrome-devtools-mcp@latest","--autoConnect"]}}}'></textarea>
+          <textarea id="plugins-import-json" placeholder='支持任意格式，例如：&#10;https://mcp.linear.app/mcp&#10;claude mcp add --transport http notion https://mcp.notion.com/mcp&#10;npx -y @modelcontextprotocol/server-github&#10;{"mcpServers":{"chrome-devtools":{"command":"npx","args":["-y","chrome-devtools-mcp@latest","--autoConnect"]}}}'></textarea>
         </div>
         <div class="plugin-actions">
-          <button id="plugins-import-btn" class="primary" type="button">解析并导入</button>
+          <button id="plugins-import-btn" class="primary" type="button">智能识别并导入</button>
         </div>
       </div>
 
@@ -920,6 +935,10 @@
           <div class="plugin-form-field full plugin-http-only" hidden>
             <label for="plugin-f-headers">自定义请求头（可选，每行 Header: Value）</label>
             <textarea id="plugin-f-headers" placeholder="Authorization: Bearer your-token"></textarea>
+          </div>
+          <div class="plugin-form-field full plugin-http-only" hidden>
+            <label for="plugin-f-oauth-client-id">OAuth Client ID（可选，仅远程服务不支持动态客户端注册时填写）</label>
+            <input id="plugin-f-oauth-client-id" type="text" maxlength="256" placeholder="通常留空；在已安装列表中点「浏览器登录」会自动完成 OAuth 发现与注册" autocomplete="off">
           </div>
           <div class="plugin-form-field full">
             <label for="plugin-f-desc">说明（可选）</label>

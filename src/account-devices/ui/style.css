@@ -1058,17 +1058,31 @@ td .secondary { min-height: 29px; font-size: 12px; padding: 3px 8px; white-space
 .plugin-tag.cat-computer { background: var(--warning-bg); color: var(--warning); }
 .plugin-tag.risk-high { background: var(--error-bg); color: var(--error); }
 .plugin-tag.err { background: var(--error-bg); color: var(--error); }
+.plugin-tag.oauth-ok { background: color-mix(in srgb, var(--ok, #16a34a) 15%, transparent); color: var(--ok, #16a34a); }
+.plugin-tag.oauth-warn { background: var(--warning-bg); color: var(--warning); }
+.plugin-tag.scope { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
 .plugin-cmd { font-family: "IBM Plex Mono", Consolas, ui-monospace, monospace; font-size: 11.5px; color: var(--muted); background: var(--surface); border: 1px solid var(--soft-line); border-radius: 7px; padding: 5px 8px; overflow-x: auto; white-space: nowrap; }
 .plugin-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--muted); }
 .plugin-err { margin: 0; padding: 7px 9px; border-radius: 8px; font-size: 12px; line-height: 1.45; background: var(--error-bg); color: var(--error); overflow-wrap: anywhere; }
 .plugin-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .plugin-actions .secondary { min-height: 29px; font-size: 12px; padding: 3px 9px; }
-.plugin-tools-box { padding: 8px 10px; border-radius: 9px; background: var(--surface); border: 1px solid var(--soft-line); display: grid; gap: 6px; max-height: 190px; overflow: auto; }
+.plugin-actions .primary { min-height: 29px; font-size: 12px; padding: 3px 10px; }
+.plugin-tools-box { padding: 8px 10px; border-radius: 9px; background: var(--surface); border: 1px solid var(--soft-line); display: grid; gap: 6px; max-height: 240px; overflow: auto; }
 .plugin-tool-row { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: var(--text); }
 .plugin-tool-row input { margin-top: 2px; flex: none; }
 .plugin-tool-meta { display: grid; gap: 1px; min-width: 0; }
 .plugin-tool-name { font-family: "IBM Plex Mono", Consolas, ui-monospace, monospace; font-size: 11.5px; color: var(--ink); }
 .plugin-tool-desc { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+.plugin-sub-heading { margin: 6px 0 2px; padding-top: 6px; border-top: 1px dashed var(--soft-line); font-size: 11px; font-weight: 620; color: var(--muted); letter-spacing: 0.02em; }
+.plugin-meta-row { display: grid; gap: 2px; padding: 4px 6px; border-radius: 6px; background: var(--rail); font-size: 11.5px; }
+.plugin-meta-row code { font-family: "IBM Plex Mono", Consolas, ui-monospace, monospace; font-size: 11px; color: var(--ink); word-break: break-all; }
+.plugin-scope-box { padding: 9px 10px; border-radius: 9px; background: var(--surface); border: 1px solid var(--soft-line); display: grid; gap: 8px; font-size: 12px; }
+.plugin-scope-radios { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.plugin-scope-radio { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; color: var(--ink); font-size: 12px; }
+.plugin-scope-list { display: grid; gap: 5px; max-height: 150px; overflow: auto; padding-top: 4px; border-top: 1px dashed var(--soft-line); }
+.plugin-scope-item { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text); cursor: pointer; }
+.plugin-scope-item small { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plugin-scope-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .plugin-log-box { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--surface); border: 1px solid var(--soft-line); font-family: "IBM Plex Mono", Consolas, ui-monospace, monospace; font-size: 11px; line-height: 1.45; color: var(--muted); max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .plugin-section-title { margin: 4px 0 0; font-size: 12.5px; font-weight: 620; color: var(--ink); }
 .plugin-registry-bar { display: flex; gap: 8px; flex-wrap: wrap; }
@@ -1956,6 +1970,105 @@ body.has-titlebar .workspace {
   gap: 8px;
   font-size: 11px;
   color: var(--subtle);
+}
+.dock-plugin-foot-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.dock-project-mcp {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--soft-line);
+  display: grid;
+  gap: 8px;
+}
+.dock-project-mcp-row {
+  display: grid;
+  gap: 5px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px dashed var(--line);
+  background: color-mix(in srgb, var(--accent) 4%, var(--canvas));
+}
+.dock-skills-card {
+  display: grid;
+  gap: 8px;
+}
+.dock-skills-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bubble);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.dock-skills-list {
+  display: grid;
+  gap: 6px;
+  max-height: 220px;
+  overflow: auto;
+}
+.dock-skill-row {
+  display: grid;
+  gap: 4px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--soft-line);
+  background: var(--surface);
+}
+.dock-skill-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.dock-skill-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.dock-skill-title strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.dock-skill-slash {
+  font-family: "IBM Plex Mono", Consolas, ui-monospace, monospace;
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+.dock-skill-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.42;
+  color: var(--muted);
+}
+.dock-skill-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--subtle);
+}
+.dock-skill-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
 }
 
 /* Iconized headings & management tabs */

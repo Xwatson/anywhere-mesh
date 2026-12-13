@@ -217,7 +217,13 @@ function request(method, params) {
   if (pending.size >= 16) return Promise.reject(Error('TOO_MANY_REQUESTS'));
   const id = nextId++;
   return new Promise((resolve, reject) => {
-    const isLongPluginOp = method === 'pluginsSetEnabled' || method === 'pluginsTest' || method === 'pluginsSave';
+    const isLongPluginOp =
+      method === 'pluginsSetEnabled' ||
+      method === 'pluginsTest' ||
+      method === 'pluginsSave' ||
+      method === 'pluginsOAuthStart' ||
+      method === 'pluginsOAuthSignOut' ||
+      method === 'pluginsImportProjectMcp';
     const timeoutMs = isLongPluginOp ? 105000 : (standaloneDevice && (method === 'login' || method === 'state') ? 65000 : 40000);
     const timer = setTimeout(() => { pending.delete(id); reject(Error('DESKTOP_REQUEST_TIMEOUT')); }, timeoutMs);
     pending.set(id, { method, resolve, reject, timer });
@@ -529,6 +535,13 @@ if (single) app.whenReady().then(async () => {
     }
     if (method === 'openExternal') {
       return safeOpenExternal(params.url);
+    }
+    if (method === 'pluginsOAuthStart') {
+      const res = await request('pluginsOAuthStart', params);
+      if (res && typeof res.authUrl === 'string' && res.authUrl) {
+        await safeOpenExternal(res.authUrl).catch(() => {});
+      }
+      return res;
     }
     if (method === 'saveImageFile') {
       const safeBase = basename(String(params.name || 'image.png').replace(/[\\/:*?"<>|\0-\x1f]/g, '_')) || 'image.png';

@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { extname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CodexAppServer } from './codex-app-server.ts';
-import { CATALOG, browserInstructions, isPluginToolName, listTools, normalize, pluginInstructions } from '../../../workspace/catalog.ts';
+import { CATALOG, browserInstructions, isPluginToolName, listTools, normalize, pluginInstructions, projectSkillsInstructions } from '../../../workspace/catalog.ts';
 import { assertIdentity } from '../../../execution/grants.ts';
 import { hash, string } from '../../../execution/protocol.ts';
 import {
@@ -555,6 +555,24 @@ export class CodexTurns implements TurnEngine {
     if (!run.tools.has(tool)) return failure('Tool unavailable on this device.');
     const args = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
 
+    if (tool === 'plugin_list_resources' || tool === 'plugin_list_prompts') {
+      const localVerdict = run.guard.checkLocal();
+      if (!localVerdict.allowed) {
+        this.emitNoticeOnce(t, run.guard, localVerdict.notice);
+        return failure(localVerdict.modelMessage);
+      }
+      run.guard.recordLocal();
+      const filterId = typeof args.pluginId === 'string' && args.pluginId.trim() ? args.pluginId.trim() : '';
+      const rawItems =
+        tool === 'plugin_list_resources'
+          ? (Array.isArray(run.sandbox?.pluginResources) ? run.sandbox.pluginResources : [])
+          : (Array.isArray(run.sandbox?.pluginPrompts) ? run.sandbox.pluginPrompts : []);
+      const filtered = filterId ? rawItems.filter((item: any) => item?.pluginId === filterId) : rawItems;
+      const text = JSON.stringify(filtered, null, 2);
+      this.event(t, { type: 'tool_call', id: callId, name: tool, input: boundEventInput(args), status: 'completed', output: text.slice(0, 4500) });
+      return { success: true, contentItems: [{ type: 'inputText', text }] };
+    }
+
     if (tool === 'session_read_attachment') {
       const localVerdict = run.guard.checkLocal();
       if (!localVerdict.allowed) {
@@ -1074,6 +1092,7 @@ export class CodexTurns implements TurnEngine {
       });
       const browserHint = browserInstructions(tools.sandbox);
       const pluginHint = pluginInstructions(tools.sandbox);
+      const skillsHint = projectSkillsInstructions(tools.sandbox);
       const autonomousHint = opts.autonomous ? AUTONOMOUS_INSTRUCTIONS : '';
       const common = {
         cwd: this.cwd,
@@ -1085,6 +1104,7 @@ export class CodexTurns implements TurnEngine {
           THINKING_LANGUAGE_INSTRUCTIONS,
           browserHint,
           pluginHint,
+          skillsHint,
           memoryInstructions,
           autonomousHint,
         ]

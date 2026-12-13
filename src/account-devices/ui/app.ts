@@ -87,12 +87,25 @@ const errors = {
   INVALID_PLUGIN_COMMAND: '请填写有效的插件启动命令（如 npx、uvx 或可执行文件路径）。',
   INVALID_PLUGIN_ARGS: '插件命令参数格式无效。',
   INVALID_PLUGIN_URL: '请填写有效的 http:// 或 https:// MCP 服务地址。',
-  INVALID_PLUGIN_JSON: '未能解析该 MCP JSON，请粘贴包含 mcpServers / servers 或 command / url 的合法 JSON。',
+  INVALID_PLUGIN_JSON: '未能识别该配置，请粘贴远程 URL、npx/uvx 命令、claude/codex mcp add 命令或合法的 mcpServers JSON。',
   PLUGIN_LIMIT_EXCEEDED: '本机插件数量已达上限（最多 32 个）。',
   PLUGIN_NOT_FOUND: '未找到指定插件。',
   PLUGIN_PRESET_NOT_FOUND: '未找到该推荐插件模板。',
   PLUGIN_CONFIG_TOO_LARGE: '插件配置过大，请精简环境变量或参数。',
   PLUGIN_START_FAILED: '插件启动失败，请点击「日志」查看报错详情。',
+  PLUGIN_OUT_OF_SCOPE: '该插件未对当前项目启用，请在插件的「生效项目」中勾选此项目。',
+  PROJECT_MCP_NOT_FOUND: '当前项目中未找到对应的 .mcp.json 服务配置。',
+  OAUTH_REQUIRED: '该远程 MCP 需要 OAuth 授权，请点击「浏览器登录」完成认证。',
+  OAUTH_HTTP_ONLY: '仅远程 HTTP MCP 插件支持 OAuth 登录。',
+  OAUTH_NOT_HTTP: '仅远程 HTTP MCP 插件支持 OAuth 登录。',
+  OAUTH_INSECURE_URL: '远程 MCP OAuth 仅允许 HTTPS 地址（或 localhost 本地调试）。',
+  OAUTH_DISCOVERY_FAILED: '未能从远程 MCP 服务发现 OAuth 元数据，请检查服务是否支持标准 MCP OAuth 或手动配置请求头。',
+  OAUTH_NO_CLIENT_REGISTRATION: '该服务不支持动态客户端注册，请在编辑插件时填写 OAuth Client ID。',
+  OAUTH_REGISTRATION_FAILED: '该服务不支持动态客户端注册，请在编辑插件时填写 OAuth Client ID。',
+  OAUTH_TOKEN_FAILED: 'OAuth 令牌交换失败，请重新尝试登录。',
+  OAUTH_TIMEOUT: '浏览器 OAuth 授权超时，请重新点击「浏览器登录」。',
+  OAUTH_CANCELLED: '已取消 OAuth 授权流程。',
+  OAUTH_STATE_MISMATCH: 'OAuth 回调状态校验失败，请重试。',
   REGISTRY_TIMEOUT: '查询官方 MCP Registry 超时，请检查网络后重试。',
   REGISTRY_UNAVAILABLE: '暂时无法连接官方 MCP Registry，你仍可使用「推荐插件」或「导入 JSON」。',
   BODY_LIMIT: '文件或内容超出大小限制。', REVOKE_BEFORE_REVIEW: '请先撤销本项目权限再提交核对。',
@@ -315,6 +328,9 @@ let pluginsFeedbackText = '';
 let pluginsFeedbackIsError = false;
 let pluginsExpandedTools = new Set<string>();
 let pluginsExpandedLogs = new Set<string>();
+let pluginsExpandedScope = new Set<string>();
+let pluginsScopeDrafts = new Map<string, { scope: 'all' | 'only' | 'except'; workspaceIds: string[] }>();
+let pluginsOAuthPollTimer: any = null;
 let pluginsEditingId: string | null = null;
 let pluginsRegistryResults: any[] = [];
 let pluginsRegistrySearching = false;
@@ -806,10 +822,10 @@ try {
     }
   }
 } catch {}
-const canUseProject = p => isLocal(p) && (!state.workspacePicker || (p.localMode !== undefined && !p.localUnavailable));
-const mine = () => state.projects.filter(canUseProject);
-const projectById = id => state.projects.find(p => p.id === id);
-const deviceById = id => state.devices.find(d => d.id === id);
+const canUseProject = p => Boolean(state) && isLocal(p) && (!state.workspacePicker || (p.localMode !== undefined && !p.localUnavailable));
+const mine = () => (state?.projects || []).filter(canUseProject);
+const projectById = id => state?.projects?.find(p => p.id === id);
+const deviceById = id => state?.devices?.find(d => d.id === id);
 const sessionById = id => state?.sessions?.find(s => s.id === id);
 const thread = () => state?.sessions.find(s => s.id === selected);
 const project = () => projectById(thread()?.workspaceId ?? projectId);
@@ -6975,6 +6991,7 @@ function resetPluginForm() {
   $('plugin-f-env').value = '';
   $('plugin-f-url').value = '';
   $('plugin-f-headers').value = '';
+  if ($('plugin-f-oauth-client-id')) $('plugin-f-oauth-client-id').value = '';
   $('plugin-f-desc').value = '';
   syncPluginFormTransportUI();
 }
@@ -6995,6 +7012,7 @@ function loadPluginIntoForm(plugin) {
   $('plugin-f-env').value = Object.entries(plugin.env || {}).map(([k, v]) => `${k}=${v}`).join('\n');
   $('plugin-f-url').value = plugin.url || '';
   $('plugin-f-headers').value = Object.entries(plugin.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
+  if ($('plugin-f-oauth-client-id')) $('plugin-f-oauth-client-id').value = plugin.oauthClientId || '';
   $('plugin-f-desc').value = plugin.description || '';
   syncPluginFormTransportUI();
   switchPluginsTab('add');
@@ -7052,18 +7070,51 @@ function renderPluginsRuntimes() {
   ));
 }
 
+function schedulePluginsOAuthPoll() {
+  if (pluginsOAuthPollTimer) { clearTimeout(pluginsOAuthPollTimer); pluginsOAuthPollTimer = null; }
+  const anyInFlight = Array.isArray(pluginsStatus?.plugins) && pluginsStatus.plugins.some(p => p.oauthInFlight);
+  if (!anyInFlight || !native) return;
+  pluginsOAuthPollTimer = setTimeout(() => {
+    pluginsOAuthPollTimer = null;
+    if (!native || pluginsBusy) return;
+    void refreshPluginsStatus().then(() => {
+      if (Array.isArray(pluginsStatus?.plugins) && pluginsStatus.plugins.some(p => p.oauthInFlight)) {
+        schedulePluginsOAuthPoll();
+      }
+    });
+  }, 2600);
+}
+
+function pluginOAuthBadgeMeta(plugin): { label: string; cls: string } | null {
+  if (plugin.transport !== 'http') return null;
+  if (plugin.oauthInFlight) return { label: 'OAuth 授权中…', cls: 'plugin-tag oauth-warn' };
+  const st = plugin.oauth?.state;
+  if (st === 'signed-in' || st === 'connected') return { label: 'OAuth 已登录', cls: 'plugin-tag oauth-ok' };
+  if (st === 'expired') return { label: 'OAuth 已过期', cls: 'plugin-tag oauth-warn' };
+  if (st === 'needed' || st === 'required' || plugin.runtime?.authRequired) return { label: '需要 OAuth 登录', cls: 'plugin-tag oauth-warn' };
+  return null;
+}
+
+function pluginScopeLabel(plugin): string {
+  const scope = plugin.workspaceScope || 'all';
+  const count = Array.isArray(plugin.workspaceIds) ? plugin.workspaceIds.length : 0;
+  if (scope === 'only') return `仅 ${count} 个项目`;
+  if (scope === 'except') return `排除 ${count} 个项目`;
+  return '';
+}
+
 function renderInstalledPlugins() {
   const box = $('plugins-installed-list');
   if (!box) return;
   const list = Array.isArray(pluginsStatus?.plugins) ? pluginsStatus.plugins : [];
   if (!list.length) {
     const empty = element('div', undefined, 'plugin-card');
-    const p = element('p', '还没有安装任何本地插件。你可以切换到「推荐与开源市场」一键安装 Chrome 接管、Playwright 扩展、Computer Use，或在「自定义 / 导入 JSON」粘贴任意开源 MCP 配置。', 'plugin-hint');
+    const p = element('p', '还没有安装任何本地插件。你可以切换到「推荐与开源市场」一键安装 Chrome 接管、Playwright 扩展、Computer Use，或在「智能粘贴 / 添加」直接粘贴远程 MCP URL、npx/uvx 命令或 JSON 配置。', 'plugin-hint');
     const acts = element('div', undefined, 'plugin-actions');
     const goPreset = element('button', '浏览推荐插件', 'primary');
     goPreset.type = 'button';
     goPreset.onclick = () => switchPluginsTab('presets');
-    const goAdd = element('button', '导入 MCP JSON', 'secondary');
+    const goAdd = element('button', '智能粘贴添加', 'secondary');
     goAdd.type = 'button';
     goAdd.onclick = () => switchPluginsTab('add');
     acts.append(goPreset, goAdd);
@@ -7071,6 +7122,8 @@ function renderInstalledPlugins() {
     box.replaceChildren(empty);
     return;
   }
+
+  const localProjects = (state?.projects || []).filter(p => !state?.deviceId || p.deviceId === state.deviceId);
 
   const cards = list.map(plugin => {
     const card = element('article', undefined, 'plugin-card');
@@ -7083,21 +7136,31 @@ function renderInstalledPlugins() {
     titleRow.append(element('span', cat.label, 'plugin-tag ' + cat.cls));
     if (plugin.risk === 'high') titleRow.append(element('span', '高权限 · 桌面操控', 'plugin-tag risk-high'));
     if (plugin.access === 'read') titleRow.append(element('span', '只读', 'plugin-tag'));
+    const scopeTag = pluginScopeLabel(plugin);
+    if (scopeTag) titleRow.append(element('span', scopeTag, 'plugin-tag scope'));
+    const oauthBadge = pluginOAuthBadgeMeta(plugin);
+    if (oauthBadge) titleRow.append(element('span', oauthBadge.label, oauthBadge.cls));
 
     const st = plugin.runtime?.status || 'idle';
     const activeToolCount = (plugin.tools || []).filter(t => t.enabled).length;
+    const resCount = Array.isArray(plugin.resources) ? plugin.resources.length : Number(plugin.runtime?.resourceCount || 0);
+    const promptCount = Array.isArray(plugin.prompts) ? plugin.prompts.length : Number(plugin.runtime?.promptCount || 0);
+    const extraMeta = [
+      resCount > 0 ? `${resCount} 资源` : '',
+      promptCount > 0 ? `${promptCount} 提示` : '',
+    ].filter(Boolean).join(' · ');
     const pill = element('span', '', 'browser-pill');
     if (!plugin.enabled) {
       pill.textContent = '未开启';
     } else if (st === 'ready') {
-      pill.textContent = `已连接 · ${activeToolCount} 个工具`;
+      pill.textContent = `已连接 · ${activeToolCount} 工具${extraMeta ? ' · ' + extraMeta : ''}`;
       pill.classList.add('on');
     } else if (st === 'starting') {
       pill.textContent = '启动中…';
       pill.classList.add('warn');
     } else if (st === 'error') {
-      pill.textContent = '连接异常';
-      pill.className = 'plugin-tag err';
+      pill.textContent = plugin.runtime?.authRequired ? '待授权' : '连接异常';
+      pill.className = plugin.runtime?.authRequired ? 'plugin-tag oauth-warn' : 'plugin-tag err';
     } else {
       pill.textContent = '已开启 · 待连接';
       pill.classList.add('warn');
@@ -7128,7 +7191,7 @@ function renderInstalledPlugins() {
         if (res?.status) pluginsStatus = res.status;
         if (!nextOn) setPluginsFeedback(`已关闭插件「${plugin.name}」。`, false);
         else if (res?.ok) setPluginsFeedback(`插件「${plugin.name}」已启用并连接成功。`, false);
-        else setPluginsFeedback(`插件「${plugin.name}」启动失败：${res?.error || '请查看日志'}`, true);
+        else setPluginsFeedback(`插件「${plugin.name}」启动失败：${message({ message: res?.error }) || res?.error || '请查看日志'}`, true);
         return res?.status ?? null;
       });
     };
@@ -7145,7 +7208,44 @@ function renderInstalledPlugins() {
     if (plugin.runtime?.lastError) card.append(element('p', `错误：${plugin.runtime.lastError}`, 'plugin-err'));
 
     const acts = element('div', undefined, 'plugin-actions');
-    const testBtn = element('button', '测试 / 刷新工具', 'secondary');
+    if (plugin.transport === 'http') {
+      const needAuth = plugin.oauth?.state === 'needed' || plugin.oauth?.state === 'required' || plugin.oauth?.state === 'expired' || plugin.runtime?.authRequired;
+      const connectedOAuth = plugin.oauth?.state === 'signed-in' || plugin.oauth?.state === 'connected';
+      const oauthBtn = element(
+        'button',
+        plugin.oauthInFlight ? '重新打开登录页' : (connectedOAuth ? '重新登录 OAuth' : '浏览器登录 OAuth'),
+        needAuth ? 'primary' : 'secondary',
+      );
+      oauthBtn.type = 'button';
+      oauthBtn.disabled = pluginsBusy;
+      oauthBtn.onclick = () => {
+        void runPluginAction(async () => {
+          const res = await action('pluginsOAuthStart', { pluginId: plugin.id });
+          if (res?.status) pluginsStatus = res.status;
+          setPluginsFeedback(`已在浏览器打开「${plugin.name}」OAuth 授权页，完成登录后状态将自动刷新。`, false);
+          schedulePluginsOAuthPoll();
+          return res?.status ?? null;
+        });
+      };
+      acts.append(oauthBtn);
+
+      if (connectedOAuth || plugin.oauth?.state === 'expired') {
+        const signOutBtn = element('button', '退出 OAuth', 'secondary');
+        signOutBtn.type = 'button';
+        signOutBtn.disabled = pluginsBusy;
+        signOutBtn.onclick = () => {
+          void runPluginAction(async () => {
+            const res = await action('pluginsOAuthSignOut', { pluginId: plugin.id });
+            if (res?.status) pluginsStatus = res.status;
+            setPluginsFeedback(`已清除「${plugin.name}」的 OAuth 授权令牌。`, false);
+            return res?.status ?? null;
+          });
+        };
+        acts.append(signOutBtn);
+      }
+    }
+
+    const testBtn = element('button', '测试 / 刷新', 'secondary');
     testBtn.type = 'button';
     testBtn.disabled = pluginsBusy;
     testBtn.onclick = () => {
@@ -7154,22 +7254,45 @@ function renderInstalledPlugins() {
         if (res?.status) pluginsStatus = res.status;
         if (res?.ok) {
           pluginsExpandedTools.add(plugin.id);
-          setPluginsFeedback(`连接成功：发现 ${res.toolCount ?? 0} 个工具。`, false);
+          const extra = [
+            res.resourceCount ? `${res.resourceCount} 个资源` : '',
+            res.promptCount ? `${res.promptCount} 个提示词` : '',
+          ].filter(Boolean).join('、');
+          setPluginsFeedback(`连接成功：发现 ${res.toolCount ?? 0} 个工具${extra ? '、' + extra : ''}。`, false);
         } else {
           pluginsExpandedLogs.add(plugin.id);
-          setPluginsFeedback(`测试失败：${res?.error || '请查看日志'}`, true);
+          setPluginsFeedback(`测试失败：${message({ message: res?.error }) || res?.error || '请查看日志'}`, true);
         }
         return res?.status ?? null;
       });
     };
 
     const toolsOpen = pluginsExpandedTools.has(plugin.id);
-    const toolsBtn = element('button', `${toolsOpen ? '收起' : '工具'} (${(plugin.tools || []).length})`, 'secondary');
+    const capCountLabel = resCount + promptCount > 0 ? `${(plugin.tools || []).length}+${resCount + promptCount}` : String((plugin.tools || []).length);
+    const toolsBtn = element('button', `${toolsOpen ? '收起能力' : '能力'} (${capCountLabel})`, 'secondary');
     toolsBtn.type = 'button';
     toolsBtn.disabled = pluginsBusy;
     toolsBtn.onclick = () => {
       if (pluginsExpandedTools.has(plugin.id)) pluginsExpandedTools.delete(plugin.id);
       else pluginsExpandedTools.add(plugin.id);
+      renderPluginsDialog();
+    };
+
+    const scopeOpen = pluginsExpandedScope.has(plugin.id);
+    const scopeBtn = element('button', scopeOpen ? '收起范围' : (scopeTag || '生效项目'), 'secondary');
+    scopeBtn.type = 'button';
+    scopeBtn.disabled = pluginsBusy;
+    scopeBtn.onclick = () => {
+      if (pluginsExpandedScope.has(plugin.id)) {
+        pluginsExpandedScope.delete(plugin.id);
+        pluginsScopeDrafts.delete(plugin.id);
+      } else {
+        pluginsExpandedScope.add(plugin.id);
+        pluginsScopeDrafts.set(plugin.id, {
+          scope: plugin.workspaceScope || 'all',
+          workspaceIds: [...(plugin.workspaceIds || [])],
+        });
+      }
       renderPluginsDialog();
     };
 
@@ -7197,20 +7320,100 @@ function renderInstalledPlugins() {
         const res = await action('pluginsDelete', { pluginId: plugin.id });
         pluginsExpandedTools.delete(plugin.id);
         pluginsExpandedLogs.delete(plugin.id);
+        pluginsExpandedScope.delete(plugin.id);
+        pluginsScopeDrafts.delete(plugin.id);
         setPluginsFeedback(`已删除插件「${plugin.name}」。`, false);
         return res?.status ?? null;
       });
     };
 
-    acts.append(testBtn, toolsBtn, logsBtn, editBtn, delBtn);
+    acts.append(testBtn, toolsBtn, scopeBtn, logsBtn, editBtn, delBtn);
     card.append(acts);
+
+    if (scopeOpen) {
+      const draft = pluginsScopeDrafts.get(plugin.id) || {
+        scope: (plugin.workspaceScope || 'all') as 'all' | 'only' | 'except',
+        workspaceIds: [...(plugin.workspaceIds || [])],
+      };
+      pluginsScopeDrafts.set(plugin.id, draft);
+      const sBox = element('div', undefined, 'plugin-scope-box');
+      const radios = element('div', undefined, 'plugin-scope-radios');
+      const scopeOptions: Array<['all' | 'only' | 'except', string]> = [
+        ['all', '全部项目'],
+        ['only', '仅选定项目'],
+        ['except', '排除选定项目'],
+      ];
+      for (const [val, label] of scopeOptions) {
+        const rLab = element('label', undefined, 'plugin-scope-radio');
+        const radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = `plugin-scope-${plugin.id}`;
+        radio.value = val;
+        radio.checked = draft.scope === val;
+        radio.disabled = pluginsBusy;
+        radio.onchange = () => {
+          draft.scope = val;
+          renderPluginsDialog();
+        };
+        rLab.append(radio, element('span', label));
+        radios.append(rLab);
+      }
+      sBox.append(radios);
+
+      if (draft.scope !== 'all') {
+        const pList = element('div', undefined, 'plugin-scope-list');
+        if (!localProjects.length) {
+          pList.append(element('span', '当前设备尚未添加本地项目。', 'plugin-hint'));
+        } else {
+          const picked = new Set(draft.workspaceIds);
+          for (const lp of localProjects) {
+            const row = element('label', undefined, 'plugin-scope-item');
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = picked.has(lp.id);
+            cb.disabled = pluginsBusy;
+            cb.onchange = (e: any) => {
+              if (e.target.checked) picked.add(lp.id);
+              else picked.delete(lp.id);
+              draft.workspaceIds = [...picked];
+            };
+            row.append(cb, element('span', lp.label || lp.id));
+            if (lp.localPath) row.append(element('small', lp.localPath));
+            pList.append(row);
+          }
+        }
+        sBox.append(pList);
+      }
+
+      const foot = element('div', undefined, 'plugin-scope-foot');
+      foot.append(element('span', draft.scope === 'all' ? '对所有本地项目生效' : (draft.scope === 'only' ? '仅在勾选的项目中暴露此插件' : '除勾选项目外均暴露此插件'), 'plugin-hint'));
+      const saveScopeBtn = element('button', '保存范围', 'primary');
+      saveScopeBtn.type = 'button';
+      saveScopeBtn.disabled = pluginsBusy;
+      saveScopeBtn.onclick = () => {
+        void runPluginAction(async () => {
+          const res = await action('pluginsSetWorkspaceScope', {
+            pluginId: plugin.id,
+            workspaceScope: draft.scope,
+            workspaceIds: draft.scope === 'all' ? [] : draft.workspaceIds,
+          });
+          pluginsExpandedScope.delete(plugin.id);
+          pluginsScopeDrafts.delete(plugin.id);
+          setPluginsFeedback(`已更新「${plugin.name}」的生效项目范围。`, false);
+          return res?.status ?? null;
+        });
+      };
+      foot.append(saveScopeBtn);
+      sBox.append(foot);
+      card.append(sBox);
+    }
 
     if (toolsOpen) {
       const tBox = element('div', undefined, 'plugin-tools-box');
-      if (!plugin.tools?.length) {
-        tBox.append(element('span', '尚未拉取到工具列表，请先点击「测试 / 刷新工具」或开启插件。', 'plugin-hint'));
+      if (!plugin.tools?.length && !plugin.resources?.length && !plugin.prompts?.length) {
+        tBox.append(element('span', '尚未拉取到工具、资源或提示词列表，请先点击「测试 / 刷新」或开启插件。', 'plugin-hint'));
       } else {
-        for (const t of plugin.tools) {
+        for (const t of (plugin.tools || [])) {
           const row = element('label', undefined, 'plugin-tool-row');
           const cb = document.createElement('input');
           cb.type = 'checkbox';
@@ -7229,6 +7432,26 @@ function renderInstalledPlugins() {
           row.append(cb, meta);
           tBox.append(row);
         }
+        if (plugin.resources?.length) {
+          tBox.append(element('div', `MCP 资源 Resources (${plugin.resources.length})`, 'plugin-sub-heading'));
+          for (const r of plugin.resources) {
+            const m = element('div', undefined, 'plugin-meta-row');
+            m.append(element('code', r.uri || r.name));
+            if (r.description || (r.name && r.name !== r.uri)) {
+              m.append(element('span', [r.name !== r.uri ? r.name : '', r.description].filter(Boolean).join(' — '), 'plugin-tool-desc'));
+            }
+            tBox.append(m);
+          }
+        }
+        if (plugin.prompts?.length) {
+          tBox.append(element('div', `MCP 提示词 Prompts (${plugin.prompts.length})`, 'plugin-sub-heading'));
+          for (const pr of plugin.prompts) {
+            const m = element('div', undefined, 'plugin-meta-row');
+            m.append(element('code', pr.name));
+            if (pr.description) m.append(element('span', pr.description, 'plugin-tool-desc'));
+            tBox.append(m);
+          }
+        }
       }
       card.append(tBox);
     }
@@ -7242,6 +7465,7 @@ function renderInstalledPlugins() {
   });
 
   box.replaceChildren(...cards);
+  schedulePluginsOAuthPoll();
 }
 
 function renderPresetsAndRegistry() {
@@ -7388,6 +7612,7 @@ async function runPluginAction(fn) {
   } finally {
     pluginsBusy = false;
     renderPluginsDialog();
+    renderDockPluginsPanel();
   }
 }
 
@@ -7410,14 +7635,14 @@ $('plugins-disable-all').onclick = () => {
 $('plugins-import-btn').onclick = () => {
   const raw = $('plugins-import-json').value.trim();
   if (!raw) {
-    setPluginsFeedback('请先粘贴 MCP JSON 配置。', true);
+    setPluginsFeedback('请先粘贴远程 MCP URL、启动命令或 JSON 配置。', true);
     return;
   }
   void runPluginAction(async () => {
     const res = await action('pluginsImportJson', { json: raw });
     $('plugins-import-json').value = '';
     switchPluginsTab('installed');
-    setPluginsFeedback(`已成功导入 ${(res?.added || []).length} 个插件（默认未开启，请确认后开启）。`, false);
+    setPluginsFeedback(`已智能识别并导入 ${(res?.added || []).length} 个插件（默认未开启，请确认后开启或完成 OAuth 登录）。`, false);
     return res?.status ?? null;
   });
 };
@@ -7441,6 +7666,7 @@ $('plugins-edit-form').onsubmit = e => {
     risk: category === 'computer-use' ? 'high' : category === 'browser' ? 'medium' : 'low',
     access,
     enabled: existing ? Boolean(existing.enabled) : false,
+    ...(existing ? { workspaceScope: existing.workspaceScope || 'all', workspaceIds: existing.workspaceIds || [] } : {}),
     transport,
     timeoutMs: timeoutSec * 1000,
     ...(transport === 'stdio'
@@ -7452,6 +7678,7 @@ $('plugins-edit-form').onsubmit = e => {
       : {
           url: $('plugin-f-url').value.trim(),
           headers: parseKvLines($('plugin-f-headers').value, ':'),
+          oauthClientId: ($('plugin-f-oauth-client-id')?.value || '').trim(),
         }),
   };
 
@@ -7670,6 +7897,63 @@ function renderDockContextCard() {
   }
 }
 
+function renderDockProjectMcpSection() {
+  const sec = $('dock-project-mcp-section');
+  const listEl = $('dock-project-mcp-list');
+  const importAllBtn = $('dock-project-mcp-import-all');
+  if (!sec || !listEl) return;
+  const p = project();
+  const isLocalProject = Boolean(native && p && (!state?.deviceId || p.deviceId === state.deviceId));
+  const cfgs = isLocalProject && Array.isArray(p?.projectMcpConfigs) ? p.projectMcpConfigs : [];
+  sec.hidden = cfgs.length === 0;
+  if (!cfgs.length) {
+    listEl.replaceChildren();
+    return;
+  }
+  if (importAllBtn) {
+    importAllBtn.disabled = pluginsBusy;
+    importAllBtn.onclick = () => {
+      void runPluginAction(async () => {
+        const res = await action('pluginsImportProjectMcp', { workspaceId: p.id });
+        const n = (res?.added || []).length;
+        showRemoteToast(`已从项目配置导入 ${n} 个 MCP 插件（默认关闭）`);
+        return res?.status ?? null;
+      });
+    };
+  }
+  listEl.replaceChildren(...cfgs.map(cfg => {
+    const row = element('article', undefined, 'dock-project-mcp-row');
+    const head = element('div', undefined, 'dock-plugin-head');
+    const titleWrap = element('div', undefined, 'dock-plugin-title');
+    titleWrap.append(element('strong', cfg.name || 'mcp'));
+    titleWrap.append(element('span', cfg.sourceFile || '.mcp.json', 'plugin-tag'));
+    const importBtn = element('button', '导入', 'dock-link-btn');
+    importBtn.type = 'button';
+    importBtn.disabled = pluginsBusy;
+    importBtn.onclick = () => {
+      void runPluginAction(async () => {
+        const res = await action('pluginsImportProjectMcp', {
+          workspaceId: p.id,
+          serverName: cfg.name,
+          sourceFile: cfg.sourceFile,
+        });
+        showRemoteToast(`已导入项目插件「${cfg.name}」（默认关闭）`);
+        return res?.status ?? null;
+      });
+    };
+    head.append(titleWrap, importBtn);
+    row.append(head);
+    const preview = cfg.transport === 'http' ? (cfg.url || 'HTTP') : (cfg.commandPreview || 'stdio');
+    row.append(element('div', preview, 'plugin-cmd'));
+    const secretsMeta = [
+      Array.isArray(cfg.envKeys) && cfg.envKeys.length ? `环境变量: ${cfg.envKeys.join(', ')}` : '',
+      Array.isArray(cfg.headerKeys) && cfg.headerKeys.length ? `请求头: ${cfg.headerKeys.join(', ')}` : '',
+    ].filter(Boolean).join(' · ');
+    if (secretsMeta) row.append(element('p', secretsMeta, 'dock-plugin-desc'));
+    return row;
+  }));
+}
+
 function renderDockPluginsPanel() {
   const listEl = $('dock-plugins-list');
   const summaryEl = $('dock-plugins-summary');
@@ -7688,15 +7972,17 @@ function renderDockPluginsPanel() {
   }
   if (!native) {
     listEl.replaceChildren(element('p', '本地 MCP 插件仅在桌面客户端可用。', 'list-empty'));
+    renderDockProjectMcpSection();
     return;
   }
   const items = Array.isArray(pluginsStatus?.plugins) ? pluginsStatus.plugins : [];
   if (!items.length) {
     const empty = element('div', undefined, 'dock-card');
     empty.append(
-      element('p', pluginsStatus ? '尚未安装本地 MCP 插件。可点击右上角「管理」从预设或官方 Registry 一键安装。' : '正在读取本机插件列表…', 'dock-plugin-desc'),
+      element('p', pluginsStatus ? '尚未安装本地 MCP 插件。可点击右上角「管理」从预设、智能粘贴或官方 Registry 一键安装。' : '正在读取本机插件列表…', 'dock-plugin-desc'),
     );
     listEl.replaceChildren(empty);
+    renderDockProjectMcpSection();
     return;
   }
   listEl.replaceChildren(...items.map(plugin => {
@@ -7704,8 +7990,17 @@ function renderDockPluginsPanel() {
     const head = element('div', undefined, 'dock-plugin-head');
     const titleWrap = element('div', undefined, 'dock-plugin-title');
     titleWrap.append(element('strong', plugin.name || plugin.id));
-    if (plugin.status === 'connected') titleWrap.append(element('span', '已连接', 'browser-pill on'));
-    else if (plugin.status === 'error') titleWrap.append(element('span', '异常', 'browser-pill warn'));
+    const st = plugin.runtime?.status || 'idle';
+    const oauthBadge = pluginOAuthBadgeMeta(plugin);
+    if (oauthBadge) {
+      titleWrap.append(element('span', oauthBadge.label, oauthBadge.cls));
+    } else if (plugin.enabled && st === 'ready') {
+      titleWrap.append(element('span', '已连接', 'browser-pill on'));
+    } else if (plugin.enabled && st === 'starting') {
+      titleWrap.append(element('span', '启动中', 'browser-pill warn'));
+    } else if (plugin.enabled && st === 'error') {
+      titleWrap.append(element('span', '异常', 'browser-pill warn'));
+    }
     const toggleLabel = element('label', undefined, 'toggle-switch');
     const cb = document.createElement('input');
     cb.type = 'checkbox';
@@ -7730,7 +8025,32 @@ function renderDockPluginsPanel() {
     if (plugin.description) card.append(element('p', plugin.description, 'dock-plugin-desc'));
     const foot = element('div', undefined, 'dock-plugin-foot');
     const enabledTools = (plugin.tools || []).filter(t => t.enabled && !t.blockedByReadOnly).length;
-    foot.append(element('span', `${plugin.transport === 'http' ? 'HTTP' : 'stdio'} · ${enabledTools} 工具`));
+    const resCount = Array.isArray(plugin.resources) ? plugin.resources.length : Number(plugin.runtime?.resourceCount || 0);
+    const promptCount = Array.isArray(plugin.prompts) ? plugin.prompts.length : Number(plugin.runtime?.promptCount || 0);
+    const scopeTag = pluginScopeLabel(plugin);
+    const footParts = [
+      plugin.transport === 'http' ? 'HTTP' : 'stdio',
+      `${enabledTools} 工具`,
+      resCount > 0 ? `${resCount} 资源` : '',
+      promptCount > 0 ? `${promptCount} 提示` : '',
+      scopeTag,
+    ].filter(Boolean);
+    foot.append(element('span', footParts.join(' · ')));
+
+    const footActs = element('div', undefined, 'dock-plugin-foot-actions');
+    if (plugin.transport === 'http' && (plugin.oauth?.state === 'needed' || plugin.oauth?.state === 'required' || plugin.oauth?.state === 'expired' || plugin.runtime?.authRequired)) {
+      const authBtn = element('button', '登录 OAuth', 'dock-link-btn');
+      authBtn.type = 'button';
+      authBtn.disabled = pluginsBusy;
+      authBtn.onclick = () => void runPluginAction(async () => {
+        const res = await action('pluginsOAuthStart', { pluginId: plugin.id });
+        if (res?.status) pluginsStatus = res.status;
+        showRemoteToast(`已在浏览器打开「${plugin.name}」授权页`);
+        schedulePluginsOAuthPoll();
+        return res?.status ?? null;
+      });
+      footActs.append(authBtn);
+    }
     const testBtn = element('button', '测试', 'dock-link-btn');
     testBtn.type = 'button';
     testBtn.disabled = pluginsBusy;
@@ -7739,9 +8059,74 @@ function renderDockPluginsPanel() {
       if (res?.status) pluginsStatus = res.status;
       return res?.status ?? null;
     });
-    foot.append(testBtn);
+    footActs.append(testBtn);
+    foot.append(footActs);
     card.append(foot);
     return card;
+  }));
+  renderDockProjectMcpSection();
+}
+
+function applyProjectSkillToDraft(skill: { id: string; name: string; path: string }) {
+  const d = $('draft');
+  if (!d) return;
+  const prefix = `请先读取并严格遵循项目技能「${skill.name || skill.id}」（${skill.path}）的说明来完成以下任务：\n`;
+  const cur = (d.value || '').trim();
+  d.value = cur && !cur.startsWith('/') ? `${prefix}${cur}` : prefix;
+  d.focus();
+  const end = d.value.length;
+  d.setSelectionRange?.(end, end);
+  rememberInput();
+}
+
+function renderDockSkillsPanel() {
+  const listEl = $('dock-skills-list');
+  const countEl = $('dock-skills-count');
+  if (!listEl) return;
+  const p = project();
+  const skills = Array.isArray(p?.projectSkills) ? p.projectSkills : [];
+  if (countEl) countEl.textContent = String(skills.length);
+  if (!p) {
+    listEl.replaceChildren(element('p', '选择项目后自动发现本地技能（.agents/skills、.claude/skills、skills 等）。', 'list-empty memory-empty'));
+    return;
+  }
+  if (!skills.length) {
+    listEl.replaceChildren(element('p', '当前项目未检测到 SKILL.md。在 .agents/skills/<name>/SKILL.md 或 .claude/skills/<name>/SKILL.md 添加后将自动同步给 AI。', 'list-empty memory-empty'));
+    return;
+  }
+  const canPreview = Boolean(currentInspectableProject());
+  listEl.replaceChildren(...skills.map(skill => {
+    const row = element('article', undefined, 'dock-skill-row');
+    const head = element('div', undefined, 'dock-skill-head');
+    const titleWrap = element('div', undefined, 'dock-skill-title');
+    titleWrap.append(element('strong', skill.name || skill.id));
+    titleWrap.append(element('span', '/' + skill.id, 'dock-skill-slash'));
+    if (skill.hasResources) titleWrap.append(element('span', '含资源', 'plugin-tag'));
+    head.append(titleWrap);
+    row.append(head);
+    if (skill.description) row.append(element('p', skill.description, 'dock-skill-desc'));
+    const foot = element('div', undefined, 'dock-skill-foot');
+    foot.append(element('span', skill.source || skill.path));
+    const acts = element('div', undefined, 'dock-skill-actions');
+    if (canPreview && skill.path) {
+      const previewBtn = element('button', '预览', 'dock-link-btn');
+      previewBtn.type = 'button';
+      previewBtn.onclick = () => {
+        setBrowserDockOpen(true, 'files');
+        void openDockFilePreview(skill.path, 'read');
+      };
+      acts.append(previewBtn);
+    }
+    const useBtn = element('button', '使用', 'dock-link-btn');
+    useBtn.type = 'button';
+    useBtn.onclick = () => {
+      applyProjectSkillToDraft(skill);
+      showRemoteToast(`已载入技能 /${skill.id}`);
+    };
+    acts.append(useBtn);
+    foot.append(acts);
+    row.append(foot);
+    return row;
   }));
 }
 
@@ -7920,6 +8305,7 @@ function renderBrowserDockUI() {
   renderBrowserDockChromeOnly();
   renderDockPluginsPanel();
   renderDockContextCard();
+  renderDockSkillsPanel();
   if (showPanel && toolDockTab === 'files') {
     void loadDockFilesPanel(false);
   }
@@ -9026,7 +9412,7 @@ function hideComposerPopup() {
   if ($('composer-popup')) $('composer-popup').hidden = true;
 }
 function getSlashCommands(): ComposerSuggestion[] {
-  return [
+  const builtins: ComposerSuggestion[] = [
     { key: '/compact', iconName: 'compress', title: '/compact', subtitle: '压缩当前会话上下文', apply: () => { $('draft').value = ''; rememberInput(); setBrowserDockOpen(true, 'memory'); $('dock-ctx-compact-btn')?.click(); } },
     { key: '/new', iconName: 'new', title: '/new', subtitle: '开启新对话', apply: () => { $('draft').value = ''; rememberInput(); openThread(null); } },
     { key: '/auto', iconName: 'spark', title: '/auto', subtitle: '切换当前会话无人值守模式', apply: () => { $('draft').value = ''; rememberInput(); $('autonomous-toggle')?.click(); } },
@@ -9037,6 +9423,25 @@ function getSlashCommands(): ComposerSuggestion[] {
     { key: '/theme', iconName: 'moon', title: '/theme', subtitle: '切换浅色 / 深色主题', apply: () => { $('draft').value = ''; rememberInput(); applyThemePreference(currentResolvedTheme() === 'dark' ? 'light' : 'dark', true); } },
     { key: '/clear', iconName: 'close', title: '/clear', subtitle: '清空当前草稿', apply: () => { $('draft').value = ''; rememberInput(); } },
   ];
+  const usedKeys = new Set(builtins.map(c => c.key));
+  const p = project();
+  const skills = Array.isArray(p?.projectSkills) ? p.projectSkills : [];
+  for (const sk of skills) {
+    const rawKey = '/' + String(sk.id || '').trim().toLowerCase();
+    if (rawKey.length <= 1) continue;
+    const key = usedKeys.has(rawKey) ? `/skill:${String(sk.id || '').trim().toLowerCase()}` : rawKey;
+    if (usedKeys.has(key)) continue;
+    usedKeys.add(key);
+    const label = sk.name && sk.name !== sk.id ? `${sk.name} — ${sk.description || sk.path}` : (sk.description || sk.path || '本地项目技能');
+    builtins.push({
+      key,
+      iconName: 'spark',
+      title: key,
+      subtitle: `[技能] ${label}`,
+      apply: () => applyProjectSkillToDraft(sk),
+    });
+  }
+  return builtins;
 }
 function tryExecuteSlashInput(raw: string): boolean {
   const match = getSlashCommands().find(c => c.key === raw.toLowerCase());
@@ -9070,9 +9475,15 @@ function updateComposerPopup() {
   const val = d.value || '';
   const caret = d.selectionStart ?? val.length;
   const beforeCaret = val.slice(0, caret);
-  if (/^\/[a-z]*$/i.test(val)) {
+  if (/^\/[a-z0-9_:-]*$/i.test(val)) {
     const q = val.toLowerCase();
-    composerSuggestions = getSlashCommands().filter(c => c.key.startsWith(q));
+    const qBare = q.slice(1);
+    const all = getSlashCommands();
+    const prefixMatches = all.filter(c => c.key.startsWith(q));
+    const fuzzyMatches = qBare
+      ? all.filter(c => !c.key.startsWith(q) && (c.key.includes(qBare) || c.subtitle.toLowerCase().includes(qBare)))
+      : [];
+    composerSuggestions = [...prefixMatches, ...fuzzyMatches].slice(0, 14);
     composerPopupIdx = 0;
     renderComposerPopup();
     return;

@@ -171,15 +171,21 @@ export async function startServer(config) {
     return directory.workspaces(userId).map(p => {
       const broker = projects.get(p.id)?.broker;
       const unknownOps = broker?.workspaceStatus?.unknownOperations ?? [];
-      const browser = broker?.workspaceStatus?.sandbox?.browser ?? null;
-      const plugins = broker?.workspaceStatus?.sandbox?.plugins ?? null;
+      const sandbox = broker?.workspaceStatus?.sandbox ?? null;
+      const browser = sandbox?.browser ?? null;
+      const plugins = sandbox?.plugins ?? null;
+      const mode = broker?.grant.mode ?? 'revoked';
+      const projectSkills = mode !== 'revoked' && Array.isArray(sandbox?.projectSkills) ? sandbox.projectSkills : [];
+      const projectMcpConfigs = mode !== 'revoked' && Array.isArray(sandbox?.projectMcpConfigs) ? sandbox.projectMcpConfigs : [];
       return {
         id: p.id, label: p.label, deviceId: p.deviceId,
         ready: online.has(p.deviceId) && broker?.phase === 'ready',
-        mode: broker?.grant.mode ?? 'revoked',
+        mode,
         unknownCount: unknownOps.length,
         ...(browser ? { browser } : {}),
         ...(plugins ? { plugins } : {}),
+        ...(projectSkills.length ? { projectSkills } : {}),
+        ...(projectMcpConfigs.length ? { projectMcpConfigs } : {}),
         ...(p.deviceId === thisDevice ? { localId: p.localId } : {}),
       };
     });

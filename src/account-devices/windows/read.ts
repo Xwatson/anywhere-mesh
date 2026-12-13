@@ -10,6 +10,7 @@ import { fail, hash } from '../../execution/protocol.ts';
 import { relative } from '../../desktop-commander/adapter.ts';
 import { applyHunks, parsePatch } from '../../workspace/patch.ts';
 import { BackgroundProcessManager } from '../../workspace/bg-processes.ts';
+import { discoverProjectContext } from '../../workspace/project-discovery.ts';
 import { resolveTaskCwd, runTask, WINDOWS_SANDBOX } from './tasks.ts';
 
 const exec = promisify(execFile);
@@ -70,17 +71,24 @@ export function windowsWorkspace(executable: string, { browserManager = null, pl
     }
     return mgr;
   };
-  const buildSandbox = () => {
+  const buildSandbox = (ctx?: any) => {
     const browserTools = browserManager?.supportedTools?.() ?? [];
     const browserInfo = browserManager?.publicState?.() ?? null;
-    const pluginTools = pluginManager?.exposedTools?.() ?? [];
-    const pluginInfo = pluginManager?.publicState?.() ?? null;
+    const pluginTools = pluginManager?.exposedTools?.(ctx) ?? [];
+    const pluginResources = pluginManager?.exposedResources?.(ctx) ?? [];
+    const pluginPrompts = pluginManager?.exposedPrompts?.(ctx) ?? [];
+    const pluginInfo = pluginManager?.publicState?.(ctx) ?? null;
+    const discovered = ctx?.workspaceRoot ? discoverProjectContext(ctx.workspaceRoot) : null;
     return {
       ...WINDOWS_SANDBOX,
       supportedTools: [...WINDOWS_SANDBOX.supportedTools, ...browserTools],
       ...(browserInfo ? { browser: browserInfo } : {}),
       ...(pluginTools.length ? { pluginTools } : {}),
+      ...(pluginResources.length ? { pluginResources } : {}),
+      ...(pluginPrompts.length ? { pluginPrompts } : {}),
       ...(pluginInfo ? { plugins: pluginInfo } : {}),
+      ...(discovered?.skills?.length ? { projectSkills: discovered.skills } : {}),
+      ...(discovered?.mcpConfigs?.length ? { projectMcpConfigs: discovered.mcpConfigs } : {}),
     };
   };
   return {
@@ -113,7 +121,8 @@ export function windowsWorkspace(executable: string, { browserManager = null, pl
       for (const mgr of bgByWorkspace.values()) out.push(...listFor(mgr));
       return out;
     },
-    launcher({workspaceRoot,rootIdentity,stateDir}: any) {
+    launcher({workspaceRoot,rootIdentity,stateDir,workspaceId,localId}: any) {
+      const workspaceCtx = { workspaceId: workspaceId ?? null, localId: localId ?? null, workspaceRoot: workspaceRoot ?? null };
       const scratch=join(stateDir,'windows-read-snapshots');
       const bg = getBg(stateDir);
       mkdirSync(scratch,{recursive:true});
@@ -321,10 +330,20 @@ export function windowsWorkspace(executable: string, { browserManager = null, pl
           if(!pluginManager)fail('PLUGINS_NOT_AVAILABLE');
           const pArgs = r.args.arguments ?? {};
           const pluginReadOnly = pluginManager.isToolReadOnly(pArgs.pluginId, pArgs.toolName);
-          const execPlugin = signal => pluginManager.execute(pArgs.pluginId, pArgs.toolName, pArgs.arguments ?? {}, { signal });
+          const execPlugin = signal => pluginManager.execute(pArgs.pluginId, pArgs.toolName, pArgs.arguments ?? {}, { signal, workspaceCtx });
           return pluginReadOnly
             ? {mutates:false,maxResultBytes:360000,read:execPlugin}
             : {mutates:true,maxResultBytes:360000,perform:execPlugin};
+        }
+        if(r.kind==='dc.tool'&&name==='plugin_read_resource'){
+          if(!pluginManager)fail('PLUGINS_NOT_AVAILABLE');
+          const pArgs = r.args.arguments ?? {};
+          return {mutates:false,maxResultBytes:360000,read:signal => pluginManager.readResource(pArgs.pluginId, pArgs.uri, { signal, workspaceCtx })};
+        }
+        if(r.kind==='dc.tool'&&name==='plugin_get_prompt'){
+          if(!pluginManager)fail('PLUGINS_NOT_AVAILABLE');
+          const pArgs = r.args.arguments ?? {};
+          return {mutates:false,maxResultBytes:360000,read:signal => pluginManager.getPrompt(pArgs.pluginId, pArgs.name, pArgs.arguments ?? {}, { signal, workspaceCtx })};
         }
         if(r.kind==='dc.tool'&&(browserReadTools.has(name)||browserWriteTools.has(name))){
           if(!browserManager)fail('BROWSER_NOT_AVAILABLE');

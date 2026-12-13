@@ -70,13 +70,20 @@ async function handleLine(line: string): Promise<void> {
       id: msg.id,
       result: {
         protocolVersion: '2024-11-05',
-        capabilities: { tools: {} },
-        serverInfo: { name: 'anywhere_workspace', version: '0.5.0' },
+        capabilities: { tools: {}, resources: {}, prompts: {} },
+        serverInfo: { name: 'anywhere_workspace', version: '0.12.0' },
       },
     });
     return;
   }
-  if (msg.method === 'tools/list' || msg.method === 'tools/call') {
+  if (
+    msg.method === 'tools/list' ||
+    msg.method === 'tools/call' ||
+    msg.method === 'resources/list' ||
+    msg.method === 'resources/read' ||
+    msg.method === 'prompts/list' ||
+    msg.method === 'prompts/get'
+  ) {
     try {
       const res = await post({ method: msg.method, params: msg.params ?? {} });
       if (res.error) {

@@ -93,7 +93,7 @@ type RawToolDef = [
   Record<string, any>,
   string[],
   (a: Record<string, any>) => NormalizedToolRequest,
-  { domain?: 'workspace' | 'process' | 'browser'; optIn?: boolean; mutates?: boolean; browserAccess?: 'read' | 'write' }?,
+  { domain?: 'workspace' | 'process' | 'browser' | 'plugin'; optIn?: boolean; mutates?: boolean; browserAccess?: 'read' | 'write' }?,
 ];
 
 const WORKSPACE_DEFINITIONS: RawToolDef[] = [
@@ -531,10 +531,58 @@ const toEntry = ([name, description, permission, properties, required, translate
   translate,
 });
 
+const PLUGIN_META_DEFINITIONS: RawToolDef[] = [
+  [
+    'plugin_list_resources',
+    'List MCP resources exposed by enabled local/remote MCP plugins for this workspace.',
+    'read',
+    { pluginId: { type: 'string', maxLength: 24, description: 'Optional plugin ID filter.' } },
+    [],
+    (a) => file('plugin_read_resource', { pluginId: a.pluginId ?? '', uri: 'list://' }),
+    { domain: 'plugin', optIn: true, mutates: false },
+  ],
+  [
+    'plugin_read_resource',
+    'Read an MCP resource URI from an enabled plugin on the remote device.',
+    'read',
+    {
+      pluginId: { type: 'string', maxLength: 24, description: 'Plugin ID owning the resource.' },
+      uri: { type: 'string', maxLength: 2048, description: 'Resource URI from plugin_list_resources.' },
+    },
+    ['pluginId', 'uri'],
+    (a) => file('plugin_read_resource', { pluginId: a.pluginId, uri: a.uri }),
+    { domain: 'plugin', optIn: true, mutates: false },
+  ],
+  [
+    'plugin_list_prompts',
+    'List MCP prompt templates exposed by enabled local/remote MCP plugins for this workspace.',
+    'read',
+    { pluginId: { type: 'string', maxLength: 24, description: 'Optional plugin ID filter.' } },
+    [],
+    (a) => file('plugin_get_prompt', { pluginId: a.pluginId ?? '', name: 'list', arguments: {} }),
+    { domain: 'plugin', optIn: true, mutates: false },
+  ],
+  [
+    'plugin_get_prompt',
+    'Fetch an MCP prompt template with optional arguments from an enabled plugin.',
+    'read',
+    {
+      pluginId: { type: 'string', maxLength: 24, description: 'Plugin ID owning the prompt.' },
+      name: { type: 'string', maxLength: 128, description: 'Prompt template name.' },
+      arguments: { type: 'object', description: 'Optional key-value string arguments for the prompt.' },
+    },
+    ['pluginId', 'name'],
+    (a) => file('plugin_get_prompt', { pluginId: a.pluginId, name: a.name, arguments: a.arguments ?? {} }),
+    { domain: 'plugin', optIn: true, mutates: false },
+  ],
+];
+
 export const WORKSPACE_CATALOG = WORKSPACE_DEFINITIONS.map(toEntry);
 export const PROCESS_CATALOG = PROCESS_DEFINITIONS.map(toEntry);
 export const BROWSER_CATALOG = BROWSER_DEFINITIONS.map(toEntry);
-export const CATALOG = [...WORKSPACE_CATALOG, ...PROCESS_CATALOG, ...BROWSER_CATALOG];
+export const PLUGIN_META_CATALOG = PLUGIN_META_DEFINITIONS.map(toEntry);
+export const CATALOG = [...WORKSPACE_CATALOG, ...PROCESS_CATALOG, ...BROWSER_CATALOG, ...PLUGIN_META_CATALOG];
+export const PLUGIN_META_TOOL_NAMES = new Set(PLUGIN_META_CATALOG.map((t) => t.name));
 export const PROCESS_TOOL_NAMES = PROCESS_CATALOG.map((t) => t.name);
 export const BROWSER_READ_TOOL_NAMES = BROWSER_CATALOG.filter((t) => t.browserAccess === 'read').map((t) => t.name);
 export const BROWSER_WRITE_TOOL_NAMES = BROWSER_CATALOG.filter((t) => t.browserAccess === 'write').map((t) => t.name);
@@ -654,7 +702,7 @@ export function browserInstructions(sandbox?: Record<string, any>): string {
 
 export function pluginInstructions(sandbox?: Record<string, any>): string {
   const active = Array.isArray(sandbox?.plugins?.active)
-    ? sandbox.plugins.active.filter((p: any) => p && p.status === 'ready' && p.toolCount > 0)
+    ? sandbox.plugins.active.filter((p: any) => p && p.status === 'ready' && (p.toolCount > 0 || p.resourceCount > 0 || p.promptCount > 0))
     : [];
   if (!active.length) return '';
   const summary = active
@@ -666,11 +714,17 @@ export function pluginInstructions(sandbox?: Record<string, any>): string {
             ? 'computer-use GUI plugin'
             : 'MCP plugin';
       const ro = p.access === 'read' ? ', read-only' : '';
-      return `${p.name} (id=${p.id}, ${cat}${ro}, ${p.toolCount} tools, prefix plug_${p.id}__)`;
+      const extras: string[] = [];
+      if (p.toolCount > 0) extras.push(`${p.toolCount} tools, prefix plug_${p.id}__`);
+      if (p.resourceCount > 0) extras.push(`${p.resourceCount} resources`);
+      if (p.promptCount > 0) extras.push(`${p.promptCount} prompts`);
+      return `${p.name} (id=${p.id}, ${cat}${ro}, ${extras.join(', ')})`;
     })
     .join('; ');
   const hasHighRisk = active.some((p: any) => p.risk === 'high' || p.category === 'computer-use');
   const hasBrowser = active.some((p: any) => p.category === 'browser');
+  const hasRes = Array.isArray(sandbox?.pluginResources) && sandbox.pluginResources.length > 0;
+  const hasPrompts = Array.isArray(sandbox?.pluginPrompts) && sandbox.pluginPrompts.length > 0;
   const cautions: string[] = [];
   if (hasBrowser) {
     cautions.push(
@@ -682,7 +736,24 @@ export function pluginInstructions(sandbox?: Record<string, any>): string {
       "Computer-use plugins directly control the user's live desktop mouse/keyboard—act carefully, verify screen state via screenshots/accessibility snapshots, and never alter security or Telra settings without user confirmation.",
     );
   }
+  if (hasRes || hasPrompts) {
+    const capHints: string[] = [];
+    if (hasRes) capHints.push('plugin_list_resources / plugin_read_resource (or MCP resources/list & resources/read)');
+    if (hasPrompts) capHints.push('plugin_list_prompts / plugin_get_prompt (or MCP prompts/list & prompts/get)');
+    cautions.push(`Additional MCP plugin capabilities available: ${capHints.join('; ')}.`);
+  }
   return `User-installed local MCP plugins are enabled on the remote device: ${summary}.${cautions.length ? ' ' + cautions.join(' ') : ''}`;
+}
+
+export function projectSkillsInstructions(sandbox?: Record<string, any>): string {
+  const skills = Array.isArray(sandbox?.projectSkills) ? sandbox.projectSkills : [];
+  if (!skills.length) return '';
+  const lines = skills.slice(0, 48).map((s: any) => {
+    const desc = s.description ? `: ${String(s.description).slice(0, 200)}` : '';
+    const resTag = s.hasResources ? ' [has scripts/references]' : '';
+    return `- ${s.name} (${s.path})${resTag}${desc}`;
+  });
+  return `<project_skills>\nLocal project skills discovered in this workspace (read the skill's SKILL.md via workspace_read_file before applying it whenever a user request matches or invokes /<skill-name>):\n${lines.join('\n')}\n</project_skills>`;
 }
 
 const VALIDATION_GRANT: WorkspaceGrant = {
@@ -723,6 +794,12 @@ export function allowed(
   if (!tool || grant.revoked) return false;
   if (tool.domain === 'plugin') {
     if (!grant.capabilities.includes('dc.tool')) return false;
+    if (tool.name === 'plugin_list_resources' || tool.name === 'plugin_read_resource') {
+      return Array.isArray(sandbox?.pluginResources) && sandbox.pluginResources.length > 0;
+    }
+    if (tool.name === 'plugin_list_prompts' || tool.name === 'plugin_get_prompt') {
+      return Array.isArray(sandbox?.pluginPrompts) && sandbox.pluginPrompts.length > 0;
+    }
     return Boolean(findPluginTool(tool.name, sandbox));
   }
   if (tool.optIn) {

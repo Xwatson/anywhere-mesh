@@ -36,6 +36,9 @@ const routes = {
   pluginsStatus: [], pluginsSave: ['plugin'], pluginsImportJson: ['json'], pluginsInstallPreset: ['presetId'],
   pluginsSetEnabled: ['pluginId', 'enabled'], pluginsTest: ['pluginId'], pluginsSetToolEnabled: ['pluginId', 'toolName', 'enabled'],
   pluginsDelete: ['pluginId'], pluginsDisableAll: [], pluginsLogs: ['pluginId'], pluginsSearchRegistry: [],
+  pluginsOAuthStart: ['pluginId'], pluginsOAuthSignOut: ['pluginId'],
+  pluginsSetWorkspaceScope: ['pluginId', 'workspaceScope'],
+  pluginsImportProjectMcp: ['workspaceId'],
 };
 const optional = {
   login: ['serverUrl'],
@@ -59,6 +62,9 @@ const optional = {
   notifyDesktop: ['sessionId','silent'],
   saveTextFile: ['ext'],
   pluginsSearchRegistry: ['query'],
+  pluginsImportJson: ['name'],
+  pluginsSetWorkspaceScope: ['workspaceIds'],
+  pluginsImportProjectMcp: ['serverName', 'sourceFile'],
 };
 const AGENTS = new Set(['codex','antigravity','claude']);
 const EFFORTS = new Set(['none','minimal','low','medium','high','xhigh','max','ultra','persistent']);
@@ -159,6 +165,16 @@ function validate(method, p = {}) {
     const pl = p.plugin;
     if (!pl || typeof pl !== 'object' || Array.isArray(pl)) throw Error('INVALID_PLUGIN_CONFIG');
     if (Buffer.byteLength(JSON.stringify(pl), 'utf8') > 65536) throw Error('PLUGIN_CONFIG_TOO_LARGE');
+  }
+  if (method === 'pluginsSetWorkspaceScope') {
+    if (!['all', 'only', 'except'].includes(p.workspaceScope)) throw Error('INVALID_FIELDS');
+    if ('workspaceIds' in p && (!Array.isArray(p.workspaceIds) || p.workspaceIds.length > 64 || !p.workspaceIds.every(x => typeof x === 'string' && x.trim() && x.length <= 128))) {
+      throw Error('INVALID_FIELDS');
+    }
+  }
+  if (method === 'pluginsImportProjectMcp') {
+    if ('serverName' in p && (typeof p.serverName !== 'string' || !p.serverName.trim() || p.serverName.length > 128)) throw Error('INVALID_FIELDS');
+    if ('sourceFile' in p && !['.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json'].includes(p.sourceFile)) throw Error('INVALID_FIELDS');
   }
   if (method === 'browserDockSync') {
     if ('open' in p && typeof p.open !== 'boolean') throw Error('INVALID_FIELDS');

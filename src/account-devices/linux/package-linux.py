@@ -26,9 +26,9 @@ APP_FILES = {
     "desktop": ["main.cjs", "builtin-browser.cjs", "package.json", "contract.cjs", "updater-core.mjs", "updater.cjs", "apply-update.mjs"],
     "desktop-commander": ["adapter.mjs"],
     "execution": ["agent.mjs", "grants.mjs", "journal.mjs", "protocol.mjs", "retention.mjs", "rpc.mjs"],
-    "workspace": ["patch.mjs", "catalog.mjs", "bg-processes.mjs"],
+    "workspace": ["patch.mjs", "catalog.mjs", "bg-processes.mjs", "project-discovery.mjs"],
     "browser": ["settings.mjs", "accessibility.mjs", "cdp-client.mjs", "manager.mjs"],
-    "plugins": ["presets.mjs", "store.mjs", "image-compress.mjs", "mcp-client.mjs", "manager.mjs"],
+    "plugins": ["presets.mjs", "oauth.mjs", "store.mjs", "image-compress.mjs", "mcp-client.mjs", "manager.mjs"],
     "account-devices": [
         "client.mjs", "remembered-login.mjs", "server-config.mjs", "contract.cjs", "preload.cjs",
         "linux-agent.mjs", "linux-workspace.mjs",

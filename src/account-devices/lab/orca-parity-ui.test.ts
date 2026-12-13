@@ -50,4 +50,16 @@ test('Orca parity UI includes Command Palette, shortcuts dialog, rail filters, a
   assert.match(appTs, /function openThreadSearch\(/);
   assert.match(appTs, /function loadDockFilesPanel\(/);
   assert.match(appTs, /function updateComposerPopup\(/);
+
+  // v0.12.0: Orca MCP parity (OAuth, smart paste, workspace scope, project .mcp.json) & local project Skills
+  assert.match(indexHtml, /id="dock-project-mcp-section"/);
+  assert.match(indexHtml, /id="dock-project-mcp-import-all"/);
+  assert.match(indexHtml, /id="dock-skills-card"/);
+  assert.match(indexHtml, /id="dock-skills-list"/);
+  assert.match(indexHtml, /id="plugin-f-oauth-client-id"/);
+  assert.match(appTs, /function renderDockSkillsPanel\(/);
+  assert.match(appTs, /function applyProjectSkillToDraft\(/);
+  assert.match(appTs, /action\('pluginsOAuthStart'/);
+  assert.match(appTs, /action\('pluginsSetWorkspaceScope'/);
+  assert.match(appTs, /action\('pluginsImportProjectMcp'/);
 });
