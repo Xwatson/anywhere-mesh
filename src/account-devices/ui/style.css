@@ -2901,3 +2901,203 @@ body.has-titlebar #topbar-attention-btn {
   font-size: 11.5px;
   color: var(--muted);
 }
+
+/* Orca-style 3-layer progressive transcript folding: live compact thinking, Work Run grouping, settled Turn Fold */
+.turn-fold {
+  min-width: 0;
+  max-width: 100%;
+  margin: -2px 0 2px;
+  color: var(--muted);
+}
+.turn-fold-summary {
+  width: fit-content;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 7px;
+  margin-left: -7px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: background 0.14s, color 0.14s;
+}
+.turn-fold-summary::-webkit-details-marker { display: none; }
+.turn-fold-summary:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.turn-fold-summary > .icon {
+  width: 13.5px;
+  height: 13.5px;
+  flex: none;
+  opacity: 0.78;
+}
+.turn-fold-summary > .icon:last-child {
+  width: 11px;
+  height: 11px;
+  transform: rotate(-90deg);
+  transition: transform 0.14s ease;
+}
+.turn-fold[open] > .turn-fold-summary > .icon:last-child {
+  transform: none;
+}
+.turn-fold-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.turn-fold.has-issue > .turn-fold-summary {
+  color: var(--warning);
+}
+.turn-fold-body {
+  margin: 4px 0 6px 6px;
+  padding: 2px 0 2px 13px;
+  border-left: 1.5px solid var(--soft-line);
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.turn-fold-note {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--muted);
+  padding: 2px 0;
+}
+.turn-fold-note p { margin: 0 0 6px; }
+.turn-fold-note p:last-child { margin-bottom: 0; }
+
+.work-run-wrap {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.work-run {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--muted);
+}
+.work-run-summary {
+  width: fit-content;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  margin-left: -6px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: background 0.14s, color 0.14s;
+}
+.work-run-summary::-webkit-details-marker { display: none; }
+.work-run-summary:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.work-run-summary > .icon {
+  width: 13.5px;
+  height: 13.5px;
+  flex: none;
+  opacity: 0.76;
+}
+.work-run-summary > .icon:last-child {
+  width: 11px;
+  height: 11px;
+  transform: rotate(-90deg);
+  transition: transform 0.14s ease;
+}
+.work-run[open] > .work-run-summary > .icon:last-child {
+  transform: none;
+}
+.work-run-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--accent);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+.work-run.is-live > .work-run-summary .work-run-label {
+  color: var(--ink);
+  animation: orca-pulse-text 1.8s ease-in-out infinite;
+}
+.work-run-label {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.work-run-latest {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--subtle);
+  padding-left: 2px;
+}
+.work-run-fail-badge {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--error-bg);
+  color: var(--error);
+}
+.work-run-body {
+  margin: 4px 0 4px 6px;
+  padding: 2px 0 2px 12px;
+  border-left: 1.5px solid var(--soft-line);
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.thinking-step.is-live-compact summary {
+  max-width: 100%;
+  min-width: 0;
+}
+.thinking-step.is-live-compact .thinking-live-label {
+  flex: none;
+  color: var(--ink);
+  font-weight: 520;
+  animation: orca-pulse-text 1.8s ease-in-out infinite;
+}
+.thinking-step.is-live-compact .thinking-live-preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--subtle);
+}
+.thinking-step.is-live-compact .thinking-live-preview:empty {
+  display: none;
+}
+
+@keyframes orca-pulse-text {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.56; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .work-run-dot,
+  .work-run.is-live > .work-run-summary .work-run-label,
+  .thinking-step.is-live-compact .thinking-live-label {
+    animation: none;
+  }
+}
+

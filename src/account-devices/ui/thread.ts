@@ -1619,6 +1619,8 @@ const toolLabels = {
   browser_tab_action: '管理标签页',
   session_read_attachment: '读取附件', session_send_attachment: '写入附件', session_show_image: '展示图片',
   memory_save: '保存记忆', memory_list: '查看记忆', memory_delete: '删除记忆',
+  plugin_list_resources: '列出插件资源', plugin_read_resource: '读取插件资源',
+  plugin_list_prompts: '列出插件提示词', plugin_get_prompt: '获取插件提示词',
 };
 
 function fmtSize(bytes) {
@@ -1764,7 +1766,7 @@ function renderStructuredDiffRows(rows) {
   return box;
 }
 
-function toolStep(event, expanded, liveOutput, { sessionId = '', isWeb = false } = {}) {
+function toolStep(event, expanded, liveOutput, { sessionId = '', isWeb = false, suppressImages = false } = {}) {
   const statusCls = event.status === 'failed' ? ' is-failed' : event.status === 'running' ? ' is-running' : ' is-done';
   const step = element('details', undefined, 'tool-step' + statusCls);
   step.dataset.call = event.id;
@@ -1868,7 +1870,7 @@ function toolStep(event, expanded, liveOutput, { sessionId = '', isWeb = false }
   body.append(preWrap);
   step.append(body);
 
-  if (Array.isArray(event.images) && event.images.length && event.name !== 'session_show_image') {
+  if (!suppressImages && Array.isArray(event.images) && event.images.length && event.name !== 'session_show_image') {
     const wrap = element('div', undefined, 'tool-step-group');
     const strip = renderMediaGallery(event.images, { sessionId, isWeb, compact: true });
     wrap.append(step);
@@ -2276,163 +2278,507 @@ function makeQuestionCard(prompt: any, { answerEvent = null, superseded = false,
   return card;
 }
 
-export function renderThread(container: any, rows: any, { sessionId, isWeb = false, liveToolOutput = new Map(), hasActiveTurn = false, questionDrafts = new Map(), questionMeta = null, workspaceRoot = '', now = Date.now() }: any = {}) {
-  const renderCtx = (workspaceRoot || sessionId || isWeb) ? { workspaceRoot, sessionId, isWeb } : null;
-  const latest = new Map();
-  const questionAnswers = new Map();
-  const expandedTools = new Set([...container.querySelectorAll('details.tool-step[open]')].map(d => d.dataset.call));
-  const expandedThink = new Set([...container.querySelectorAll('details.thinking-step[open]')].map(d => d.dataset.think));
-  for (const row of rows) {
-    if (row.event.type === 'tool_call') latest.set(row.event.id, row.seq);
-    else if (row.event.type === 'question_answer' && row.event.id) questionAnswers.set(row.event.id, row.event);
+export type WorkRunToolCategory = 'read' | 'list' | 'search' | 'edit' | 'run' | 'browser' | 'plugin' | 'memory' | 'other';
+
+export function classifyToolForRun(name: unknown): WorkRunToolCategory {
+  const n = String(name || '');
+  if (!n) return 'other';
+  if (n.startsWith('browser_')) return 'browser';
+  if (n.startsWith('plug_') || n === 'plugin_list_prompts' || n === 'plugin_get_prompt') return 'plugin';
+  if (n === 'plugin_list_resources' || n === 'plugin_read_resource') return 'read';
+  if (n.startsWith('memory_')) return 'memory';
+  if (n === 'workspace_read_file' || n === 'workspace_read_files' || n === 'workspace_file_info' || n === 'session_read_attachment') return 'read';
+  if (n === 'workspace_list_directory') return 'list';
+  if (n === 'workspace_search') return 'search';
+  if (
+    n === 'workspace_write_file' ||
+    n === 'workspace_edit_file' ||
+    n === 'workspace_apply_patch' ||
+    n === 'workspace_delete_file' ||
+    n === 'workspace_move_file' ||
+    n === 'workspace_create_directory' ||
+    n === 'session_send_attachment'
+  ) return 'edit';
+  if (n === 'workspace_run' || n.startsWith('workspace_bg_')) return 'run';
+  return 'other';
+}
+
+function workRunCategoryIcon(cat: WorkRunToolCategory): string {
+  switch (cat) {
+    case 'read': return 'file';
+    case 'list': return 'folder';
+    case 'search': return 'search';
+    case 'edit': return 'edit';
+    case 'run': return 'terminal';
+    case 'browser': return 'globe';
+    case 'plugin': return 'plug';
+    case 'memory': return 'spark';
+    default: return 'terminal';
   }
-  questionMeta?.clear?.();
-  const output = document.createDocumentFragment();
-  for (let i = 0; i < rows.length; i++) {
-    const { event, seq, ts } = rows[i];
-    if (event.type === 'user_message') {
-      const optStatus = event._optimistic?.status || '';
-      const cls = 'user-message'
-        + (event.steered ? ' steered' : '')
-        + (optStatus === 'sending' ? ' optimistic' : optStatus === 'failed' ? ' optimistic-failed' : '');
-      const bubble = element('article', undefined, cls);
-      bubble.setAttribute('aria-label', event.steered ? '你的引导消息' : '你的消息');
-      if (event.requestId) bubble.dataset.requestId = event.requestId;
-      if (event.steered) {
-        const badge = element('span', event.steerMode === 'native' ? '引导' : '插队', 'steer-badge');
-        badge.title = event.steerMode === 'native' ? '在回复过程中实时注入的引导指令' : '中断上一条回复并插队发送的指令';
-        bubble.append(badge);
+}
+
+function workRunCategoryClause(cat: WorkRunToolCategory, count: number): string {
+  switch (cat) {
+    case 'read': return `读取 ${count} 个文件`;
+    case 'list': return `查看 ${count} 个目录`;
+    case 'search': return `搜索 ${count} 次`;
+    case 'edit': return `修改 ${count} 个文件`;
+    case 'run': return `运行 ${count} 条命令`;
+    case 'browser': return `操作浏览器 ${count} 次`;
+    case 'plugin': return `调用插件 ${count} 次`;
+    case 'memory': return `读写记忆 ${count} 次`;
+    default: return `执行 ${count} 次工具`;
+  }
+}
+
+export function formatToolCallBrief(event: any): string {
+  if (!event) return '';
+  const isPlugin = typeof event.name === 'string' && event.name.startsWith('plug_') && event.name.includes('__');
+  let label = toolLabels[event.name] ?? event.name ?? '工具';
+  if (isPlugin) {
+    const rest = event.name.slice(5);
+    const sepIdx = rest.indexOf('__');
+    if (sepIdx > 0) label = `${rest.slice(0, sepIdx)}:${rest.slice(sepIdx + 2)}`;
+  }
+  const rawSubject =
+    event.input?.path ??
+    (Array.isArray(event.input?.paths) ? event.input.paths[0] : null) ??
+    event.input?.fromPath ??
+    event.input?.url ??
+    event.input?.pattern ??
+    event.input?.command ??
+    event.input?.key ??
+    '';
+  const subject = String(rawSubject || '').trim();
+  if (!subject) return String(label);
+  const shortSubject = subject.length > 44 ? subject.slice(0, 42) + '…' : subject;
+  return `${label} · ${shortSubject}`;
+}
+
+export function summarizeWorkRun(
+  toolEvents: readonly any[],
+  { live = false, thoughtCount = 0 }: { live?: boolean; thoughtCount?: number } = {},
+): { text: string; iconName: string } {
+  const counts = new Map<WorkRunToolCategory, number>();
+  const order: WorkRunToolCategory[] = [];
+  for (const ev of toolEvents) {
+    const cat = classifyToolForRun(ev?.name);
+    if (!counts.has(cat)) order.push(cat);
+    counts.set(cat, (counts.get(cat) ?? 0) + 1);
+  }
+  if (!order.length) {
+    return {
+      text: thoughtCount > 0 ? (live ? '正在思考' : '已思考') : (live ? '正在处理' : '已完成步骤'),
+      iconName: 'spark',
+    };
+  }
+  let primaryCat = order[0]!;
+  let primaryCount = counts.get(primaryCat) ?? 0;
+  for (const cat of order) {
+    const c = counts.get(cat) ?? 0;
+    if (c > primaryCount) {
+      primaryCat = cat;
+      primaryCount = c;
+    }
+  }
+  const clauses = order.slice(0, 3).map(cat => workRunCategoryClause(cat, counts.get(cat) ?? 0));
+  let body = clauses.join('、');
+  if (order.length > 3) body += `等 ${toolEvents.length} 项操作`;
+  const text = live ? `正在${body}` : body;
+  return { text, iconName: workRunCategoryIcon(primaryCat) };
+}
+
+function computeToolsDiffTotals(toolEvents: readonly any[]): { add: number; del: number } {
+  let add = 0;
+  let del = 0;
+  for (const ev of toolEvents) {
+    if (ev?.name === 'workspace_edit_file' && typeof ev.input?.oldText === 'string' && typeof ev.input?.newText === 'string') {
+      const d = buildLineDiff(ev.input.oldText, ev.input.newText);
+      add += d.additions || 0;
+      del += d.deletions || 0;
+    } else if (ev?.name === 'workspace_apply_patch' && typeof ev.input?.patch === 'string') {
+      const p = parsePatchSections(ev.input.patch);
+      add += p.additions || 0;
+      del += p.deletions || 0;
+    }
+  }
+  return { add, del };
+}
+
+function bindDisclosureToggle(details: any, bucket: Set<string> | undefined, key: string) {
+  if (!bucket || !key || typeof details?.addEventListener !== 'function') return;
+  details.addEventListener('toggle', () => {
+    if (details.open) bucket.add(key);
+    else bucket.delete(key);
+  });
+}
+
+function readOpenAttrSet(container: any, selector: string, attr: string): Set<string> {
+  try {
+    const list = container?.querySelectorAll?.(selector);
+    if (!list) return new Set();
+    const out = new Set<string>();
+    for (const node of list) {
+      const v = node?.dataset?.[attr];
+      if (v) out.add(v);
+    }
+    return out;
+  } catch {
+    return new Set();
+  }
+}
+
+function buildUserMessageNode(event: any, { sessionId = '', isWeb = false } = {}) {
+  const optStatus = event._optimistic?.status || '';
+  const cls = 'user-message'
+    + (event.steered ? ' steered' : '')
+    + (optStatus === 'sending' ? ' optimistic' : optStatus === 'failed' ? ' optimistic-failed' : '');
+  const bubble = element('article', undefined, cls);
+  bubble.setAttribute('aria-label', event.steered ? '你的引导消息' : '你的消息');
+  if (event.requestId) bubble.dataset.requestId = event.requestId;
+  if (event.steered) {
+    const badge = element('span', event.steerMode === 'native' ? '引导' : '插队', 'steer-badge');
+    badge.title = event.steerMode === 'native' ? '在回复过程中实时注入的引导指令' : '中断上一条回复并插队发送的指令';
+    bubble.append(badge);
+  }
+  bubble.append(element('div', event.text));
+  if (event.text && !optStatus) {
+    const uCopy = element('button', undefined, 'user-copy-btn');
+    uCopy.type = 'button';
+    uCopy.dataset.copyText = event.text;
+    uCopy.setAttribute('aria-label', '复制消息');
+    uCopy.title = '复制消息';
+    uCopy.append(icon('copy'));
+    bubble.append(uCopy);
+  }
+  const hasAtts = Array.isArray(event.attachments) && event.attachments.length > 0;
+  const hasLocalFiles = Array.isArray(event.localFiles) && event.localFiles.length > 0;
+  if (hasAtts || hasLocalFiles) {
+    const list = element('div', undefined, 'msg-atts');
+    for (const att of event.attachments ?? []) {
+      const url = isWeb && sessionId && att.id ? `/api/sessions/${sessionId}/attachments/${att.id}` : (att.previewUrl || null);
+      const isImg = /^image\//.test(att.mime || '');
+      if (isImg && (url || (sessionId && att.id))) {
+        const btn = element('button', undefined, 'msg-att-img-btn');
+        btn.type = 'button';
+        if (url) btn.dataset.previewUrl = url;
+        btn.dataset.previewName = att.name;
+        btn.dataset.previewSize = String(att.size ?? 0);
+        if (att.mime) btn.dataset.previewMime = att.mime;
+        if (att.id) btn.dataset.attId = att.id;
+        if (sessionId) btn.dataset.sessionId = sessionId;
+        btn.title = `点击查看大图：${att.name} (${fmtSize(att.size)})`;
+        btn.setAttribute('aria-label', `预览图片 ${att.name}`);
+        const img = element('img', undefined, 'msg-att-img');
+        img.alt = att.name; img.loading = 'lazy';
+        if (url) {
+          img.src = url;
+        } else {
+          img.dataset.deferredMedia = 'attachment';
+          img.dataset.attId = att.id;
+          img.dataset.sessionId = sessionId;
+        }
+        btn.append(img, element('span', att.name, 'msg-att-img-cap'));
+        list.append(btn);
+      } else {
+        const chip = element(url ? 'a' : 'span', undefined, 'msg-att');
+        if (url) { chip.href = url; chip.target = '_blank'; chip.rel = 'noopener'; }
+        chip.append(icon('paperclip'), element('span', `${att.name}${att.size ? ` (${fmtSize(att.size)})` : ''}`));
+        list.append(chip);
       }
-      bubble.append(element('div', event.text));
-      if (event.text && !optStatus) {
-        const uCopy = element('button', undefined, 'user-copy-btn');
-        uCopy.type = 'button';
-        uCopy.dataset.copyText = event.text;
-        uCopy.setAttribute('aria-label', '复制消息');
-        uCopy.title = '复制消息';
-        uCopy.append(icon('copy'));
-        bubble.append(uCopy);
+    }
+    for (const lf of event.localFiles ?? []) {
+      const chip = element('button', undefined, 'msg-att local-ref md-file');
+      chip.type = 'button';
+      chip.dataset.copyText = lf.path;
+      chip.title = `本地路径（点击复制）：${lf.path}`;
+      const detail = lf.isDirectory ? '目录' : (typeof lf.size === 'number' && lf.size > 0 ? fmtSize(lf.size) : '本地路径');
+      chip.append(icon(lf.isDirectory ? 'folder' : 'paperclip'), element('span', `${lf.name} (${detail})`));
+      list.append(chip);
+    }
+    bubble.append(list);
+  }
+  if (optStatus === 'sending') {
+    const bar = element('div', undefined, 'optimistic-bar');
+    bar.append(element('span', '', 'spinner tiny'), element('span', event._optimistic.label || '发送中…'));
+    bubble.append(bar);
+  } else if (optStatus === 'failed') {
+    const bar = element('div', undefined, 'optimistic-bar failed');
+    bar.append(element('span', event._optimistic.error || '发送失败', 'optimistic-err'));
+    const retryBtn = element('button', '重试', 'optimistic-btn');
+    retryBtn.type = 'button';
+    retryBtn.dataset.optRetry = event.requestId || '';
+    const revertBtn = element('button', '退回编辑', 'optimistic-btn');
+    revertBtn.type = 'button';
+    revertBtn.dataset.optRevert = event.requestId || '';
+    const dismissBtn = element('button', '取消', 'optimistic-btn');
+    dismissBtn.type = 'button';
+    dismissBtn.dataset.optDismiss = event.requestId || '';
+    bar.append(retryBtn, revertBtn, dismissBtn);
+    bubble.append(bar);
+  }
+  return bubble;
+}
+
+function buildTurnEndNodes(
+  event: any,
+  ts: any,
+  now: number,
+  { includeErrors = true, totalDurationMs = null, totalToolCalls = null }: { includeErrors?: boolean; totalDurationMs?: number | null; totalToolCalls?: number | null } = {},
+) {
+  const nodes: any[] = [];
+  if (includeErrors && !event.ok) {
+    if (event.steered) {
+      nodes.push(element('p', `↳ ${event.error || '已转向处理新指令。'}`, 'turn-steered'));
+    } else {
+      nodes.push(element('p', event.error || '本次回复中断。', 'turn-error'));
+    }
+  }
+  const parts: any[] = [];
+  if (event.model) parts.push(event.model);
+  const toolsTotal = typeof totalToolCalls === 'number' && totalToolCalls > 0 ? totalToolCalls : (event.toolCalls?.total || 0);
+  if (toolsTotal) parts.push(`${toolsTotal} 次工具`);
+  if (event.usage?.inputTokens || event.usage?.outputTokens) {
+    parts.push(`in ${event.usage.inputTokens ?? 0} / out ${event.usage.outputTokens ?? 0}`);
+  }
+  const endTs = normalizeTimestampMs(event.endedAt ?? event.completedAt ?? ts);
+  const endText = endTs ? formatTurnEndTime(endTs, now) : '';
+  const effDurMs = typeof totalDurationMs === 'number' && totalDurationMs > 0 ? totalDurationMs : (event.durationMs || 0);
+  const durText = effDurMs ? fmtDuration(effDurMs) : '';
+  if (endText) parts.push(`结束 ${endText}`);
+  if (durText) parts.push(`用时 ${durText}`);
+  if (parts.length) {
+    const metaEl = element('p', parts.join(' · '), 'turn-meta');
+    const titleParts: any[] = [];
+    if (endTs) titleParts.push(`结束 ${formatTurnEndFullTime(endTs)}`);
+    if (effDurMs) {
+      const fullDur = fmtDuration(effDurMs, { precise: true });
+      if (fullDur) titleParts.push(`用时 ${fullDur}`);
+    }
+    if (titleParts.length) metaEl.title = titleParts.join(' · ');
+    nodes.push(metaEl);
+  }
+  return nodes;
+}
+
+function buildWorkRunNode(
+  runKey: string,
+  items: any[],
+  {
+    isLive = false,
+    expandedRuns,
+    expandedTools,
+    expandedThink,
+    disclosureState,
+    liveToolOutput,
+    sessionId = '',
+    isWeb = false,
+    suppressOuterImages = false,
+  }: any,
+) {
+  const toolEvents = items.filter(it => it.type === 'tool_call').map(it => it.event);
+  const thoughtCount = items.filter(it => it.type === 'thinking').length;
+  const hasRunning = toolEvents.some(e => e.status === 'running');
+  const failedCount = toolEvents.filter(e => e.status === 'failed').length;
+  const live = isLive || hasRunning;
+  const { text, iconName } = summarizeWorkRun(toolEvents, { live, thoughtCount });
+  const diffTotals = computeToolsDiffTotals(toolEvents);
+  const latestTool = live && toolEvents.length ? toolEvents[toolEvents.length - 1] : null;
+  const latestBrief = latestTool ? formatToolCallBrief(latestTool) : '';
+
+  const det = element(
+    'details',
+    undefined,
+    'work-run' + (live ? ' is-live' : ' is-settled') + (failedCount > 0 ? ' has-failed' : ''),
+  );
+  det.dataset.run = runKey;
+  det.open = expandedRuns.has(runKey);
+  bindDisclosureToggle(det, disclosureState?.runs, runKey);
+
+  const summary = element('summary', undefined, 'work-run-summary');
+  if (live) {
+    summary.append(element('span', '', 'work-run-dot'));
+  } else {
+    summary.append(icon(iconName));
+  }
+  summary.append(element('span', text, 'work-run-label'));
+  if (failedCount > 0) {
+    summary.append(element('span', `${failedCount} 项失败`, 'work-run-fail-badge'));
+  } else if (!live && toolEvents.length > 0) {
+    summary.append(icon('check'));
+  }
+  if (diffTotals.add || diffTotals.del) {
+    const stats = element('span', undefined, 'tool-diff-stats');
+    if (diffTotals.add) stats.append(element('span', `+${diffTotals.add}`, 'stat-add'));
+    if (diffTotals.del) stats.append(element('span', `-${diffTotals.del}`, 'stat-del'));
+    summary.append(stats);
+  }
+  if (latestBrief) {
+    summary.append(element('span', latestBrief, 'work-run-latest'));
+  }
+  summary.append(icon('down'));
+  det.append(summary);
+
+  const body = element('div', undefined, 'work-run-body');
+  const outerImages: any[] = [];
+  for (const it of items) {
+    if (it.type === 'thinking') {
+      const thinkId = it.event.id ?? String(it.seq);
+      const tNode = thinkingStep(thinkId, it.event.text, expandedThink);
+      bindDisclosureToggle(tNode, disclosureState?.thinks, thinkId);
+      body.append(tNode);
+    } else if (it.type === 'tool_call') {
+      const hasToolImgs = Array.isArray(it.event.images) && it.event.images.length > 0 && it.event.name !== 'session_show_image';
+      if (hasToolImgs && !suppressOuterImages) {
+        outerImages.push(...it.event.images);
       }
-      const hasAtts = Array.isArray(event.attachments) && event.attachments.length > 0;
-      const hasLocalFiles = Array.isArray(event.localFiles) && event.localFiles.length > 0;
-      if (hasAtts || hasLocalFiles) {
-        const list = element('div', undefined, 'msg-atts');
-        for (const att of event.attachments ?? []) {
-          const url = isWeb && sessionId && att.id ? `/api/sessions/${sessionId}/attachments/${att.id}` : (att.previewUrl || null);
-          const isImg = /^image\//.test(att.mime || '');
-          if (isImg && (url || (sessionId && att.id))) {
-            const btn = element('button', undefined, 'msg-att-img-btn');
-            btn.type = 'button';
-            if (url) btn.dataset.previewUrl = url;
-            btn.dataset.previewName = att.name;
-            btn.dataset.previewSize = String(att.size ?? 0);
-            if (att.mime) btn.dataset.previewMime = att.mime;
-            if (att.id) btn.dataset.attId = att.id;
-            if (sessionId) btn.dataset.sessionId = sessionId;
-            btn.title = `点击查看大图：${att.name} (${fmtSize(att.size)})`;
-            btn.setAttribute('aria-label', `预览图片 ${att.name}`);
-            const img = element('img', undefined, 'msg-att-img');
-            img.alt = att.name; img.loading = 'lazy';
-            if (url) {
-              img.src = url;
-            } else {
-              img.dataset.deferredMedia = 'attachment';
-              img.dataset.attId = att.id;
-              img.dataset.sessionId = sessionId;
+      const stepNode = toolStep(it.event, expandedTools, liveToolOutput.get(it.event.id), {
+        sessionId,
+        isWeb,
+        suppressImages: hasToolImgs && !suppressOuterImages,
+      });
+      if (stepNode?.localName === 'details') {
+        bindDisclosureToggle(stepNode, disclosureState?.tools, it.event.id);
+      }
+      body.append(stepNode);
+    }
+  }
+  det.append(body);
+
+  if (outerImages.length > 0) {
+    const wrap = element('div', undefined, 'work-run-wrap');
+    wrap.append(det);
+    const strip = renderMediaGallery(outerImages, { sessionId, isWeb, compact: true });
+    if (strip) wrap.append(strip);
+    return wrap;
+  }
+  return det;
+}
+
+function renderSequenceItems(
+  target: any,
+  items: any[],
+  rows: any[],
+  ctx: {
+    renderCtx: any;
+    sessionId: string;
+    isWeb: boolean;
+    liveToolOutput: Map<string, string>;
+    hasActiveTurn: boolean;
+    isActiveSegment: boolean;
+    questionAnswers: Map<string, any>;
+    questionDrafts: Map<string, any>;
+    questionMeta: any;
+    expandedTools: Set<string>;
+    expandedThink: Set<string>;
+    expandedRuns: Set<string>;
+    disclosureState: any;
+    compactProse?: boolean;
+    suppressOuterImages?: boolean;
+  },
+) {
+  let idx = 0;
+  while (idx < items.length) {
+    const cur = items[idx];
+
+    // Group contiguous tool_call + thinking items into a single Orca-style Work Run
+    if (cur.type === 'tool_call' || cur.type === 'thinking') {
+      let end = idx;
+      let hasTool = false;
+      while (end < items.length && (items[end].type === 'tool_call' || items[end].type === 'thinking')) {
+        if (items[end].type === 'tool_call') hasTool = true;
+        end++;
+      }
+      const span = items.slice(idx, end);
+      const isTrailingActive = ctx.isActiveSegment && end === items.length;
+      if (span.length >= 2 && hasTool) {
+        const firstSeq = span[0].seq ?? idx;
+        const firstId = span[0].event?.id ?? firstSeq;
+        const runKey = `run-${firstSeq}-${firstId}`;
+        target.append(buildWorkRunNode(runKey, span, {
+          isLive: isTrailingActive,
+          expandedRuns: ctx.expandedRuns,
+          expandedTools: ctx.expandedTools,
+          expandedThink: ctx.expandedThink,
+          disclosureState: ctx.disclosureState,
+          liveToolOutput: ctx.liveToolOutput,
+          sessionId: ctx.sessionId,
+          isWeb: ctx.isWeb,
+          suppressOuterImages: Boolean(ctx.suppressOuterImages),
+        }));
+      } else {
+        for (const it of span) {
+          if (it.type === 'thinking') {
+            const thinkId = it.event.id ?? String(it.seq);
+            const tNode = thinkingStep(thinkId, it.event.text, ctx.expandedThink);
+            bindDisclosureToggle(tNode, ctx.disclosureState?.thinks, thinkId);
+            target.append(tNode);
+          } else if (it.type === 'tool_call') {
+            const sNode = toolStep(it.event, ctx.expandedTools, ctx.liveToolOutput.get(it.event.id), {
+              sessionId: ctx.sessionId,
+              isWeb: ctx.isWeb,
+              suppressImages: Boolean(ctx.suppressOuterImages),
+            });
+            if (sNode?.localName === 'details') {
+              bindDisclosureToggle(sNode, ctx.disclosureState?.tools, it.event.id);
             }
-            btn.append(img, element('span', att.name, 'msg-att-img-cap'));
-            list.append(btn);
-          } else {
-            const chip = element(url ? 'a' : 'span', undefined, 'msg-att');
-            if (url) { chip.href = url; chip.target = '_blank'; chip.rel = 'noopener'; }
-            chip.append(icon('paperclip'), element('span', `${att.name}${att.size ? ` (${fmtSize(att.size)})` : ''}`));
-            list.append(chip);
+            target.append(sNode);
           }
         }
-        for (const lf of event.localFiles ?? []) {
-          const chip = element('button', undefined, 'msg-att local-ref md-file');
-          chip.type = 'button';
-          chip.dataset.copyText = lf.path;
-          chip.title = `本地路径（点击复制）：${lf.path}`;
-          const detail = lf.isDirectory ? '目录' : (typeof lf.size === 'number' && lf.size > 0 ? fmtSize(lf.size) : '本地路径');
-          chip.append(icon(lf.isDirectory ? 'folder' : 'paperclip'), element('span', `${lf.name} (${detail})`));
-          list.append(chip);
-        }
-        bubble.append(list);
       }
-      if (optStatus === 'sending') {
-        const bar = element('div', undefined, 'optimistic-bar');
-        bar.append(element('span', '', 'spinner tiny'), element('span', event._optimistic.label || '发送中…'));
-        bubble.append(bar);
-      } else if (optStatus === 'failed') {
-        const bar = element('div', undefined, 'optimistic-bar failed');
-        bar.append(element('span', event._optimistic.error || '发送失败', 'optimistic-err'));
-        const retryBtn = element('button', '重试', 'optimistic-btn');
-        retryBtn.type = 'button';
-        retryBtn.dataset.optRetry = event.requestId || '';
-        const revertBtn = element('button', '退回编辑', 'optimistic-btn');
-        revertBtn.type = 'button';
-        revertBtn.dataset.optRevert = event.requestId || '';
-        const dismissBtn = element('button', '取消', 'optimistic-btn');
-        dismissBtn.type = 'button';
-        dismissBtn.dataset.optDismiss = event.requestId || '';
-        bar.append(retryBtn, revertBtn, dismissBtn);
-        bubble.append(bar);
-      }
-      output.append(bubble);
-    } else if (event.type === 'thinking' && event.text) {
-      output.append(thinkingStep(event.id ?? String(seq), event.text, expandedThink));
-    } else if (event.type === 'assistant_text') {
-      let text = event.text;
-      const group = String(event.id).replace(/-\d+$/, '');
-      while (rows[i + 1]?.event.type === 'assistant_text' && String(rows[i + 1].event.id).replace(/-\d+$/, '') === group) {
-        text += rows[++i].event.text;
-      }
-      const laterRows = rows.slice(i + 1);
-      const hasLaterInteraction = laterRows.some(r => ['user_message', 'question_prompt', 'question_answer'].includes(r?.event?.type));
-      const legacyParsed = (!hasLaterInteraction && !hasActiveTurn) ? extractLegacyQuestionPrompt(text) : null;
-      const message = element('article', undefined, 'assistant-message');
-      const author = element('div', undefined, 'author'), mark = element('span', undefined, 'brand-mark');
-      mark.append(icon('brand'));
-      author.append(mark, element('span', engineDisplayName(event.engine)));
-      if (legacyParsed) {
-        if (legacyParsed.introText) {
-          message.append(author, formatted(legacyParsed.introText, renderCtx), makeAssistantActions(text));
-          output.append(message);
-        }
-        const legacyId = `legacy-${group || seq}`;
-        const legacyPrompt = { id: legacyId, engine: event.engine, mode: 'legacy_text', questions: legacyParsed.questions };
-        questionMeta?.set?.(legacyId, legacyPrompt);
-        output.append(makeQuestionCard(legacyPrompt, { hasActiveTurn, draft: questionDrafts.get(legacyId) }));
+      idx = end;
+      continue;
+    }
+
+    const { event, seq, endRowIdx } = cur;
+    if (cur.type === 'assistant_text') {
+      const text = cur.text;
+      if (ctx.compactProse) {
+        const note = element('div', undefined, 'turn-fold-note');
+        note.append(formatted(text, ctx.renderCtx));
+        target.append(note);
       } else {
-        message.append(author, formatted(text, renderCtx));
-        if (text && text.trim()) message.append(makeAssistantActions(text));
-        output.append(message);
+        const laterRows = rows.slice(endRowIdx + 1);
+        const hasLaterInteraction = laterRows.some(r => ['user_message', 'question_prompt', 'question_answer'].includes(r?.event?.type));
+        const legacyParsed = (!hasLaterInteraction && !ctx.hasActiveTurn) ? extractLegacyQuestionPrompt(text) : null;
+        const message = element('article', undefined, 'assistant-message');
+        const author = element('div', undefined, 'author'), mark = element('span', undefined, 'brand-mark');
+        mark.append(icon('brand'));
+        author.append(mark, element('span', engineDisplayName(event.engine)));
+        if (legacyParsed) {
+          if (legacyParsed.introText) {
+            message.append(author, formatted(legacyParsed.introText, ctx.renderCtx), makeAssistantActions(text));
+            target.append(message);
+          }
+          const legacyId = `legacy-${cur.group || seq}`;
+          const legacyPrompt = { id: legacyId, engine: event.engine, mode: 'legacy_text', questions: legacyParsed.questions };
+          ctx.questionMeta?.set?.(legacyId, legacyPrompt);
+          target.append(makeQuestionCard(legacyPrompt, { hasActiveTurn: ctx.hasActiveTurn, draft: ctx.questionDrafts.get(legacyId) }));
+        } else {
+          message.append(author, formatted(text, ctx.renderCtx));
+          if (text && text.trim()) message.append(makeAssistantActions(text));
+          target.append(message);
+        }
       }
-    } else if (event.type === 'assistant_media' && Array.isArray(event.images) && event.images.length) {
+    } else if (cur.type === 'assistant_media') {
       const message = element('article', undefined, 'assistant-message assistant-media-message');
       const author = element('div', undefined, 'author'), mark = element('span', undefined, 'brand-mark');
       mark.append(icon('brand'));
       author.append(mark, element('span', engineDisplayName(event.engine)));
       message.append(author);
       if (event.caption) {
-        const cap = element('p', event.caption, 'media-caption');
-        message.append(cap);
+        message.append(element('p', event.caption, 'media-caption'));
       }
-      const gallery = renderMediaGallery(event.images, { sessionId, isWeb, compact: false });
+      const gallery = renderMediaGallery(event.images, { sessionId: ctx.sessionId, isWeb: ctx.isWeb, compact: false });
       if (gallery) message.append(gallery);
-      output.append(message);
-    } else if (event.type === 'question_prompt' && Array.isArray(event.questions) && event.questions.length) {
-      const laterRows = rows.slice(i + 1);
+      target.append(message);
+    } else if (cur.type === 'question_prompt') {
+      const laterRows = rows.slice(endRowIdx + 1);
       const superseded = laterRows.some(r => r?.event?.type === 'user_message');
-      const answerEvent = questionAnswers.get(event.id) ?? null;
-      questionMeta?.set?.(event.id, event);
-      output.append(makeQuestionCard(event, { answerEvent, superseded, hasActiveTurn, draft: questionDrafts.get(event.id) }));
-    } else if (event.type === 'question_answer') {
-      // Rendered inline inside the matching question_prompt card.
-    } else if (event.type === 'tool_call' && latest.get(event.id) === seq) {
-      output.append(toolStep(event, expandedTools, liveToolOutput.get(event.id), { sessionId, isWeb }));
-    } else if (event.type === 'context_compacted') {
+      const answerEvent = ctx.questionAnswers.get(event.id) ?? null;
+      ctx.questionMeta?.set?.(event.id, event);
+      target.append(makeQuestionCard(event, { answerEvent, superseded, hasActiveTurn: ctx.hasActiveTurn, draft: ctx.questionDrafts.get(event.id) }));
+    } else if (cur.type === 'context_compacted') {
       const div = element('div', undefined, 'context-compacted');
       div.setAttribute('role', 'status');
       let label = '上下文已压缩';
@@ -2442,8 +2788,8 @@ export function renderThread(container: any, rows: any, { sessionId, isWeb = fal
         label += ` · 当前 ${formatTokenCount(event.after.used)} tokens`;
       }
       div.append(icon('compress'), element('span', label));
-      output.append(div);
-    } else if (event.type === 'turn_notice') {
+      target.append(div);
+    } else if (cur.type === 'turn_notice') {
       const isRecovery = event.code === 'auto_resume' || event.code === 'auto_continue' || event.code === 'auto_compact';
       const div = element('div', undefined, isRecovery ? 'turn-notice turn-notice-recovery' : 'turn-notice');
       div.setAttribute('role', 'status');
@@ -2452,53 +2798,311 @@ export function renderThread(container: any, rows: any, { sessionId, isWeb = fal
       body.append(element('strong', event.title || '回合提示'));
       if (event.detail) body.append(element('span', event.detail));
       div.append(icon(isRecovery ? 'refresh' : 'alert'), body);
-      const laterRows = rows.slice(i + 1);
+      const laterRows = rows.slice(endRowIdx + 1);
       const hasLaterUserMessage = laterRows.some(r => r?.event?.type === 'user_message' || (r?.event?.type === 'turn_notice' && (r?.event?.code === 'auto_resume' || r?.event?.code === 'auto_continue')));
       const hasLaterTurnEnd = laterRows.some(r => r?.event?.type === 'turn_end');
       if (event.canContinue && !hasLaterUserMessage) {
         const btn = element('button', '继续执行', 'secondary turn-continue-btn');
         btn.type = 'button';
         btn.dataset.continuePrompt = event.continuePrompt || '请从上次暂停的位置继续完成剩余任务。';
-        if (hasActiveTurn && !hasLaterTurnEnd) btn.disabled = true;
+        if (ctx.hasActiveTurn && !hasLaterTurnEnd) btn.disabled = true;
         div.append(btn);
       }
-      output.append(div);
+      target.append(div);
+    }
+    idx++;
+  }
+}
+
+export function renderThread(
+  container: any,
+  rows: any,
+  {
+    sessionId = '',
+    isWeb = false,
+    liveToolOutput = new Map(),
+    hasActiveTurn = false,
+    questionDrafts = new Map(),
+    questionMeta = null,
+    workspaceRoot = '',
+    now = Date.now(),
+    disclosureState = null,
+  }: any = {},
+) {
+  const renderCtx = (workspaceRoot || sessionId || isWeb) ? { workspaceRoot, sessionId, isWeb } : null;
+  const latest = new Map();
+  const questionAnswers = new Map();
+
+  const domTools = readOpenAttrSet(container, 'details.tool-step[open]', 'call');
+  const domThink = readOpenAttrSet(container, 'details.thinking-step[open]', 'think');
+  const domRuns = readOpenAttrSet(container, 'details.work-run[open]', 'run');
+  const domTurns = readOpenAttrSet(container, 'details.turn-fold[open]', 'turn');
+
+  const expandedTools = disclosureState?.tools ? new Set([...disclosureState.tools, ...domTools]) : domTools;
+  const expandedThink = disclosureState?.thinks ? new Set([...disclosureState.thinks, ...domThink]) : domThink;
+  const expandedRuns = disclosureState?.runs ? new Set([...disclosureState.runs, ...domRuns]) : domRuns;
+  const expandedTurns = disclosureState?.turns ? new Set([...disclosureState.turns, ...domTurns]) : domTurns;
+
+  for (const row of rows) {
+    if (row.event.type === 'tool_call') latest.set(row.event.id, row.seq);
+    else if (row.event.type === 'question_answer' && row.event.id) questionAnswers.set(row.event.id, row.event);
+  }
+  questionMeta?.clear?.();
+
+  // 1. Normalize raw rows into logical timeline entries and segment into turns by user_message
+  type LogicalItem = { type: string; event: any; seq: any; ts: any; endRowIdx: number; text?: string; group?: string };
+  type TurnSegment = { id: string; userItem: LogicalItem | null; body: LogicalItem[]; turnEnds: LogicalItem[] };
+
+  const segments: TurnSegment[] = [];
+  let currentSeg: TurnSegment | null = null;
+  const ensureSeg = (fallbackSeq: any): TurnSegment => {
+    if (!currentSeg) {
+      currentSeg = { id: `turn-head-${fallbackSeq ?? 0}`, userItem: null, body: [], turnEnds: [] };
+      segments.push(currentSeg);
+    }
+    return currentSeg;
+  };
+
+  for (let i = 0; i < rows.length; i++) {
+    const { event, seq, ts } = rows[i];
+    if (event.type === 'user_message') {
+      currentSeg = {
+        id: `turn-${event.requestId || seq || i}`,
+        userItem: { type: 'user_message', event, seq, ts, endRowIdx: i },
+        body: [],
+        turnEnds: [],
+      };
+      segments.push(currentSeg);
+    } else if (event.type === 'thinking' && event.text) {
+      ensureSeg(seq).body.push({ type: 'thinking', event, seq, ts, endRowIdx: i });
+    } else if (event.type === 'assistant_text') {
+      let text = event.text;
+      const group = String(event.id).replace(/-\d+$/, '');
+      let endIdx = i;
+      while (rows[endIdx + 1]?.event.type === 'assistant_text' && String(rows[endIdx + 1].event.id).replace(/-\d+$/, '') === group) {
+        text += rows[++endIdx].event.text;
+      }
+      ensureSeg(seq).body.push({ type: 'assistant_text', event, seq, ts, endRowIdx: endIdx, text, group });
+      i = endIdx;
+    } else if (event.type === 'assistant_media' && Array.isArray(event.images) && event.images.length) {
+      ensureSeg(seq).body.push({ type: 'assistant_media', event, seq, ts, endRowIdx: i });
+    } else if (event.type === 'question_prompt' && Array.isArray(event.questions) && event.questions.length) {
+      ensureSeg(seq).body.push({ type: 'question_prompt', event, seq, ts, endRowIdx: i });
+    } else if (event.type === 'question_answer') {
+      // Rendered inline inside the matching question_prompt card.
+    } else if (event.type === 'tool_call' && latest.get(event.id) === seq) {
+      ensureSeg(seq).body.push({ type: 'tool_call', event, seq, ts, endRowIdx: i });
+    } else if (event.type === 'context_compacted') {
+      ensureSeg(seq).body.push({ type: 'context_compacted', event, seq, ts, endRowIdx: i });
+    } else if (event.type === 'turn_notice') {
+      ensureSeg(seq).body.push({ type: 'turn_notice', event, seq, ts, endRowIdx: i });
     } else if (event.type === 'turn_end') {
-      if (!event.ok) {
-        if (event.steered) {
-          output.append(element('p', `↳ ${event.error || '已转向处理新指令。'}`, 'turn-steered'));
-        } else {
-          output.append(element('p', event.error || '本次回复中断。', 'turn-error'));
+      const seg = ensureSeg(seq);
+      seg.turnEnds.push({ type: 'turn_end', event, seq, ts, endRowIdx: i });
+    }
+  }
+
+  const output = document.createDocumentFragment();
+  const baseRenderCtx = {
+    renderCtx,
+    sessionId,
+    isWeb,
+    liveToolOutput,
+    hasActiveTurn,
+    questionAnswers,
+    questionDrafts,
+    questionMeta,
+    expandedTools,
+    expandedThink,
+    expandedRuns,
+    disclosureState,
+  };
+
+  for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+    const seg = segments[sIdx]!;
+    if (seg.userItem) {
+      output.append(buildUserMessageNode(seg.userItem.event, { sessionId, isWeb }));
+    }
+
+    const isLastSeg = sIdx === segments.length - 1;
+    const isActiveSeg = isLastSeg && hasActiveTurn;
+    const lastTurnEnd = seg.turnEnds.length ? seg.turnEnds[seg.turnEnds.length - 1]! : null;
+    const hasRunningTool = seg.body.some(it => it.type === 'tool_call' && it.event.status === 'running');
+    const isSettled = Boolean(lastTurnEnd) && !isActiveSeg && !hasRunningTool;
+
+    if (!isSettled) {
+      // Active / unsettled turn: show intermediate prose & group contiguous tools+thoughts into Work Runs
+      renderSequenceItems(output, seg.body, rows, { ...baseRenderCtx, isActiveSegment: isActiveSeg });
+      for (const te of seg.turnEnds) {
+        output.append(...buildTurnEndNodes(te.event, te.ts, now));
+      }
+      continue;
+    }
+
+    // Settled turn (Orca Turn Fold): identify final answer & durable items that must stay visible outside the fold
+    const keptIndexes = new Set<number>();
+    let lastProseIdx = -1;
+    for (let j = seg.body.length - 1; j >= 0; j--) {
+      if (seg.body[j]!.type === 'assistant_text' && String(seg.body[j]!.text || '').trim()) {
+        lastProseIdx = j;
+        break;
+      }
+    }
+    if (lastProseIdx >= 0) keptIndexes.add(lastProseIdx);
+
+    for (let j = 0; j < seg.body.length; j++) {
+      const it = seg.body[j]!;
+      if (it.type === 'question_prompt') {
+        keptIndexes.add(j);
+        for (let k = j - 1; k >= 0; k--) {
+          if (seg.body[k]!.type === 'assistant_text') {
+            keptIndexes.add(k);
+            break;
+          }
+          if (seg.body[k]!.type === 'question_prompt') break;
+        }
+      } else if (it.type === 'assistant_media') {
+        keptIndexes.add(j);
+      } else if (it.type === 'turn_notice') {
+        const code = it.event.code;
+        const isRecovery = code === 'auto_resume' || code === 'auto_continue' || code === 'auto_compact';
+        if (!isRecovery || it.event.canContinue) {
+          keptIndexes.add(j);
         }
       }
-      const parts: any[] = [];
-      if (event.model) parts.push(event.model);
-      if (event.toolCalls?.total) parts.push(`${event.toolCalls.total} 次工具`);
-      if (event.usage?.inputTokens || event.usage?.outputTokens) {
-        parts.push(`in ${event.usage.inputTokens ?? 0} / out ${event.usage.outputTokens ?? 0}`);
+    }
+
+    const foldedItems: LogicalItem[] = [];
+    const keptItems: LogicalItem[] = [];
+    for (let j = 0; j < seg.body.length; j++) {
+      if (keptIndexes.has(j)) keptItems.push(seg.body[j]!);
+      else foldedItems.push(seg.body[j]!);
+    }
+
+    const foldedTools = foldedItems.filter(it => it.type === 'tool_call').map(it => it.event);
+    const foldedThoughts = foldedItems.filter(it => it.type === 'thinking');
+    const foldedProseCount = foldedItems.filter(it => it.type === 'assistant_text').length;
+    const totalDurationMs = seg.turnEnds.reduce((sum, te) => sum + (Number(te.event.durationMs) || 0), 0);
+    const reportedToolTotal = seg.turnEnds.reduce((sum, te) => sum + (Number(te.event.toolCalls?.total) || 0), 0);
+    const effectiveToolCount = Math.max(foldedTools.length, reportedToolTotal);
+    const hasFoldableWork = foldedTools.length > 0 || foldedThoughts.length > 0 || foldedProseCount > 0;
+
+    if (hasFoldableWork) {
+      const failedCount = foldedTools.filter(e => e.status === 'failed').length;
+      const diffTotals = computeToolsDiffTotals(foldedTools);
+      const durText = totalDurationMs ? fmtDuration(totalDurationMs) : '';
+      const turnFailed = lastTurnEnd && !lastTurnEnd.event.ok && !lastTurnEnd.event.steered;
+      const turnSteered = Boolean(lastTurnEnd?.event?.steered);
+
+      const det = element(
+        'details',
+        undefined,
+        'turn-fold' + (turnFailed || failedCount > 0 ? ' has-issue' : ''),
+      );
+      det.dataset.turn = seg.id;
+      det.open = expandedTurns.has(seg.id);
+      bindDisclosureToggle(det, disclosureState?.turns, seg.id);
+
+      const summary = element('summary', undefined, 'turn-fold-summary');
+      const leadIcon = foldedTools.length > 0
+        ? summarizeWorkRun(foldedTools, { live: false, thoughtCount: foldedThoughts.length }).iconName
+        : 'spark';
+      summary.append(icon(leadIcon));
+
+      let headline = '';
+      if (foldedTools.length > 0) {
+        const workDesc = summarizeWorkRun(foldedTools, { live: false, thoughtCount: foldedThoughts.length }).text;
+        const prefix = turnFailed
+          ? (durText ? `工作中断（${durText}）` : '工作中断')
+          : turnSteered
+            ? (durText ? `已转向（${durText}）` : '已转向')
+            : (durText ? `已工作 ${durText}` : '已完成工作');
+        headline = `${prefix} · ${workDesc}`;
+      } else if (foldedThoughts.length > 0) {
+        headline = durText ? `已思考 · 用时 ${durText}` : `已思考（${foldedThoughts.length} 段）`;
+      } else {
+        headline = durText ? `查看中间步骤 · 用时 ${durText}` : `查看 ${foldedItems.length} 条中间步骤`;
       }
-      const endTs = normalizeTimestampMs(event.endedAt ?? event.completedAt ?? ts);
-      const endText = endTs ? formatTurnEndTime(endTs, now) : '';
-      const durText = event.durationMs ? fmtDuration(event.durationMs) : '';
-      if (endText) parts.push(`结束 ${endText}`);
-      if (durText) parts.push(`用时 ${durText}`);
-      if (parts.length) {
-        const metaEl = element('p', parts.join(' · '), 'turn-meta');
-        const titleParts: any[] = [];
-        if (endTs) titleParts.push(`结束 ${formatTurnEndFullTime(endTs)}`);
-        if (event.durationMs) {
-          const fullDur = fmtDuration(event.durationMs, { precise: true });
-          if (fullDur) titleParts.push(`用时 ${fullDur}`);
+      summary.append(element('span', headline, 'turn-fold-label'));
+
+      if (failedCount > 0) {
+        summary.append(element('span', `${failedCount} 项失败`, 'work-run-fail-badge'));
+      }
+      if (diffTotals.add || diffTotals.del) {
+        const stats = element('span', undefined, 'tool-diff-stats');
+        if (diffTotals.add) stats.append(element('span', `+${diffTotals.add}`, 'stat-add'));
+        if (diffTotals.del) stats.append(element('span', `-${diffTotals.del}`, 'stat-del'));
+        summary.append(stats);
+      }
+      summary.append(icon('down'));
+      det.append(summary);
+
+      const foldBody = element('div', undefined, 'turn-fold-body');
+      renderSequenceItems(foldBody, foldedItems, rows, {
+        ...baseRenderCtx,
+        isActiveSegment: false,
+        compactProse: true,
+        suppressOuterImages: true,
+      });
+      det.append(foldBody);
+      output.append(det);
+
+      // Keep tool-captured screenshots visible right beneath the collapsed turn fold
+      const capturedImgs: any[] = [];
+      for (const ev of foldedTools) {
+        if (Array.isArray(ev.images) && ev.images.length && ev.name !== 'session_show_image') {
+          capturedImgs.push(...ev.images);
         }
-        if (titleParts.length) metaEl.title = titleParts.join(' · ');
-        output.append(metaEl);
+      }
+      if (capturedImgs.length > 0) {
+        const strip = renderMediaGallery(capturedImgs, { sessionId, isWeb, compact: true });
+        if (strip) output.append(strip);
+      }
+    } else if (foldedItems.length > 0) {
+      renderSequenceItems(output, foldedItems, rows, { ...baseRenderCtx, isActiveSegment: false });
+    }
+
+    // Render kept final answer / question cards / media / notices outside the fold
+    if (keptItems.length > 0) {
+      renderSequenceItems(output, keptItems, rows, { ...baseRenderCtx, isActiveSegment: false });
+    }
+
+    // Render turn_end meta (aggregate across auto-continue sub-turns only when foldable work was collapsed)
+    if (hasFoldableWork && lastTurnEnd) {
+      const multiEnd = seg.turnEnds.length > 1;
+      output.append(
+        ...buildTurnEndNodes(lastTurnEnd.event, lastTurnEnd.ts, now, {
+          includeErrors: true,
+          totalDurationMs: multiEnd ? totalDurationMs : null,
+          totalToolCalls: multiEnd ? effectiveToolCount : null,
+        }),
+      );
+    } else {
+      for (const te of seg.turnEnds) {
+        output.append(...buildTurnEndNodes(te.event, te.ts, now));
       }
     }
   }
+
   container.replaceChildren(output);
 }
 
 const THINKING_PIN_THRESHOLD_PX = 28;
+
+function extractLiveThinkingPreview(text: string): string {
+  const lines = String(text || '').split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const cleaned = lines[i]!
+      .replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s+)/, '')
+      .replace(/[*_`]+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned.length >= 2) {
+      return cleaned.length > 72 ? cleaned.slice(0, 70) + '…' : cleaned;
+    }
+  }
+  return '';
+}
 
 function findChild(parent, pred) {
   const kids = parent?.children;
@@ -2570,7 +3174,7 @@ function pinThinkingBodyToBottom(body) {
   }
 }
 
-export function renderLive(container, live, engineLabel = 'Codex', { workspaceRoot = '', sessionId = '', isWeb = false } = {}) {
+export function renderLive(container, live, engineLabel = 'Codex', { workspaceRoot = '', sessionId = '', isWeb = false, compactThinking = false } = {}) {
   const hasContent = Boolean(live.thinking || live.text);
   container.hidden = !hasContent;
   if (!hasContent) { container.replaceChildren(); return; }
@@ -2579,15 +3183,21 @@ export function renderLive(container, live, engineLabel = 'Codex', { workspaceRo
   const existingMsg = findChild(container, n => n?.localName === 'article' && String(n.className || '').includes('assistant-message'));
 
   if (live.thinking) {
+    const previewText = compactThinking ? extractLiveThinkingPreview(live.thinking) : '';
     if (!existingDetails) {
-      const details = element('details', undefined, 'thinking-step');
-      details.open = true;
+      const details = element('details', undefined, compactThinking ? 'thinking-step is-live-compact' : 'thinking-step');
+      details.open = !compactThinking;
       if (details.dataset) {
         details.dataset.pinned = '1';
         details.dataset.lastScrollHeight = '0';
       }
       const summary = element('summary');
-      summary.append(icon('spark'), element('span', '思考中…'), icon('down'));
+      const labelSpan = element('span', '思考中…', 'thinking-live-label');
+      summary.append(icon('spark'), labelSpan);
+      if (compactThinking) {
+        summary.append(element('span', previewText, 'thinking-live-preview'));
+      }
+      summary.append(icon('down'));
       const body = element('div', live.thinking, 'thinking-body');
       if (typeof body.addEventListener === 'function') {
         body.addEventListener('scroll', () => {
@@ -2608,11 +3218,18 @@ export function renderLive(container, live, engineLabel = 'Codex', { workspaceRo
       }
       details.append(summary, body);
       insertChildBefore(container, details, existingMsg);
-      pinThinkingBodyToBottom(body);
-      if (details.dataset && typeof body.scrollHeight === 'number' && Number.isFinite(body.scrollHeight)) {
-        details.dataset.lastScrollHeight = String(body.scrollHeight);
+      if (details.open !== false) {
+        pinThinkingBodyToBottom(body);
+        if (details.dataset && typeof body.scrollHeight === 'number' && Number.isFinite(body.scrollHeight)) {
+          details.dataset.lastScrollHeight = String(body.scrollHeight);
+        }
       }
     } else {
+      if (compactThinking) {
+        const sum = findChild(existingDetails, n => n?.localName === 'summary');
+        const prevSpan = sum ? findChild(sum, n => String(n?.className || '').includes('thinking-live-preview')) : null;
+        if (prevSpan && prevSpan.textContent !== previewText) prevSpan.textContent = previewText;
+      }
       const body = findChild(existingDetails, n => String(n?.className || '').includes('thinking-body'));
       if (body && body.textContent !== live.thinking) {
         const prevHeight = Number(existingDetails.dataset?.lastScrollHeight || 0);

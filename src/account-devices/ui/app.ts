@@ -1001,9 +1001,31 @@ function notify(text = '') {
   box.textContent = text;
   box.hidden = !text;
 }
+const sessionDisclosures = new Map<string, { turns: Set<string>; runs: Set<string>; tools: Set<string>; thinks: Set<string> }>();
+function disclosureStateFor(sessionId: string | null | undefined) {
+  const key = sessionId || '__default__';
+  let st = sessionDisclosures.get(key);
+  if (!st) {
+    if (sessionDisclosures.size >= 40) {
+      const oldest = sessionDisclosures.keys().next().value;
+      if (oldest) sessionDisclosures.delete(oldest);
+    }
+    st = { turns: new Set(), runs: new Set(), tools: new Set(), thinks: new Set() };
+    sessionDisclosures.set(key, st);
+  }
+  return st;
+}
+function drawLiveStream(sessionId: string | null | undefined = selected) {
+  renderLive($('live'), live, engineLabel(), {
+    workspaceRoot: currentWorkspaceRoot(),
+    sessionId: sessionId || '',
+    isWeb: !native,
+    compactThinking: true,
+  });
+}
 function clearLive() {
   live = { text: '', thinking: '', toolOutput: new Map() };
-  renderLive($('live'), live);
+  renderLive($('live'), live, engineLabel(), { compactThinking: true });
 }
 function clearStreamReconnect() {
   if (streamReconnectTimer) { clearTimeout(streamReconnectTimer); streamReconnectTimer = null; }
@@ -1108,7 +1130,7 @@ function applyEventPage(page, target) {
   updateOlderUI();
   updateHistoryUI();
   historyDirty = !drawHistory(effectiveRows(target.id, rows), !hadRows, { force: hasNewUserMsg });
-  renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId: target.id, isWeb: !native });
+  drawLiveStream(target.id);
   hydrateDeferredMedia($('live'));
   renderQueuedMessages();
   if (timelineScroller.isFollowing()) scrollTimelineToBottom();
@@ -1368,17 +1390,17 @@ function applyStreamMessage(msg) {
     if (d.kind === 'live_reset') {
       live.text = '';
       live.thinking = '';
-      renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId: target.id, isWeb: !native });
+      drawLiveStream(target.id);
       contentUpdated = true;
     } else if (d.kind === 'text' && typeof d.text === 'string') {
       live.text += d.text;
-      renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId: target.id, isWeb: !native });
+      drawLiveStream(target.id);
       hydrateDeferredMedia($('live'));
       contentUpdated = true;
       if (!following) updateScrollBottomBtn({ hasNew: true });
     } else if (d.kind === 'thinking' && typeof d.text === 'string') {
       live.thinking += d.text;
-      renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId: target.id, isWeb: !native });
+      drawLiveStream(target.id);
       contentUpdated = true;
       if (!following) updateScrollBottomBtn({ hasNew: true });
     } else if (d.kind === 'tool_output' && d.id && typeof d.text === 'string') {
@@ -1753,7 +1775,7 @@ async function steerQueuedItem(sessionId, queueId) {
       if (res.steered && res.steerMode === 'native') {
         live.text = '';
         live.thinking = '';
-        renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId, isWeb: !native });
+        drawLiveStream(sessionId);
       }
       applyDirectUserEvent(sessionId, res.userEvent);
       scrollTimelineToBottom($('timeline'), { pin: true });
@@ -4207,6 +4229,7 @@ function drawHistory(next, fromStart = false, { force = false, scrollToBottom = 
     questionDrafts,
     questionMeta,
     workspaceRoot: currentWorkspaceRoot(),
+    disclosureState: disclosureStateFor(selected),
   });
   if (focusRestore) {
     const targetInput = events.querySelector(
@@ -4258,7 +4281,7 @@ function applyHistoryState(nextState, target, { fromStart = false, persist = tru
     if (live.text || live.thinking) {
       live.text = '';
       live.thinking = '';
-      renderLive($('live'), live, engineLabel());
+      drawLiveStream(target.id);
     }
   }
   for (const r of newlyAdded) {
@@ -4496,7 +4519,7 @@ async function loadOlderHistory() {
       firstSeq = merged.state.firstSeq;
       seq = merged.state.throughSeq;
       hasOlder = merged.state.hasOlder;
-      renderThread($('events'), effectiveRows(target.id, rows), { sessionId: selected, isWeb: !native, liveToolOutput: live.toolOutput, hasActiveTurn: Boolean(thread()?.activeTurn), questionDrafts, questionMeta, workspaceRoot: currentWorkspaceRoot() });
+      renderThread($('events'), effectiveRows(target.id, rows), { sessionId: selected, isWeb: !native, liveToolOutput: live.toolOutput, hasActiveTurn: Boolean(thread()?.activeTurn), questionDrafts, questionMeta, workspaceRoot: currentWorkspaceRoot(), disclosureState: disclosureStateFor(selected) });
       hydrateDeferredMedia($('events'));
       view.scrollTop = prevTop + (view.scrollHeight - prevHeight);
       timelineScroller.syncPosition();
@@ -5385,7 +5408,7 @@ async function deliverOptimisticItem(sessionId, optItem, isQueuedTarget) {
       if (sent.steered && sent.steerMode === 'native') {
         live.text = '';
         live.thinking = '';
-        renderLive($('live'), live, engineLabel(), { workspaceRoot: currentWorkspaceRoot(), sessionId, isWeb: !native });
+        drawLiveStream(sessionId);
       }
       applyDirectUserEvent(sessionId, sent.userEvent);
       releaseOptimisticUploadPreviews(optItem);
