@@ -549,6 +549,24 @@ if (single) app.whenReady().then(async () => {
       writeFileSync(picked.filePath, buf);
       return { saved: true, path: picked.filePath };
     }
+    if (method === 'saveTextFile') {
+      const safeBase = basename(String(params.name || 'telra-export.md').replace(/[\\/:*?"<>|\0-\x1f]/g, '_')) || 'telra-export.md';
+      const ext = ['md', 'txt', 'json', 'csv', 'log'].includes(String(params.ext || '').toLowerCase()) ? String(params.ext).toLowerCase() : 'md';
+      const defaultName = extname(safeBase) ? safeBase : `${safeBase}.${ext}`;
+      const picked = await dialog.showSaveDialog(win, {
+        title: '保存文件',
+        defaultPath: defaultName,
+        filters: [
+          { name: ext === 'md' ? 'Markdown 文档' : '文本文件', extensions: [ext, 'md', 'txt'] },
+          { name: '所有文件', extensions: ['*'] },
+        ],
+      });
+      if (picked.canceled || !picked.filePath) return { saved: false };
+      const buf = Buffer.from(String(params.data || ''), 'utf8');
+      if (buf.length > 4 * 1024 * 1024) throw Error('BODY_LIMIT');
+      writeFileSync(picked.filePath, buf);
+      return { saved: true, path: picked.filePath };
+    }
     if ((standaloneDevice || deviceSlot) && method === 'pickLocalFiles') {
       const picked = await dialog.showOpenDialog(win, {
         title: '选择本地文件',

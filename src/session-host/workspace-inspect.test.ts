@@ -156,4 +156,42 @@ test('account-devices contract validates workspaceInspect parameters strictly', 
   assert.throws(() => contract.validate('workspaceInspect', { workspaceId: wid, action: 'read' }), /INVALID_FIELDS/);
   assert.throws(() => contract.validate('workspaceInspect', { workspaceId: wid, action: 'searchFiles' }), /INVALID_FIELDS/);
   assert.throws(() => contract.validate('workspaceInspect', { workspaceId: wid, action: 'tree', depth: 5 }), /INVALID_FIELDS/);
+
+  // saveTextFile contract validation
+  assert.doesNotThrow(() => contract.validate('saveTextFile', { name: 'session.md', data: '# Hello\n', ext: 'md' }));
+  assert.throws(() => contract.validate('saveTextFile', { name: 'session.md', data: 'abc\0def', ext: 'md' }), /INVALID_TEXT/);
+  assert.throws(() => contract.validate('saveTextFile', { name: 'session.md', data: '# hi', ext: 'exe' }), /INVALID_FIELDS/);
+});
+
+test('parseDirectoryEntries and searchFiles ignore empty/no-match placeholders and handle head-trimmed diff', async () => {
+  assert.deepEqual(parseDirectoryEntries('(empty directory)\n').entries, []);
+  assert.deepEqual(parseDirectoryEntries('(no matches)\n').entries, []);
+
+  const headTrimmed = extractMarkedBlock('+lineA\n+lineB\n__DIFF_END__\n', '__DIFF_START__', '__DIFF_END__', { allowMissingStart: true });
+  assert.equal(headTrimmed, '+lineA\n+lineB\n');
+
+  const fakeExecutor: any = {
+    issue: async (_callId: string, _tool: string, _args: any) => ({ ticket: 't1', operationId: 'op1' }),
+    invoke: async (toolName: string) => ({
+      structuredContent: { task: { resultReady: true, state: 'succeeded', resultDigest: 'd1' } },
+      content: [{ type: 'text', text: toolName === 'workspace_search' ? '(no matches)' : '+tailLine\n__DIFF_END__\n' }],
+    }),
+    consumeAfterPersist: async () => {},
+  };
+
+  const searchRes = await inspectWorkspaceWithExecutor({
+    executor: fakeExecutor,
+    info: { grant: { mode: 'read' }, sandbox: { platform: 'linux' } },
+    params: { action: 'searchFiles', query: 'nonexistent' },
+  });
+  assert.deepEqual(searchRes.files, []);
+
+  const diffRes = await inspectWorkspaceWithExecutor({
+    executor: fakeExecutor,
+    info: { grant: { mode: 'execute' }, sandbox: { platform: 'win32' } },
+    params: { action: 'gitDiff', path: 'src/big.ts' },
+  });
+  assert.equal(diffRes.truncated, true);
+  assert.match(diffRes.diff, /diff head truncated/);
+  assert.match(diffRes.diff, /\+tailLine/);
 });

@@ -43,7 +43,10 @@ test('Orca parity UI includes Command Palette, shortcuts dialog, rail filters, a
   // Wiring in app.ts
   assert.match(appTs, /case 'workspaceInspect':/);
   assert.match(appTs, /function openAppearanceDialog\(/);
-  assert.match(appTs, /function exportCurrentSessionMarkdown\(/);
+  assert.match(appTs, /async function exportCurrentSessionMarkdown\(/);
+  assert.match(appTs, /action\('saveTextFile',/);
+  assert.match(appTs, /function submitComposer\(/);
+  assert.match(appTs, /let dockSearchOverride:/);
   assert.match(appTs, /function openThreadSearch\(/);
   assert.match(appTs, /function loadDockFilesPanel\(/);
   assert.match(appTs, /function updateComposerPopup\(/);

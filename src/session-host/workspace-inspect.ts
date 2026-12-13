@@ -114,7 +114,12 @@ export function parseDirectoryEntries(rawText: string, basePath = '.'): { entrie
 
     // Format B: relative paths ("src/app.ts" or "src/docs/")
     const normalized = trimmed.replace(/\\/g, '/').replace(/^\.\//, '');
-    if (!normalized || normalized.startsWith('[') || normalized.startsWith('--- ')) continue;
+    if (
+      !normalized ||
+      normalized.startsWith('[') ||
+      normalized.startsWith('--- ') ||
+      /^\((?:empty directory|no matches)\)$/i.test(normalized)
+    ) continue;
     const isDir = normalized.endsWith('/');
     const cleanPath = isDir ? normalized.slice(0, -1) : normalized;
     if (!cleanPath) continue;
@@ -261,10 +266,19 @@ export function parseGitStatusOutput(rawText: string): {
   return { isGitRepo: true, branch, files };
 }
 
-export function extractMarkedBlock(rawText: string, startMarker: string, endMarker: string): string {
+export function extractMarkedBlock(
+  rawText: string,
+  startMarker: string,
+  endMarker: string,
+  { allowMissingStart = false }: { allowMissingStart?: boolean } = {},
+): string {
   const text = String(rawText || '').replace(/\r\n/g, '\n');
   const start = text.indexOf(startMarker);
-  if (start < 0) return '';
+  if (start < 0) {
+    if (!allowMissingStart) return '';
+    const endOnly = text.indexOf(endMarker);
+    return endOnly >= 0 ? text.slice(0, endOnly) : '';
+  }
   let after = start + startMarker.length;
   if (text[after] === '\n') after += 1;
   const end = text.indexOf(endMarker, after);
@@ -381,7 +395,13 @@ export async function inspectWorkspaceWithExecutor({
     const seen = new Set<string>();
     for (const rawLine of res.text.replace(/\r\n/g, '\n').split('\n')) {
       const line = rawLine.trim().replace(/\\/g, '/').replace(/^\.\//, '');
-      if (!line || line.startsWith('[') || line.startsWith('--- ') || /^No matches/i.test(line)) continue;
+      if (
+        !line ||
+        line.startsWith('[') ||
+        line.startsWith('--- ') ||
+        /^No matches/i.test(line) ||
+        /^\((?:no matches|empty directory)\)$/i.test(line)
+      ) continue;
       if (line.split('/').some((seg) => SKIP_DIRS.has(seg))) continue;
       if (!seen.has(line)) {
         seen.add(line);
@@ -409,7 +429,7 @@ export async function inspectWorkspaceWithExecutor({
           'echo __BRANCH_START__',
           'git rev-parse --abbrev-ref HEAD 2>nul',
           'echo __STATUS_START__',
-          'git -c core.quotepath=false status --porcelain=v1 -uall',
+          'git -c core.quotepath=false status --porcelain=v1 -unormal',
           'echo __STATUS_END__',
         ].join('\n')
       : [
@@ -417,7 +437,7 @@ export async function inspectWorkspaceWithExecutor({
           'echo "__BRANCH_START__"',
           'git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD',
           'echo "__STATUS_START__"',
-          'git -c core.quotepath=false status --porcelain=v1 -uall',
+          'git -c core.quotepath=false status --porcelain=v1 -unormal | head -n 400',
           'echo "__STATUS_END__"',
         ].join('\n');
     const res = await runInspectToolCall(executor, 'workspace_run', { command }, 12000);
@@ -442,6 +462,7 @@ export async function inspectWorkspaceWithExecutor({
     }
     const stagedFlag = params.staged ? '--cached' : 'HEAD';
     const posixPath = relPath.replace(/'/g, "'\\''");
+    const SHELL_DIFF_LIMIT = 26000;
     const command = isWin
       ? [
           'echo __DIFF_START__',
@@ -450,11 +471,20 @@ export async function inspectWorkspaceWithExecutor({
         ].join('\n')
       : [
           'echo "__DIFF_START__"',
-          `git -c core.quotepath=false --no-pager diff ${stagedFlag} --no-color -- '${posixPath}' 2>/dev/null || git -c core.quotepath=false --no-pager diff --no-color -- '${posixPath}' 2>/dev/null || true`,
-          'echo "__DIFF_END__"',
+          `(git -c core.quotepath=false --no-pager diff ${stagedFlag} --no-color -- '${posixPath}' 2>/dev/null || git -c core.quotepath=false --no-pager diff --no-color -- '${posixPath}' 2>/dev/null || true) | head -c ${SHELL_DIFF_LIMIT + 1}`,
+          'printf "\\n__DIFF_END__\\n"',
         ].join('\n');
     const res = await runInspectToolCall(executor, 'workspace_run', { command }, 15000);
-    let diff = extractMarkedBlock(res.text, '__DIFF_START__', '__DIFF_END__').trimEnd();
+    const missingStart = !res.text.includes('__DIFF_START__') && res.text.includes('__DIFF_END__');
+    let diff = extractMarkedBlock(res.text, '__DIFF_START__', '__DIFF_END__', { allowMissingStart: true }).trimEnd();
+    let truncated = false;
+    if (missingStart && diff) {
+      diff = '... [diff head truncated due to output size limit]\n' + diff;
+      truncated = true;
+    } else if (!isWin && Buffer.byteLength(diff, 'utf8') > SHELL_DIFF_LIMIT) {
+      diff = diff.slice(0, SHELL_DIFF_LIMIT) + '\n... [diff truncated]';
+      truncated = true;
+    }
     let untracked = false;
     if (!diff && !params.staged) {
       // Fallback for untracked files: synthesize a pure-addition unified diff via workspace_read_file
@@ -467,7 +497,6 @@ export async function inspectWorkspaceWithExecutor({
         }
       } catch {}
     }
-    let truncated = false;
     if (diff.length > MAX_DIFF_CHARS) {
       diff = diff.slice(0, MAX_DIFF_CHARS) + '\n... [diff truncated]';
       truncated = true;

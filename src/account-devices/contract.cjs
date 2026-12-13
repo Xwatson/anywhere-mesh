@@ -24,6 +24,7 @@ const routes = {
   workspaceInspect: ['workspaceId','action'],
   openExternal: ['url'],
   saveImageFile: ['name','mime','dataBase64'],
+  saveTextFile: ['name','data'],
   readClipboardFiles: [],
   pickLocalFiles: [],
   memoriesList: ['scope'], memoriesSave: ['scope','key','content'], memoriesDelete: ['scope','key'], memoriesClear: ['scope'],
@@ -56,6 +57,7 @@ const optional = {
   browserDockNavigate: ['url','tabId'],
   workspaceInspect: ['path','query','depth','offset','length','staged'],
   notifyDesktop: ['sessionId','silent'],
+  saveTextFile: ['ext'],
   pluginsSearchRegistry: ['query'],
 };
 const AGENTS = new Set(['codex','antigravity','claude']);
@@ -217,6 +219,11 @@ function validate(method, p = {}) {
   if (method === 'saveImageFile') {
     const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml', 'image/bmp', 'image/x-icon', 'image/avif']);
     if (!allowedMimes.has(String(p.mime || '').toLowerCase().split(';')[0].trim())) throw Error('INVALID_FIELDS');
+  }
+  if (method === 'saveTextFile') {
+    if (typeof p.data !== 'string' || p.data.includes('\0')) throw Error('INVALID_TEXT');
+    if (Buffer.byteLength(p.data, 'utf8') > 4 * 1024 * 1024) throw Error('BODY_LIMIT');
+    if ('ext' in p && !['md', 'txt', 'json', 'csv', 'log'].includes(String(p.ext || '').toLowerCase())) throw Error('INVALID_FIELDS');
   }
   if ('attachments' in p) {
     if (!Array.isArray(p.attachments) || p.attachments.length > 8 || !p.attachments.every(x => typeof x === 'string' && UUID_RE.test(x))) throw Error('INVALID_ID');

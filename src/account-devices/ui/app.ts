@@ -2189,12 +2189,22 @@ function updateScrollBottomBtn({ hasNew = false } = {}) {
   }
 }
 function select(id, { forceReload = false, resetPending = false } = {}) {
+  const prevWsId = selected ? sessionById(selected)?.workspaceId ?? null : null;
+  const nextWsId = id ? sessionById(id)?.workspaceId ?? null : null;
   const changed = id !== selected;
   if (changed || forceReload || (resetPending && id === null)) {
     resetHistory();
     if (changed) clearPendingAttachments();
     if ((changed || resetPending) && id === null) resetPendingSelection();
-    if (changed) { closeCtxPopover(true); closeThreadSearch(); closeDockFilePreview(); }
+    if (changed) {
+      closeCtxPopover(true);
+      closeThreadSearch();
+      closeDockFilePreview();
+      if (prevWsId !== nextWsId) {
+        dockSearchOverride = null;
+        if ($('dock-files-filter')) $('dock-files-filter').value = '';
+      }
+    }
   }
   selected = id;
   const s = thread();
@@ -8181,8 +8191,15 @@ if (!native) {
   }
 }
 
-$('compose').onsubmit = e => { e.preventDefault(); requestSend(); };
-if ($('queue-send')) $('queue-send').onclick = () => requestSend('queue');
+function submitComposer(mode?: 'queue') {
+  const rawVal = ($('draft')?.value || '').trim();
+  if (!mode && rawVal.startsWith('/') && tryExecuteSlashInput(rawVal)) return;
+  if (rawVal) rememberSentPrompt(rawVal);
+  if (mode) requestSend(mode);
+  else requestSend();
+}
+$('compose').onsubmit = e => { e.preventDefault(); submitComposer(); };
+if ($('queue-send')) $('queue-send').onclick = () => submitComposer('queue');
 $('draft').oninput = () => { rememberInput(); updateComposerPopup(); };
 $('draft').onkeydown = e => {
   if (handleComposerPopupKey(e)) return;
@@ -8197,11 +8214,7 @@ $('draft').onkeydown = e => {
   }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault();
-    const rawVal = $('draft').value.trim();
-    if (rawVal.startsWith('/') && tryExecuteSlashInput(rawVal)) return;
-    if (rawVal) rememberSentPrompt(rawVal);
-    if (e.altKey) requestSend('queue');
-    else requestSend();
+    submitComposer(e.altKey ? 'queue' : undefined);
   }
 };
 $('consent-mode').onchange = updateConsent;
@@ -8230,8 +8243,12 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && $('app').classList.contains('drawer')) { drawer(false); $('show-rail').focus(); return; }
   const dlg = activeDialog();
   if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !dlg) {
-    if (e.key === 'ArrowUp') { e.preventDefault(); cycleSessionsByOffset(-1); return; }
-    if (e.key === 'ArrowDown') { e.preventDefault(); cycleSessionsByOffset(1); return; }
+    const active = document.activeElement as HTMLElement | null;
+    const multilineDraft = active instanceof HTMLTextAreaElement && active.value.includes('\n');
+    if (!multilineDraft) {
+      if (e.key === 'ArrowUp') { e.preventDefault(); cycleSessionsByOffset(-1); return; }
+      if (e.key === 'ArrowDown') { e.preventDefault(); cycleSessionsByOffset(1); return; }
+    }
   }
   if (!isModKey(e) || e.altKey) return;
   const key = e.key.toLowerCase();
@@ -8356,14 +8373,23 @@ function playToneCue(kind: 'done' | 'question') {
     });
   } catch {}
 }
+let webNotificationPrompted = false;
+function maybeRequestWebNotificationPermission() {
+  if (native || webNotificationPrompted) return;
+  if (typeof Notification === 'undefined' || Notification.permission !== 'default') return;
+  webNotificationPrompted = true;
+  try { void Notification.requestPermission?.().catch?.(() => {}); } catch {}
+}
 function dispatchDesktopNotice(title: string, body: string, sessionId?: string) {
   const backgrounded = document.hidden || windowState.focused === false || (sessionId && selected !== sessionId);
   if (!backgrounded) return;
+  const safeTitle = title.trim().slice(0, 78) || 'Telra 通知';
+  const safeBody = body.slice(0, 300);
   if (native) {
-    void action('notifyDesktop', { title: title.slice(0, 120), body: body.slice(0, 300), ...(sessionId ? { sessionId } : {}), silent: soundMuted }).catch(() => {});
+    void action('notifyDesktop', { title: safeTitle, body: safeBody, ...(sessionId ? { sessionId } : {}), silent: soundMuted }).catch(() => {});
   } else if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
     try {
-      const n = new Notification(title, { body, silent: soundMuted });
+      const n = new Notification(safeTitle, { body: safeBody, silent: soundMuted });
       n.onclick = () => { window.focus(); if (sessionId) openThread(sessionId); };
     } catch {}
   }
@@ -8371,6 +8397,7 @@ function dispatchDesktopNotice(title: string, body: string, sessionId?: string) 
 function observeSessionTransitions() {
   if (!state?.sessions) return;
   const seen = new Set<string>();
+  const finishedWorkspaces = new Set<string>();
   for (const s of state.sessions) {
     seen.add(s.id);
     const running = Boolean(s.activeTurn);
@@ -8381,9 +8408,12 @@ function observeSessionTransitions() {
       if (qid && qid !== prev.questionId) {
         playToneCue('question');
         dispatchDesktopNotice('需要你的确认 · ' + (s.title || '会话'), `${proj} 中的 AI 正在等待你回答问题`, s.id);
-      } else if (prev.running && !running && (s.id !== selected || document.hidden || windowState.focused === false)) {
-        playToneCue('done');
-        dispatchDesktopNotice('任务已完成 · ' + (s.title || '会话'), `${proj} 中的对话回合已结束`, s.id);
+      } else if (prev.running && !running) {
+        if (s.workspaceId) finishedWorkspaces.add(s.workspaceId);
+        if (s.id !== selected || document.hidden || windowState.focused === false) {
+          playToneCue('done');
+          dispatchDesktopNotice('任务已完成 · ' + (s.title || '会话'), `${proj} 中的对话回合已结束`, s.id);
+        }
       }
     }
     prevSessionSnap.set(s.id, { running, questionId: qid, lastSeq: Number(s.lastSeq || 0) });
@@ -8392,6 +8422,17 @@ function observeSessionTransitions() {
     if (!seen.has(id)) prevSessionSnap.delete(id);
   }
   sessionTransitionPrimed = true;
+  if (finishedWorkspaces.size) {
+    for (const wsId of finishedWorkspaces) {
+      workspaceGitCache.delete(wsId);
+      workspaceTreeCache.delete(wsId);
+    }
+    const curWs = project()?.id;
+    if (curWs && finishedWorkspaces.has(curWs)) {
+      syncStatusBarGitInfo();
+      if (browserDockOpen && toolDockTab === 'files') void loadDockFilesPanel(true);
+    }
+  }
 }
 function syncSoundIcons() {
   const href = soundMuted ? '#i-volume-off' : '#i-volume';
@@ -8405,7 +8446,10 @@ function toggleSoundMuted() {
   soundMuted = !soundMuted;
   try { localStorage.setItem(SOUND_MUTED_KEY, soundMuted ? '1' : '0'); } catch {}
   syncSoundIcons();
-  if (!soundMuted) playToneCue('done');
+  if (!soundMuted) {
+    playToneCue('done');
+    maybeRequestWebNotificationPermission();
+  }
   showRemoteToast(soundMuted ? '已静音任务提示音' : '已开启任务提示音');
 }
 function closeAttentionPopover() {
@@ -8418,6 +8462,7 @@ function closeAttentionPopover() {
 function toggleAttentionPopover(forceOpen?: boolean) {
   const next = typeof forceOpen === 'boolean' ? forceOpen : !attentionPopoverOpen;
   if (!next) { closeAttentionPopover(); return; }
+  maybeRequestWebNotificationPermission();
   if (ctxPopoverOpen) closeCtxPopover(false);
   attentionPopoverOpen = true;
   renderAttentionUI();
@@ -8530,7 +8575,7 @@ function initMilestone4Controls() {
   document.addEventListener('click', e => {
     if (!attentionPopoverOpen) return;
     const target = e.target as Node | null;
-    if (target && ($('attention-popover')?.contains(target) || $('titlebar-attention-btn')?.contains(target) || $('topbar-attention-btn')?.contains(target))) return;
+    if (target && ($('attention-popover')?.contains(target) || $('titlebar-attention-btn')?.contains(target) || $('topbar-attention-btn')?.contains(target) || $('sb-activity-btn')?.contains(target))) return;
     closeAttentionPopover();
   });
 }
@@ -8594,7 +8639,7 @@ function openAppearanceDialog() {
 }
 
 // Export current session as Markdown
-function exportCurrentSessionMarkdown() {
+async function exportCurrentSessionMarkdown() {
   const s = thread();
   if (!s) { showRemoteToast('请先选择一个会话'); return; }
   const p = projectById(s.workspaceId);
@@ -8620,7 +8665,17 @@ function exportCurrentSessionMarkdown() {
     }
   }
   const safeName = String(s.title || 'telra-session').replace(/[\\/:*?"<>|\0-\x1f]+/g, '_').slice(0, 64) || 'telra-session';
-  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+  const markdown = lines.join('\n');
+  if (native) {
+    try {
+      const res = await action('saveTextFile', { name: `${safeName}.md`, data: markdown, ext: 'md' });
+      if (res?.saved) showRemoteToast(`已保存 ${safeName}.md`);
+    } catch (err: any) {
+      showRemoteToast('导出失败：' + message(err));
+    }
+    return;
+  }
+  const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -8686,6 +8741,7 @@ type DockFilesMode = 'changes' | 'tree';
 let dockFilesMode: DockFilesMode = 'changes';
 const workspaceGitCache = new Map<string, { ts: number; data: any }>();
 const workspaceTreeCache = new Map<string, { ts: number; entries: any[]; truncated: boolean }>();
+let dockSearchOverride: { workspaceId: string; query: string; entries: any[] } | null = null;
 let dockFilesBusy = false;
 let dockPreviewPath = '';
 let dockGitPollWs = '';
@@ -8883,13 +8939,17 @@ function renderDockFilesPanel() {
     if (listEl) listEl.replaceChildren(frag);
   } else {
     if (statusBox) statusBox.hidden = true;
+    const rawFilter = ($('dock-files-filter')?.value || '').trim();
+    const filterText = rawFilter.toLocaleLowerCase();
+    const override = dockSearchOverride && dockSearchOverride.workspaceId === p.id && dockSearchOverride.query === rawFilter ? dockSearchOverride : null;
     const cached = workspaceTreeCache.get(p.id);
-    if (!cached) {
+    if (!override && !cached) {
       if (listEl && !dockPreviewPath) listEl.replaceChildren(element('p', dockFilesBusy ? '正在加载项目文件…' : '暂无文件数据，点击刷新。', 'list-empty'));
       return;
     }
-    const filterText = ($('dock-files-filter')?.value || '').trim().toLocaleLowerCase();
-    const entries = cached.entries.filter(e => !filterText || e.path.toLocaleLowerCase().includes(filterText));
+    const entries = override
+      ? override.entries
+      : (cached?.entries || []).filter(e => !filterText || e.path.toLocaleLowerCase().includes(filterText));
     const frag = document.createDocumentFragment();
     for (const entry of entries.slice(0, 260)) {
       const row = element('button', undefined, 'dock-file-row');
@@ -8897,6 +8957,9 @@ function renderDockFilesPanel() {
       row.style.paddingLeft = `${8 + Math.max(0, (entry.depth - 1) * 14)}px`;
       row.title = entry.path;
       const labelSpan = element('span', entry.name, 'dock-file-name');
+      if (override && entry.path.includes('/')) {
+        labelSpan.append(element('span', entry.path.slice(0, entry.path.lastIndexOf('/')), 'dock-file-dir'));
+      }
       row.append(icon(entry.kind === 'dir' ? 'folder' : 'file'), labelSpan);
       if (entry.kind === 'file') {
         const cite = element('span', '引用', 'dock-file-cite');
@@ -8905,12 +8968,15 @@ function renderDockFilesPanel() {
         row.onclick = () => void openDockFilePreview(entry.path, 'read');
       } else {
         row.onclick = () => {
+          dockSearchOverride = null;
           if ($('dock-files-filter')) { $('dock-files-filter').value = entry.path + '/'; renderDockFilesPanel(); }
         };
       }
       frag.append(row);
     }
-    if (!entries.length) frag.append(element('p', filterText ? '未匹配到文件，按 Enter 执行全项目搜索。' : '目录为空。', 'list-empty'));
+    if (!entries.length) {
+      frag.append(element('p', override ? `全项目未找到包含「${rawFilter}」的文件。` : (filterText ? '未匹配到文件，按 Enter 执行全项目搜索。' : '目录为空。'), 'list-empty'));
+    }
     if (listEl) listEl.replaceChildren(frag);
   }
 }
@@ -9011,7 +9077,7 @@ function updateComposerPopup() {
     renderComposerPopup();
     return;
   }
-  const mentionMatch = beforeCaret.match(/(?:^|\s)@([^\s@]{1,64})$/);
+  const mentionMatch = beforeCaret.match(/(?:^|\s)@([^\s@]{0,64})$/);
   const p = currentInspectableProject();
   if (mentionMatch && p) {
     const term = mentionMatch[1]!.toLocaleLowerCase();
@@ -9024,7 +9090,7 @@ function updateComposerPopup() {
         })
         .catch(() => {});
     }
-    const files = (cached?.entries || []).filter(e => e.kind === 'file' && e.path.toLocaleLowerCase().includes(term)).slice(0, 10);
+    const files = (cached?.entries || []).filter(e => e.kind === 'file' && (!term || e.path.toLocaleLowerCase().includes(term))).slice(0, 10);
     composerSuggestions = files.map(f => ({
       key: f.path,
       iconName: 'file',
@@ -9068,11 +9134,15 @@ function handleComposerPopupKey(e: KeyboardEvent): boolean {
 function initMilestone5Controls() {
   applyChatAppearance(false);
   if ($('dock-tab-files')) $('dock-tab-files').onclick = () => setToolDockTab('files');
-  if ($('dock-files-mode-changes')) $('dock-files-mode-changes').onclick = () => { dockFilesMode = 'changes'; closeDockFilePreview(); void loadDockFilesPanel(false); };
-  if ($('dock-files-mode-tree')) $('dock-files-mode-tree').onclick = () => { dockFilesMode = 'tree'; closeDockFilePreview(); void loadDockFilesPanel(false); };
-  if ($('dock-files-refresh')) $('dock-files-refresh').onclick = () => { closeDockFilePreview(); void loadDockFilesPanel(true); };
+  if ($('dock-files-mode-changes')) $('dock-files-mode-changes').onclick = () => { dockFilesMode = 'changes'; dockSearchOverride = null; closeDockFilePreview(); void loadDockFilesPanel(false); };
+  if ($('dock-files-mode-tree')) $('dock-files-mode-tree').onclick = () => { dockFilesMode = 'tree'; dockSearchOverride = null; closeDockFilePreview(); void loadDockFilesPanel(false); };
+  if ($('dock-files-refresh')) $('dock-files-refresh').onclick = () => { dockSearchOverride = null; closeDockFilePreview(); void loadDockFilesPanel(true); };
   if ($('dock-files-filter')) {
-    $('dock-files-filter').oninput = () => renderDockFilesPanel();
+    $('dock-files-filter').oninput = () => {
+      const cur = ($('dock-files-filter')?.value || '').trim();
+      if (dockSearchOverride && dockSearchOverride.query !== cur) dockSearchOverride = null;
+      renderDockFilesPanel();
+    };
     $('dock-files-filter').onkeydown = (e: KeyboardEvent) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -9082,7 +9152,7 @@ function initMilestone5Controls() {
         void action('workspaceInspect', { workspaceId: p.id, action: 'searchFiles', query: q })
           .then(res => {
             const found = (res?.files || []).map((fp: string) => ({ name: fp.split('/').pop() || fp, path: fp, kind: 'file', depth: 1 }));
-            workspaceTreeCache.set(p.id, { ts: Date.now(), entries: found, truncated: false });
+            dockSearchOverride = { workspaceId: p.id, query: q, entries: found };
             renderDockFilesPanel();
           })
           .catch(err => showRemoteToast('搜索失败：' + message(err)));

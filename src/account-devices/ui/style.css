@@ -978,6 +978,7 @@ td .secondary { min-height: 29px; font-size: 12px; padding: 3px 8px; white-space
   #show-rail { display: inline-grid; }
   .topbar-update-pill:not([hidden]) { display: inline-flex; }
   .topbar { height: 50px; padding: 0 11px; gap: 6px; }
+  #export-session-btn, #appearance-btn { display: none; }
   .crumb { gap: 5px; }
   .crumb > .icon { display: none; }
   #target { max-width: 8ch; }

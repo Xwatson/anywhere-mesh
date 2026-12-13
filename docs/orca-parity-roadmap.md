@@ -45,3 +45,11 @@
 - [x] 内置 Chromium 浏览器多场景截屏审计（浅色 + 深色 + 命令面板 + 文件/Diff Dock + 活动收件箱 + 外观设置 + 斜杠命令 + 底部状态栏）并完成 3 项细节精修
 - [x] `npm run typecheck` + 全量 `npm test` + `publish-update.py` 隔离启动验收
 - [x] 升级版本至 `0.11.0`、提交到 `main`、发布三端热更新包及美区无中断服务端切换（继续保持 Claude 未启用）
+
+### Milestone 7（v0.11.1）：深度复查补漏与跨平台边界加固
+- [x] Electron 桌面端新增 `saveTextFile` 原生保存对话框 IPC（修复 `will-download` 拦截导致桌面端导出 Markdown 静默失败的问题）
+- [x] 修复 `workspace-inspect` 对 `(empty directory)` / `(no matches)` 占位符误判，优化 `git status -unormal` 与 26KB 限流 + 缺失头标记回退，防止大 Diff/变更触发 32KB 尾部裁剪丢失内容
+- [x] 修复桌面通知标题 78 字符截断以严格匹配 `contract.cjs` 80 字符上限，并补充 Web 端按需申请 `Notification.requestPermission()`
+- [x] 修复右侧文件树全仓搜索污染 `workspaceTreeCache` 的问题，切换项目自动重置搜索态；AI 回合结束自动失效并刷新 Git 变更缓存与状态栏计数
+- [x] 统一发送按钮与回车键的 `/` 斜杠命令执行及历史记录，`@` 文件补全支持 0 字符立即弹出，保护 macOS 多行输入 `Option+↑/↓`，窄屏顶栏精简防挤压
+
