@@ -2692,9 +2692,10 @@ function renderSequenceItems(
       const span = items.slice(idx, end);
       const isTrailingActive = ctx.isActiveSegment && end === items.length;
       if (span.length >= 2 && hasTool) {
-        const firstSeq = span[0].seq ?? idx;
-        const firstId = span[0].event?.id ?? firstSeq;
-        const runKey = `run-${firstSeq}-${firstId}`;
+        // Pagination prepends to settled runs, while live runs grow at the end.
+        const anchor = ctx.compactProse ? span[span.length - 1] : span[0];
+        const anchorSeq = anchor.seq ?? idx;
+        const runKey = `run-${anchorSeq}-${anchor.event?.id ?? anchorSeq}`;
         target.append(buildWorkRunNode(runKey, span, {
           isLive: isTrailingActive,
           expandedRuns: ctx.expandedRuns,
@@ -2851,13 +2852,13 @@ export function renderThread(
 
   // 1. Normalize raw rows into logical timeline entries and segment into turns by user_message
   type LogicalItem = { type: string; event: any; seq: any; ts: any; endRowIdx: number; text?: string; group?: string };
-  type TurnSegment = { id: string; userItem: LogicalItem | null; body: LogicalItem[]; turnEnds: LogicalItem[] };
+  type TurnSegment = { userItem: LogicalItem | null; body: LogicalItem[]; turnEnds: LogicalItem[] };
 
   const segments: TurnSegment[] = [];
   let currentSeg: TurnSegment | null = null;
-  const ensureSeg = (fallbackSeq: any): TurnSegment => {
+  const ensureSeg = (): TurnSegment => {
     if (!currentSeg) {
-      currentSeg = { id: `turn-head-${fallbackSeq ?? 0}`, userItem: null, body: [], turnEnds: [] };
+      currentSeg = { userItem: null, body: [], turnEnds: [] };
       segments.push(currentSeg);
     }
     return currentSeg;
@@ -2867,14 +2868,13 @@ export function renderThread(
     const { event, seq, ts } = rows[i];
     if (event.type === 'user_message') {
       currentSeg = {
-        id: `turn-${event.requestId || seq || i}`,
         userItem: { type: 'user_message', event, seq, ts, endRowIdx: i },
         body: [],
         turnEnds: [],
       };
       segments.push(currentSeg);
     } else if (event.type === 'thinking' && event.text) {
-      ensureSeg(seq).body.push({ type: 'thinking', event, seq, ts, endRowIdx: i });
+      ensureSeg().body.push({ type: 'thinking', event, seq, ts, endRowIdx: i });
     } else if (event.type === 'assistant_text') {
       let text = event.text;
       const group = String(event.id).replace(/-\d+$/, '');
@@ -2882,22 +2882,22 @@ export function renderThread(
       while (rows[endIdx + 1]?.event.type === 'assistant_text' && String(rows[endIdx + 1].event.id).replace(/-\d+$/, '') === group) {
         text += rows[++endIdx].event.text;
       }
-      ensureSeg(seq).body.push({ type: 'assistant_text', event, seq, ts, endRowIdx: endIdx, text, group });
+      ensureSeg().body.push({ type: 'assistant_text', event, seq, ts, endRowIdx: endIdx, text, group });
       i = endIdx;
     } else if (event.type === 'assistant_media' && Array.isArray(event.images) && event.images.length) {
-      ensureSeg(seq).body.push({ type: 'assistant_media', event, seq, ts, endRowIdx: i });
+      ensureSeg().body.push({ type: 'assistant_media', event, seq, ts, endRowIdx: i });
     } else if (event.type === 'question_prompt' && Array.isArray(event.questions) && event.questions.length) {
-      ensureSeg(seq).body.push({ type: 'question_prompt', event, seq, ts, endRowIdx: i });
+      ensureSeg().body.push({ type: 'question_prompt', event, seq, ts, endRowIdx: i });
     } else if (event.type === 'question_answer') {
       // Rendered inline inside the matching question_prompt card.
     } else if (event.type === 'tool_call' && latest.get(event.id) === seq) {
-      ensureSeg(seq).body.push({ type: 'tool_call', event, seq, ts, endRowIdx: i });
+      ensureSeg().body.push({ type: 'tool_call', event, seq, ts, endRowIdx: i });
     } else if (event.type === 'context_compacted') {
-      ensureSeg(seq).body.push({ type: 'context_compacted', event, seq, ts, endRowIdx: i });
+      ensureSeg().body.push({ type: 'context_compacted', event, seq, ts, endRowIdx: i });
     } else if (event.type === 'turn_notice') {
-      ensureSeg(seq).body.push({ type: 'turn_notice', event, seq, ts, endRowIdx: i });
+      ensureSeg().body.push({ type: 'turn_notice', event, seq, ts, endRowIdx: i });
     } else if (event.type === 'turn_end') {
-      const seg = ensureSeg(seq);
+      const seg = ensureSeg();
       seg.turnEnds.push({ type: 'turn_end', event, seq, ts, endRowIdx: i });
     }
   }
@@ -2928,7 +2928,7 @@ export function renderThread(
     const isActiveSeg = isLastSeg && hasActiveTurn;
     const lastTurnEnd = seg.turnEnds.length ? seg.turnEnds[seg.turnEnds.length - 1]! : null;
     const hasRunningTool = seg.body.some(it => it.type === 'tool_call' && it.event.status === 'running');
-    const isSettled = Boolean(lastTurnEnd) && !isActiveSeg && !hasRunningTool;
+    const isSettled = lastTurnEnd && !isActiveSeg && !hasRunningTool;
 
     if (!isSettled) {
       // Active / unsettled turn: show intermediate prose & group contiguous tools+thoughts into Work Runs
@@ -2999,9 +2999,11 @@ export function renderThread(
         undefined,
         'turn-fold' + (turnFailed || failedCount > 0 ? ' has-issue' : ''),
       );
-      det.dataset.turn = seg.id;
-      det.open = expandedTurns.has(seg.id);
-      bindDisclosureToggle(det, disclosureState?.turns, seg.id);
+      // The turn's beginning can change as older pages arrive.
+      const turnKey = `turn-end-${lastTurnEnd.seq}`;
+      det.dataset.turn = turnKey;
+      det.open = expandedTurns.has(turnKey);
+      bindDisclosureToggle(det, disclosureState?.turns, turnKey);
 
       const summary = element('summary', undefined, 'turn-fold-summary');
       const leadIcon = foldedTools.length > 0

@@ -216,6 +216,30 @@ test('renderThread collapses active contiguous tools+thinking into Work Run and 
   });
 });
 
+test('prepending older tools and the user message keeps a partially loaded turn expanded', () => {
+  withMockDocument(() => {
+    const container = new MockNode('div');
+    const disclosureState = { turns: new Set<string>(), runs: new Set<string>() };
+    const rows = [
+      { type: 'user_message', requestId: 'req', text: '查一下' },
+      ...['a', 'b', 'c'].map(id => ({ type: 'tool_call', id, name: 'workspace_search', status: 'completed' })),
+      { type: 'assistant_text', id: 'reply', text: '已查到' },
+      { type: 'turn_end', ok: true },
+    ].map((event, i) => ({ seq: i + 1, event }));
+    renderThread(container, rows.slice(2), { disclosureState });
+    for (const selector of ['.turn-fold', '.work-run']) {
+      const node = container.querySelectorAll(selector)[0]!;
+      node.open = true;
+      node.dispatchEvent('toggle');
+    }
+    for (const start of [1, 0]) {
+      renderThread(container, rows.slice(start), { disclosureState });
+      assert.equal(container.querySelectorAll('.turn-fold')[0]!.open, true);
+      assert.equal(container.querySelectorAll('.work-run')[0]!.open, true);
+    }
+  });
+});
+
 test('renderThread keeps plain Q&A unfold-free and keeps questions, media, and failures visible outside Turn Fold', () => {
   withMockDocument(() => {
     const container = new MockNode('div');

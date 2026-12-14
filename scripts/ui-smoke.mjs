@@ -28,6 +28,16 @@ async function exercise() {
   };
   const slash = command => { type('draft', command); click('send'); };
   await until(() => $('events')?.innerText.includes('TypeScript'), 'open session');
+  const view = $('timeline');
+  const latest = () => doc.querySelector('[data-request-id="r3"]');
+  const top = () => latest().getBoundingClientRect().top;
+  assert(view.scrollTop > 0 && !doc.querySelector('[data-request-id="r2"]'), 'start on latest page');
+  view.scrollTop = 0;
+  const originalTop = top();
+  await until(() => doc.querySelector('[data-request-id="r2"]') && !$('load-older').disabled, 'single upward scroll through folded pages');
+  assert(Math.abs(top() - originalTop) <= 1, 'prepend moved the current message');
+  assert(doc.querySelectorAll('#events > .turn-fold:not([open])').length === 1, 'keep tools folded');
+  assert(!$('events').innerText.includes('较早的回答'), 'stop once there is enough history to scroll');
   for (const width of [320, 360, 390, 500]) {
     frame.width = width;
     await sleep(100);
@@ -116,6 +126,8 @@ async function exercise() {
   type('password', 'test-only');
   click('login-submit');
   await until(() => !$('app').hidden && $('events').innerText.includes('TypeScript'), 'second login');
+  await until(() => latest() && !$('load-older').disabled, 'fill short initial page');
+  assert(view.scrollTop > 0 && Math.abs(view.scrollHeight - view.clientHeight - view.scrollTop) <= 1, 'initial fill stays pinned');
   click('new-chat');
   recall();
   assert(!$('draft').value && !$('dock-mem-key').value, 'account isolation');
@@ -125,7 +137,13 @@ const events = [
   { type: 'user_message', text: '第一条消息', requestId: 'r1' },
   { type: 'assistant_text', text: '较早的回答', id: 'first-0' },
   { type: 'turn_end', ok: true },
-  { type: 'user_message', text: '用户消息', requestId: 'r2' },
+  { type: 'user_message', text: '用户消息\n'.repeat(36), requestId: 'r2' },
+  ...Array.from({ length: 9 }, (_, i) => ({
+    type: 'tool_call', id: 'tool-' + i, name: 'workspace_read_file', status: 'completed', output: 'ok',
+  })),
+  { type: 'assistant_text', text: '上一次回复', id: 'middle-0' },
+  { type: 'turn_end', ok: true },
+  { type: 'user_message', text: '最新问题\n'.repeat(36), requestId: 'r3' },
   { type: 'assistant_text', text: '使用 TypeScript 编写', id: 'last-0' },
   { type: 'turn_end', ok: true },
 ].map((event, i) => ({ event, seq: i + 1, ts: Date.now() }));
@@ -174,7 +192,9 @@ const server = createServer(async (req, res) => {
   if (pathname.endsWith('/events')) {
     const before = Number(searchParams.get('beforeSeq'));
     const after = Number(searchParams.get('afterSeq'));
-    const page = before ? events.filter(e => e.seq < before).slice(-3) : events.slice(after, after + 3);
+    // The second account opens on a tail too short to produce a scroll event.
+    const limit = user?.id === 2 && before > events.length ? 2 : 3;
+    const page = before ? events.filter(e => e.seq < before).slice(-limit) : events.slice(after, after + 3);
     return json({
       sessionId: session.id, workspaceId: 'demo', historyEpoch: 'abc', events: page,
       firstSeq: page[0]?.seq ?? 0, throughSeq: page.at(-1)?.seq ?? after,
@@ -236,7 +256,7 @@ const timer = setTimeout(() => result.reject(Error('UI test timeout: ' + diagnos
 try {
   const message = await result.promise;
   if (message !== 'OK') throw Error(message);
-  console.log('Passed: narrow layouts, search, export, MCP, skills, file pagination, attachment recovery, delayed creation, account isolation');
+  console.log('Passed: folded history pagination, narrow layouts, search, export, MCP, skills, file pagination, attachment recovery, delayed creation, account isolation');
 } finally {
   clearTimeout(timer);
   if (chrome.pid && chrome.exitCode === null) {

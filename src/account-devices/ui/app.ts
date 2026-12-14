@@ -1168,7 +1168,10 @@ function applyEventPage(page, target) {
   }
   renderContextMeter();
   schedulePersistCurrentSession(turnEnded ? 0 : 350);
-  if (turnEnded) void refresh();
+  if (turnEnded) {
+    fillShortTimeline();
+    void refresh();
+  }
 }
 
 function renderConnectProgress() {
@@ -1463,7 +1466,7 @@ const timelineScroller = createTimelineAutoScroll($('timeline'), {
     hideLinkHover();
     hideLinkMenu();
     updateScrollBottomBtn();
-    if (info.scrollingUp && info.scrollTop <= 72 && hasOlder && !loadingOlder && online && tab === 'chat') {
+    if (info.scrollingUp && !info.followBottom && info.scrollTop <= Math.min(240, info.clientHeight / 2) && hasOlder && !loadingOlder && online && tab === 'chat') {
       void loadOlderHistory();
     }
   },
@@ -4256,6 +4259,20 @@ function render() {
   ensureStream();
 }
 
+function renderHistoryRows(events, next) {
+  renderThread(events, next, {
+    sessionId: selected,
+    isWeb: !native,
+    liveToolOutput: live.toolOutput,
+    hasActiveTurn: Boolean(thread()?.activeTurn),
+    questionDrafts,
+    questionMeta,
+    workspaceRoot: currentWorkspaceRoot(),
+    disclosureState: disclosureStateFor(selected),
+  });
+  hydrateDeferredMedia(events);
+}
+
 function drawHistory(next, fromStart = false, { force = false, scrollToBottom = false } = {}) {
   const selection = document.getSelection(), events = $('events'), view = $('timeline');
   const hasEventsSelection = Boolean(selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(events));
@@ -4279,16 +4296,7 @@ function drawHistory(next, fromStart = false, { force = false, scrollToBottom = 
   }
   const shouldPin = fromStart || scrollToBottom;
   const shouldFollow = shouldPin || timelineScroller.isFollowing() || timelineScroller.hasPendingScrollBottom() || pendingScrollBottom;
-  renderThread(events, next, {
-    sessionId: selected,
-    isWeb: !native,
-    liveToolOutput: live.toolOutput,
-    hasActiveTurn: Boolean(thread()?.activeTurn),
-    questionDrafts,
-    questionMeta,
-    workspaceRoot: currentWorkspaceRoot(),
-    disclosureState: disclosureStateFor(selected),
-  });
+  renderHistoryRows(events, next);
   if (focusRestore) {
     const targetInput = events.querySelector(
       `.ai-question-card[data-question-id="${CSS.escape(focusRestore.questionId)}"] .q-other-input[data-qid="${CSS.escape(focusRestore.qid)}"]`
@@ -4300,7 +4308,6 @@ function drawHistory(next, fromStart = false, { force = false, scrollToBottom = 
       }
     }
   }
-  hydrateDeferredMedia(events);
   if (!$('thread-search-bar').hidden && $('thread-search-input').value.trim()) {
     threadSearch.match($('thread-search-input').value, true);
   } else if (shouldPin) scrollTimelineToBottom(view, { pin: true });
@@ -4366,6 +4373,7 @@ function applyHistoryState(nextState, target, { fromStart = false, persist = tru
   historyDirty = !drawHistory(effectiveRows(target.id, rows), fromStart, { force: hasNewUserMsg });
   ensureStream();
   if (persist) persistCurrentSession(target);
+  fillShortTimeline();
 }
 async function syncHistory({ forceCheck = false, manualRetry = false } = {}) {
   const target = thread(), stamp = generation;
@@ -4555,38 +4563,61 @@ async function syncHistory({ forceCheck = false, manualRetry = false } = {}) {
   return historySyncPromise;
 }
 
-async function loadOlderHistory() {
-  const target = thread(), stamp = generation;
+function fillShortTimeline() {
+  const view = $('timeline');
+  if (hasOlder && !historyDirty && timelineScroller.isFollowing() && isTimelineVisible(view)
+      && view.clientHeight > 0 && view.scrollHeight <= view.clientHeight + 1) {
+    void loadOlderHistory({ fill: true });
+  }
+}
+
+async function loadOlderHistory({ fill = false } = {}) {
+  const target = thread(), stamp = generation, view = $('timeline');
   if (!target || !hasOlder || firstSeq <= 1 || loadingOlder || !online) return;
   loadingOlder = true;
+  if (!fill) timelineScroller.unpin();
   updateOlderUI();
+  const startSeq = firstSeq;
   try {
-    const page = await action('historyBefore', { sessionId: target.id, beforeSeq: firstSeq });
-    if (generation !== stamp || tab !== 'chat' || selected !== target.id) return;
-    validateServerPage(page, target);
-    const merged = mergeOlderPage(currentHistoryRecord(target), page);
-    if (merged.status === 'resync_needed') {
-      resetHistory();
-      await syncHistory({ forceCheck: true });
-      return;
-    }
-    if (merged.status === 'merged' && (merged.prependedCount ?? 0) > 0) {
-      const view = $('timeline');
+    // A byte-limited page can fit entirely inside the existing collapsed turn.
+    // Keep fetching until there's room to scroll, with a bounded request budget.
+    const maxPages = fill ? 8 : 16;
+    for (let i = 0; i < maxPages; i++) {
+      const beforeSeq = firstSeq;
+      const page = await action('historyBefore', { sessionId: target.id, beforeSeq });
+      if (generation !== stamp || tab !== 'chat' || selected !== target.id || firstSeq !== beforeSeq) return;
+      validateServerPage(page, target);
+      const merged = mergeOlderPage(currentHistoryRecord(target), page);
+      if (merged.status === 'resync_needed') {
+        resetHistory();
+        await syncHistory({ forceCheck: true });
+        return;
+      }
+      if (merged.status === 'exhausted') {
+        hasOlder = false;
+        break;
+      }
+      if (!merged.state || merged.state.firstSeq >= beforeSeq) break;
+
       const prevHeight = view.scrollHeight;
       const prevTop = view.scrollTop;
-      timelineScroller.unpin();
       rows = merged.state.events;
       firstSeq = merged.state.firstSeq;
       seq = merged.state.throughSeq;
       hasOlder = merged.state.hasOlder;
-      renderThread($('events'), effectiveRows(target.id, rows), { sessionId: selected, isWeb: !native, liveToolOutput: live.toolOutput, hasActiveTurn: Boolean(thread()?.activeTurn), questionDrafts, questionMeta, workspaceRoot: currentWorkspaceRoot(), disclosureState: disclosureStateFor(selected) });
-      hydrateDeferredMedia($('events'));
-      view.scrollTop = prevTop + (view.scrollHeight - prevHeight);
-      timelineScroller.syncPosition();
-      updateScrollBottomBtn();
-      persistCurrentSession(target);
-    } else {
-      hasOlder = false;
+      updateOlderUI();
+      renderHistoryRows($('events'), effectiveRows(target.id, rows));
+      if (timelineScroller.isFollowing()) {
+        scrollTimelineToBottom(view);
+      } else {
+        view.scrollTop = prevTop + (view.scrollHeight - prevHeight);
+        timelineScroller.syncPosition();
+        updateScrollBottomBtn();
+      }
+      if (!hasOlder || !online || !isTimelineVisible(view) || view.clientHeight <= 0) break;
+      if (timelineScroller.isFollowing()) {
+        if (!fill || view.scrollHeight > view.clientHeight + 1) break;
+      } else if (view.scrollTop >= view.clientHeight) break;
     }
   } catch (error: any) {
     if (generation === stamp && String(error.message).includes('LOGIN_REQUIRED')) { loginView(); return; }
@@ -4594,6 +4625,7 @@ async function loadOlderHistory() {
     if (generation === stamp) {
       loadingOlder = false;
       updateHistoryUI();
+      if (firstSeq < startSeq) schedulePersistCurrentSession(0);
     }
   }
 }
