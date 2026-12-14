@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import json
+import os
+import subprocess
 from pathlib import Path
 import shutil
 import zipfile
@@ -18,10 +20,11 @@ payload = dest / "payload"
 payload.mkdir()
 release = hashlib.sha256()
 version = json.loads((src / "package.json").read_text(encoding="utf-8"))["version"]
-native_cs_hash = hashlib.sha256()
-for cs_name in ("WorkspaceSnapshot.cs", "PeerHost.cs", "TaskHost.cs", "LoginProtection.cs"):
-    native_cs_hash.update((Path(__file__).with_name(cs_name)).read_bytes())
-runtime_abi = f"e45.3.3-n24.21.0-et2.6.4-win-{native_cs_hash.hexdigest()[:8]}"
+runtime_hash = hashlib.sha256()
+for resource_name in ("WorkspaceSnapshot.cs", "PeerHost.cs", "TaskHost.cs", "LoginProtection.cs",
+                      "brand-exe.mjs", "icon-512.png"):
+    runtime_hash.update((Path(__file__).with_name(resource_name)).read_bytes())
+runtime_abi = f"e45.3.3-n24.21.0-et2.6.4-win-{runtime_hash.hexdigest()[:8]}"
 
 def pinned(name, expected):
     archive = args.archives / name
@@ -34,7 +37,6 @@ def pinned(name, expected):
 
 with pinned("electron-v45.3.3-win32-x64.zip", "49dd2d3875944f08de03d34595cd30093c588b9edcabb41a0ac481028a3a5a8a") as z:
     z.extractall(payload)
-(payload / "electron.exe").rename(payload / "Telra.exe")
 resources = payload / "resources"
 tools = resources / "tools"
 tools.mkdir()
@@ -75,5 +77,10 @@ release.update(ca)
 with Image.open(Path(__file__).with_name("icon-512.png")) as im:
     im.convert("RGBA").save(resources / "Telra.ico", sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)], bitmap_format="bmp")
 release.update((resources / "Telra.ico").read_bytes())
+subprocess.run([
+    os.environ.get("NODE_BIN") or "node", Path(__file__).with_name("brand-exe.mjs"),
+    payload / "electron.exe", resources / "Telra.ico", payload / "Telra.exe", version,
+], check=True)
+(payload / "electron.exe").unlink()
 shutil.copyfile(Path(__file__).with_name("setup.nsi"),dest / "setup.nsi")
 (dest / "release.nsh").write_text(f'!define RELEASE "{release.hexdigest()[:16]}"\n!define VERSION "{version}"\n')

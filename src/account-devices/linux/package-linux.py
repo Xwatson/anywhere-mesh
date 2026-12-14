@@ -171,7 +171,7 @@ def main():
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parents[3]
-    modules = repo_root / "src"
+    modules = repo_root / "dist" / "src"
 
     ws_integrity = "sha512-" + base64.b64encode(hashlib.sha512(args.ws.read_bytes()).digest()).decode()
     if ws_integrity != WS_INTEGRITY:
@@ -232,7 +232,9 @@ def main():
         # 4. Copy deployment CA cert & app icon
         (tools / "ca.crt").write_bytes(ca_bytes)
         (tools / "ca.crt").chmod(0o644)
-        shutil.copyfile(modules / "account-devices/ui/icon-512.png", resources / "Telra.png")
+        shutil.copyfile(repo_root / "src/account-devices/ui/icon-512.png", resources / "Telra.png")
+
+        subprocess.run([str(tools / "node"), "scripts/build-runtime.ts"], cwd=repo_root, check=True)
 
         # 5. Populate resources/app with JS sources + ws
         app_src = resources / "app"

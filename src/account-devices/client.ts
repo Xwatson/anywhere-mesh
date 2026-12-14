@@ -9,7 +9,7 @@ import { grantFor } from '../execution/grants.ts';
 import { Rpc } from '../execution/rpc.ts';
 import { CAPABILITIES, TERMINAL } from '../execution/protocol.ts';
 import { makeLauncher, register } from '../desktop-commander/adapter.ts';
-import { readProjectMcpConfigForImport } from '../workspace/project-discovery.ts';
+import { cachedProjectContext, scheduleProjectDiscovery, invalidateProjectDiscoveryCache, readProjectMcpConfigForImport } from '../workspace/project-discovery.ts';
 import contract from './contract.cjs';
 import { rememberedLogin } from './remembered-login.ts';
 
@@ -298,6 +298,7 @@ export class DeviceClient {
   }
   setMode(p: any, mode: string) {
     if (this.modes && !this.modes.includes(mode)) throw Error('UNSUPPORTED_DEVICE_PERMISSION');
+    if (p.agent.grant.mode !== mode) invalidateProjectDiscoveryCache(p.path);
     if (p.agent.grant.mode !== mode) p.agent.control('setMode', { requestId: randomUUID(), expectedVersion: p.agent.grant.grantVersion, mode });
     return { mode: p.agent.grant.mode };
   }
@@ -441,20 +442,33 @@ export class DeviceClient {
       const grant = grantFor({ deviceId: signed.deviceId, accountId: String(signed.user.id), workspaceId: mapped.id }, 'revoked', 1);
       const workspaceCtx = { workspaceId: mapped.id, localId: root.localId, workspaceRoot: root.path };
       const launch = this.launcher({ workspaceRoot: root.path, rootIdentity: root.inode, stateDir, guardedFiles: true, workspaceId: mapped.id, localId: root.localId });
-      const agent = new LocalAgent(store, grant, {
+      const canScan = (): boolean => {
+        const current = this.locals.get(mapped.id);
+        if (!current?.available || current.agent !== agent || current.agent.grant.revoked) return false;
+        try { return this.identifyRoot(root.path) === root.inode; }
+        catch { return false; }
+      };
+      const agent: LocalAgent = new LocalAgent(store, grant, {
         stateDir,
         maxChildren: 1,
         workspace: {
           label: root.label,
           reliability: true,
           sandbox: this.sandbox,
-          ...(this.getSandbox ? { getSandbox: () => this.getSandbox(workspaceCtx) } : {}),
+          ...(this.getSandbox ? { getSandbox: () => {
+            if (!this.locals.get(mapped.id)?.available) return { supportedTools: [] };
+            const discovered = scheduleProjectDiscovery(root.path, canScan, () => agent.emit('changed'));
+            return this.getSandbox({ ...workspaceCtx, discovered });
+          } } : {}),
           ...(this.onGrantChange ? { onGrantChange: (g: any) => this.onGrantChange(g, stateDir) } : {}),
-          ...(this.onClose ? { onClose: () => this.onClose(stateDir) } : {}),
+          onClose: () => {
+            invalidateProjectDiscoveryCache(root.path);
+            return this.onClose?.(stateDir);
+          },
         },
         launcher: (op: any, g: any) => { if (this.identifyRoot(root.path) !== root.inode) throw Error('WORKSPACE_ROOT_CHANGED'); return launch(op, g); },
       });
-      const local: any = { agent, store, id: mapped.id, localId: root.localId, path: root.path, label: root.label, stateDir, available };
+      const local: any = { agent, store, id: mapped.id, localId: root.localId, path: root.path, inode: root.inode, label: root.label, stateDir, available };
       if (freshLogin) this.setMode(local, 'revoked');
       this.locals.set(mapped.id, local);
       agent.on('changed', () => local.rpc?.notify('changed', {}));
@@ -781,14 +795,15 @@ export class DeviceClient {
     }
     if (method === 'pluginsImportProjectMcp') {
       if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
-      const local = this.locals.get(p.workspaceId);
-      if (!local) throw Error('ONLY_ON_BOUND_DEVICE');
+      const local = this.local(p.workspaceId);
+      if (local.agent.grant.revoked) throw Error('LOCAL_PERMISSION_REQUIRED');
+      if (this.identifyRoot(local.path) !== local.inode) throw Error('WORKSPACE_ROOT_CHANGED');
       const entries = readProjectMcpConfigForImport(local.path, {
         serverName: p.serverName ?? null,
         sourceFile: p.sourceFile ?? null,
       });
       if (!Object.keys(entries).length) throw Error('PROJECT_MCP_NOT_FOUND');
-      return this.pluginManager.importJson(JSON.stringify({ mcpServers: entries }));
+      return this.pluginManager.importJson(JSON.stringify({ mcpServers: entries }), undefined, local.id);
     }
     if (method === 'pluginsInstallPreset') {
       if (!this.pluginManager) throw Error('PLUGINS_NOT_AVAILABLE');
@@ -970,6 +985,13 @@ export class DeviceClient {
         continue;
       }
       project.localMode = local.agent.grant.mode;
+      delete project.projectMcpConfigs;
+      if (local.agent.grant.revoked) {
+        delete project.projectSkills;
+        delete project.plugins;
+      } else if (this.pluginManager && local.available) {
+        project.projectMcpConfigs = cachedProjectContext(local.path).mcpConfigs;
+      }
       const localUnknown = local.agent.journal.all('ops').filter(o => o.state === 'unknown').length;
       project.unknownCount = Math.max(project.unknownCount ?? 0, localUnknown);
       if (this.modes) project.localModes = this.modes;

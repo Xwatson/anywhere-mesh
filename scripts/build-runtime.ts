@@ -1,13 +1,12 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { transform } from 'esbuild';
+import { build, transform } from 'esbuild';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SRC = join(ROOT, 'src');
 const DIST = join(ROOT, 'dist');
 const args = new Set(process.argv.slice(2));
-const doUi = args.has('--ui') || (!args.has('--client'));
 const doClient = args.has('--client') || (!args.has('--ui'));
 
 const REL_TS_IMPORT_RE = /(from\s+['"]|import\s*\(\s*['"]|import\s+['"]|new\s+URL\(\s*['"])(\.\.?\/[^'"\n]+?)\.ts(['"])/g;
@@ -43,7 +42,16 @@ async function buildUi(): Promise<void> {
     const srcPath = join(uiSrc, entry.name);
     if (entry.name.endsWith('.ts') && !entry.name.endsWith('.d.ts') && !entry.name.endsWith('.test.ts')) {
       const outPath = join(uiOut, entry.name.replace(/\.ts$/, '.js'));
-      await compileTsFile(srcPath, outPath, '.js', 'es2022');
+      if (entry.name === 'app.ts') {
+        // Bundle private UI modules into app.js, keeping the existing desktop and WAN asset lists.
+        const result = await build({
+          entryPoints: [srcPath], write: false, bundle: true, format: 'esm', target: 'es2022',
+          external: ['./thread.ts', './session-cache.ts'],
+        });
+        writeFileSync(outPath, rewriteImports(result.outputFiles[0]!.text, '.js'), 'utf8');
+      } else {
+        await compileTsFile(srcPath, outPath, '.js', 'es2022');
+      }
       compiled++;
     } else if (!entry.name.endsWith('.d.ts') && !entry.name.endsWith('.test.ts')) {
       copyFileSync(srcPath, join(uiOut, entry.name));
@@ -99,7 +107,6 @@ async function buildClient(): Promise<void> {
   }
   // Mirror compiled UI into dist/src/account-devices/ui
   const uiOut = join(DIST, 'ui');
-  if (!existsSync(uiOut)) await buildUi();
   const mirrorUi = join(srcOut, 'account-devices', 'ui');
   ensureDir(mirrorUi);
   for (const entry of readdirSync(uiOut, { withFileTypes: true })) {
@@ -108,5 +115,5 @@ async function buildClient(): Promise<void> {
   console.log(`build:client -> ${relative(ROOT, srcOut)} (${stats.ts} ts compiled, ${stats.copied} files copied)`);
 }
 
-if (doUi) await buildUi();
+await buildUi();
 if (doClient) await buildClient();

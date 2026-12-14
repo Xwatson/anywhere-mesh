@@ -161,6 +161,28 @@ try {
     $shortcut=Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Telra.lnk'
     $target=(New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
     if ($target -notlike "$env:LOCALAPPDATA\Programs\AnywhereMesh\app-*\Telra.exe") {throw 'Expected installed shortcut'}
+    # Electron registers the notification shortcut with the EXE product name and icon.
+    $versionInfo=(Get-Item -LiteralPath $target).VersionInfo
+    if ($versionInfo.ProductName -ne 'Telra' -or $versionInfo.FileDescription -ne 'Telra') {
+        throw 'Expected Telra notification sender metadata'
+    }
+    $actualIcon=[Drawing.Icon]::ExtractAssociatedIcon($target)
+    $iconPath=Join-Path (Split-Path $target) 'resources\Telra.ico'
+    $expectedIcon=[Drawing.Icon]::new($iconPath,$actualIcon.Size)
+    $actual=$actualIcon.ToBitmap()
+    $expected=$expectedIcon.ToBitmap()
+    try {
+        for ($y=0;$y -lt $actual.Height;$y++) {
+            for ($x=0;$x -lt $actual.Width;$x++) {
+                if ($actual.GetPixel($x,$y).ToArgb() -ne $expected.GetPixel($x,$y).ToArgb()) {
+                    throw 'Expected embedded Telra notification icon'
+                }
+            }
+        }
+    } finally {
+        $actual.Dispose();$expected.Dispose();$actualIcon.Dispose();$expectedIcon.Dispose()
+    }
+    $state.checks+='notification-sender'
     if ($fresh) { $proc=Launch-Fresh } else {
     Start-Process -FilePath $shortcut
     $proc=Wait-For 'installed desktop window' { Get-Process -Name 'Telra' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $target -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1 }

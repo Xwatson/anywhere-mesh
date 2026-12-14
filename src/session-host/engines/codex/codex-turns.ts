@@ -3,6 +3,7 @@ import { createConnection } from 'node:net';
 import { once } from 'node:events';
 import { extname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { CodexReplay } from './codex-replay.ts';
 import { CodexAppServer } from './codex-app-server.ts';
 import { CATALOG, browserInstructions, isPluginToolName, listTools, normalize, pluginInstructions, projectSkillsInstructions } from '../../../workspace/catalog.ts';
 import { assertIdentity } from '../../../execution/grants.ts';
@@ -68,7 +69,18 @@ const workspaceNames = new Set(CATALOG.map((tool) => tool.name));
 const failure = (text: string) => ({ success: false, contentItems: [{ type: 'inputText', text }] });
 const turnScope = (t: any) => ({ sessionId: t.sessionId, turnId: t.binding.turnId, turnEpoch: t.binding.turnEpoch });
 
+const CONTEXT_EXCEEDED = 'CODEX_CONTEXT_WINDOW_EXCEEDED';
+
+function contextExceeded(error: any): boolean {
+  const code = error?.codexErrorInfo ?? error?.codex_error_info ?? error?.code;
+  if (code === 'contextWindowExceeded' || code === 'context_window_exceeded') return true;
+  const message = typeof error === 'string' ? error : error?.message;
+  return typeof message === 'string' && (message === CONTEXT_EXCEEDED ||
+    /context_window_exceeded|contextWindowExceeded|ran out of room in the model['’]s context window|maximum context length is/i.test(message));
+}
+
 function formatCodexInterruptLabel(error: unknown): string {
+  if (error === CONTEXT_EXCEEDED) return 'Codex 上下文已满。下次发送时会用精简历史恢复会话，请先核对工具记录，避免重复操作。';
   if (error === 'CODEX_IDLE_TIMEOUT') return 'Codex 回合中断：长时间无响应（CODEX_IDLE_TIMEOUT）';
   if (error === 'CODEX_MAX_TURN_TIMEOUT') return 'Codex 回合中断：达到单回合最大时长上限（CODEX_MAX_TURN_TIMEOUT）';
   return 'Codex 回合中断，请查看工具记录后重新发送。';
@@ -898,38 +910,36 @@ export class CodexTurns implements TurnEngine {
 
   async restoreConversation(app: CodexAppServer, threadId: string, t: any): Promise<void> {
     const before = t.historyBefore ?? 0;
-    let cursor = 0;
+    const history = new CodexReplay();
     const promptMap = new Map<string, any>();
+    let cursor = 0;
+    let pages = 0;
     while (cursor < before) {
       const page = this.db.page(t.sessionId, cursor);
-      if (!page.events.length) throw Error('SESSION_HISTORY_INCOMPLETE');
-      const items: any[] = [];
+      if (!page.events.length || page.throughSeq <= cursor) throw Error('SESSION_HISTORY_INCOMPLETE');
       for (const { seq, event } of page.events) {
         if (seq > before) break;
-        if (event.type === 'user_message' || event.type === 'assistant_text') {
-          const user = event.type === 'user_message';
-          items.push({
-            type: 'message',
-            role: user ? 'user' : 'assistant',
-            content: [{ type: user ? 'input_text' : 'output_text', text: user ? describeAttachments(event.text, [], event.localFiles) : event.text }],
-          });
+        if (event.type === 'user_message') {
+          history.message(seq, 'user', describeAttachments(event.text, [], event.localFiles));
+        } else if (event.type === 'assistant_text') {
+          history.message(seq, 'assistant', event.text);
         } else if (event.type === 'tool_call' && ['completed', 'failed'].includes(event.status)) {
-          items.push(
-            { type: 'function_call', call_id: event.id, name: event.name, arguments: JSON.stringify(event.input ?? {}) },
-            { type: 'function_call_output', call_id: event.id, output: event.output || event.status },
-          );
+          history.tool(seq, event);
         } else if (event.type === 'question_prompt') {
           promptMap.set(event.id, event);
           const txt = formatQuestionPromptTranscript(event);
-          if (txt) items.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: txt }] });
+          if (txt) history.message(seq, 'assistant', txt);
         } else if (event.type === 'question_answer') {
           const txt = formatQuestionAnswerTranscript(event, promptMap.get(event.id));
-          if (txt) items.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: txt }] });
+          promptMap.delete(event.id);
+          if (txt) history.message(seq, 'user', txt);
         }
       }
-      if (items.length) await app.call('thread/inject_items', { threadId, items });
       cursor = page.throughSeq;
+      if (++pages % 16 === 0) await delay(0);
     }
+    const items = history.items();
+    if (items.length) await app.call('thread/inject_items', { threadId, items });
   }
 
   async run(t: any): Promise<void> {
@@ -1077,8 +1087,12 @@ export class CodexTurns implements TurnEngine {
       const session = this.host.session(t.sessionId);
       const saved = session.codexThreadId;
       const opts = session.options ?? {};
-      const signature = JSON.stringify(tools.map((tool) => tool.name).sort());
-      const resume = saved && session.codexToolSet === signature;
+      const signature = hash(tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))
+        .sort((a, b) => a.name.localeCompare(b.name)));
+      // Before 0.12.2 only sorted tool names were persisted. Match that exact
+      // format once, then persist the full signature for future schema changes.
+      const legacyMatch = session.codexToolSet === JSON.stringify(tools.map(tool => tool.name).sort());
+      const resume = saved && !session.codexContextExceeded && (session.codexToolSet === signature || legacyMatch);
       const hasAtts = this.db.attachments(t.sessionId).length > 0;
       const projectDocs = (!resume && tools.some((tool) => tool.name === 'workspace_read_files'))
         ? await this.host.preloadProjectDocs(t)
@@ -1135,7 +1149,7 @@ export class CodexTurns implements TurnEngine {
       this.db.tx(() => {
         const s = this.host.session(t.sessionId);
         if (s.activeTurnId !== t.id || s.codexThreadId !== saved) throw Error('SESSION_TARGET_MISMATCH');
-        this.db.put('sessions', s.id, { ...s, codexThreadId: run.threadId, codexToolSet: signature });
+        this.db.put('sessions', s.id, { ...s, codexThreadId: run.threadId, codexToolSet: signature, codexContextExceeded: undefined });
         this.save(t.id, { threadId: run.threadId, model: run.model, state: 'running' });
       });
       if (this.turn(t.id).cancelRequested) throw Error('TURN_STOPPED');
@@ -1161,7 +1175,8 @@ export class CodexTurns implements TurnEngine {
       if (this.turn(t.id).cancelRequested) await this.interrupt(t.id);
       const ended = await run.end.promise;
       if (run.timeoutCode) throw Error(run.timeoutCode);
-      if (ended.id !== turn.id || ended.status !== 'completed') throw Error('CODEX_TURN_INCOMPLETE');
+      if (ended.id !== turn.id) throw Error('CODEX_TURN_INCOMPLETE');
+      if (ended.status !== 'completed') throw Error(contextExceeded(ended.error) ? CONTEXT_EXCEEDED : 'CODEX_TURN_INCOMPLETE');
       await run.queue;
       if (this.turn(t.id).cancelRequested) throw Error('TURN_STOPPED');
       const hasAnyMessage =
@@ -1198,7 +1213,7 @@ export class CodexTurns implements TurnEngine {
       outcome = 'succeeded';
     } catch (error: any) {
       const cancelRequested = Boolean(this.turn(t.id).cancelRequested);
-      const rawErr = cancelRequested ? 'TURN_STOPPED' : (run.timeoutCode || String(error.message));
+      const rawErr = cancelRequested ? 'TURN_STOPPED' : (run.timeoutCode || (contextExceeded(error) ? CONTEXT_EXCEEDED : String(error.message)));
       const usage = run.usage
         ? { inputTokens: run.usage.inputTokens, outputTokens: run.usage.outputTokens, cachedInputTokens: run.usage.cachedInputTokens }
         : undefined;
@@ -1449,6 +1464,10 @@ export class CodexTurns implements TurnEngine {
         ? { used: latest.context.used, window: latest.context.window ?? s.contextUsage?.window ?? null, engine: 'codex', model: latest.model ?? s.contextUsage?.model ?? null, updatedAt: Date.now() }
         : s.contextUsage;
       const nextSession = { ...s, ...(s.activeTurnId === t.id ? { activeTurnId: null } : {}), ...(contextUsage ? { contextUsage } : {}) };
+      // Never retry the failed request implicitly. Rebuild only on the next send.
+      if (state === 'interrupted' && latest.error === CONTEXT_EXCEEDED && s.activeTurnId === t.id) {
+        nextSession.codexContextExceeded = true;
+      }
       if (s.activeTurnId === t.id || latest.context) this.db.put('sessions', s.id, nextSession);
     });
     if (finalized) {
@@ -1469,6 +1488,14 @@ export class CodexTurns implements TurnEngine {
     this.host.emit('state');
     if (finalized) this.host.scheduleAutoResume?.(this.turn(t.id));
     if (finalized) this.host.drainPendingMessages?.(t.sessionId, this.turn(t.id));
+  }
+
+  private setCompactOverflow(session: any, exceeded: boolean): void {
+    this.db.tx(() => {
+      const cur = this.db.get('sessions', session.id);
+      if (!cur || cur.activeTurnId || cur.codexThreadId !== session.codexThreadId) return;
+      this.db.put('sessions', cur.id, { ...cur, codexContextExceeded: exceeded || undefined });
+    });
   }
 
   async compact(session: any): Promise<any> {
@@ -1518,7 +1545,10 @@ export class CodexTurns implements TurnEngine {
       });
       await app.call('thread/compact/start', { threadId: session.codexThreadId });
       const ended = await end.promise;
-      if (ended?.status && ended.status !== 'completed') throw Error('COMPACT_FAILED');
+      if (ended?.status && ended.status !== 'completed') {
+        throw Error(contextExceeded(ended.error) ? CONTEXT_EXCEEDED : 'COMPACT_FAILED');
+      }
+      if (session.codexContextExceeded) this.setCompactOverflow(session, false);
       return {
         engine: 'codex',
         model: opts.model ?? resumed?.model ?? session.contextUsage?.model ?? null,
@@ -1526,6 +1556,10 @@ export class CodexTurns implements TurnEngine {
         after: afterContext,
         compacted: compacted || true,
       };
+    } catch (error) {
+      if (!contextExceeded(error)) throw error;
+      this.setCompactOverflow(session, true);
+      throw Error(CONTEXT_EXCEEDED);
     } finally {
       clearTimeout(timeout);
       try { app?.stop(); } catch {}

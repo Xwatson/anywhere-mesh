@@ -1,0 +1,114 @@
+name: Package Telra clients
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    uses: ./.github/workflows/build-macos.yml
+
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile Windows helpers
+        working-directory: src/account-devices/windows
+        shell: pwsh
+        run: |
+          foreach ($tool in 'WorkspaceSnapshot','PeerHost','TaskHost','LoginProtection') {
+            $sources = @("$tool.cs")
+            if ($tool -eq 'WorkspaceSnapshot') { $sources += 'WorkspaceTree.cs' }
+            & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /optimize+ /codepage:65001 /platform:x64 /reference:System.Web.Extensions.dll /reference:System.Security.dll "/out:$tool.exe" @sources
+            if ($LASTEXITCODE) { throw "$tool compilation failed" }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-helpers
+          path: src/account-devices/windows/*.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  desktop:
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-helpers
+          path: native
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y nsis python3-pil
+          npm ci
+          npm run typecheck
+          node scripts/run-tests.ts desktop/test
+      - name: Fetch pinned inputs
+        run: |
+          mkdir inputs installers
+          cd inputs
+          # Reuse the public CA from the previous release. No private keys enter CI.
+          curl -fsSL --retry 3 https://github.com/Xwatson/anywhere-mesh/releases/download/v0.9.0/Telra-0.9.0-linux-x64.tar.gz |
+            tar -xzO Telra-0.9.0-linux-x64/app/resources/tools/ca.crt > ca.crt
+          echo "41488e54256993a61992d9001ad37bea9d09d559aecbc24144c0eda05edc091b  ca.crt" | sha256sum -c -
+          npm pack ws@8.22.0 --silent
+          curl -fsSLO --retry 3 https://registry.npmjs.org/@wonderwhy-er/desktop-commander/-/desktop-commander-0.3.3.tgz
+          for os in linux win32; do
+            curl -fsSLO --retry 3 "https://github.com/electron/electron/releases/download/v45.3.3/electron-v45.3.3-$os-x64.zip"
+          done
+          for os in linux windows; do
+            curl -fsSLO --retry 3 "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-$os-x86_64-v2.6.4.zip"
+          done
+          curl -fsSLO --retry 3 https://nodejs.org/dist/v24.21.0/node-v24.21.0-win-x64.zip
+          curl -fsSLO --retry 3 https://nodejs.org/dist/v24.21.0/node-v24.21.0-linux-x64.tar.xz
+      - name: Package Windows and Linux
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          python3 src/account-devices/windows/bundle.py inputs/ws-8.22.0.tgz inputs/desktop-commander-0.3.3.tgz windows-app.zip
+          /usr/bin/python3 src/account-devices/windows/package-installer.py --archives inputs --native native --app windows-app.zip --ca inputs/ca.crt --dest build
+          (cd build && makensis -V2 setup.nsi)
+          mv build/Telra-"$version"-win-x64-Setup.exe installers/
+          python3 src/account-devices/linux/package-linux.py --archives inputs --ws inputs/ws-8.22.0.tgz --ca inputs/ca.crt --output "installers/Telra-$version-linux-x64.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Telra-desktop-x64
+          path: installers/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  draft:
+    if: github.ref == 'refs/heads/main'
+    needs: [macos, desktop]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Telra-*
+          merge-multiple: true
+          path: installers
+      - name: Verify checksums and create a draft release for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          cd installers
+          sha256sum -c Telra-*.zip.sha256
+          files=("Telra-$version-macos-arm64.zip" "Telra-$version-macos-x64.zip" "Telra-$version-win-x64-Setup.exe" "Telra-$version-linux-x64.tar.gz")
+          sha256sum "${files[@]}" | tee SHA256SUMS.txt
+          gh release create "v$version" --target "$GITHUB_SHA" --draft --title "Telra v$version" --notes "Telra v$version" "${files[@]}" SHA256SUMS.txt

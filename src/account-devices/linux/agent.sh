@@ -19,6 +19,7 @@ set -euo pipefail
 #   ANYWHERE_MESH_MODE      Default permission mode (default: read)
 #   ANYWHERE_MESH_NAME      Device display name (default: Linux · <hostname>)
 #   ANYWHERE_MESH_USE_PROXY Set to 1 to keep shell proxy env vars
+#   TELRA_PLUGIN_KEY_FILE   Optional private 32-byte key file for persistent MCP secrets
 
 if [[ "${ANYWHERE_MESH_USE_PROXY:-0}" != "1" ]]; then
   unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy

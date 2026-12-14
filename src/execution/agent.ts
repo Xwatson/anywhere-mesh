@@ -660,7 +660,7 @@ export class LocalAgent extends EventEmitter {
   workspaceInfo(): Record<string, any> {
     if (!this.authority || !this.workspace) fail('WORKSPACE_UNMANAGED');
     const ops = this.journal.all<OperationRecord>('ops');
-    const dynamicSandbox =
+    const dynamicSandbox = this.grant.revoked ? { supportedTools: [] } :
       typeof this.workspace.getSandbox === 'function' ? this.workspace.getSandbox() : this.workspace.sandbox;
     return {
       grant: this.grant,

@@ -550,6 +550,7 @@ export class PluginManager {
       platform: this.platform,
       runtimes: detectRuntimes({ toolsDir: this.toolsDir, platform: this.platform }),
       presets: getPluginPresets(this.platform),
+      protectionWarning: this.store.protectionWarning,
       plugins: installed,
       summary: this.publicState(),
     };
@@ -575,14 +576,13 @@ export class PluginManager {
     return { plugin: saved, status: this.uiStatus() };
   }
 
-  async importJson(rawJson: string, customName?: string) {
+  async importJson(rawJson: string, customName?: string, workspaceId?: string) {
     const existingIds = new Set(this.store.list().map((p) => p.id));
     const parsed = parseMcpSmartImport(rawJson, existingIds, customName);
-    const added: PluginConfig[] = [];
-    for (const item of parsed) {
-      added.push(this.store.upsert(item));
-    }
-    this.notifyChanged();
+    const added = parsed.map((item): PluginConfig => workspaceId
+      ? { ...item, enabled: false, workspaceScope: 'only', workspaceIds: [workspaceId] }
+      : item);
+    this.store.addImported(added);
     return { added: added.map((p) => p.id), status: this.uiStatus() };
   }
 

@@ -1,4 +1,6 @@
 import { createTimelineAutoScroll, element, formatTokenCount, highlightCode, icon, renderLive, renderThread } from './thread.ts';
+import { completeTranscript, transcriptMarkdown } from './parts/transcript.ts';
+import { ThreadSearch } from './parts/thread-search.ts';
 import {
   createSessionCache,
   createSidebarStatusTracker,
@@ -81,6 +83,7 @@ const errors = {
   WORKSPACE_REGISTRATION_UNAVAILABLE: '当前服务端版本暂不支持添加文件夹。',
   DESKTOP_REQUEST_TIMEOUT: '连接超时，请重试。', SESSION_BUSY: '请等当前回复结束后再发送。',
   BROWSER_NOT_AVAILABLE: '当前设备暂不支持内置浏览器。',
+  PLUGIN_STORAGE_UNAVAILABLE: '无法安全保存插件配置，请检查系统密钥环和存储权限。',
   PLUGINS_NOT_AVAILABLE: '当前设备暂不支持本地插件。',
   INVALID_PLUGIN_ID: '插件 ID 必须以小写字母或数字开头，长度 1–24，仅含小写字母、数字、- 和 _。',
   INVALID_PLUGIN_CONFIG: '插件配置格式无效，请检查各项字段。',
@@ -125,6 +128,7 @@ const errors = {
   COMPACT_UNSUPPORTED: '当前引擎暂不支持主动压缩上下文。',
   COMPACT_TIMEOUT: '压缩上下文超时，请稍后重试。',
   COMPACT_FAILED: '压缩上下文失败，请稍后重试。',
+  CODEX_CONTEXT_WINDOW_EXCEEDED: 'Codex 上下文已满，无法压缩。下次发送时会用精简历史恢复会话。',
   UPDATE_NOT_AVAILABLE: '当前暂无可下载的客户端更新包。',
   UPDATE_SIGNATURE_INVALID: '更新清单数字签名校验失败，已拒绝本次更新。',
   UPDATE_CHECKSUM_MISMATCH: '更新包完整性校验（SHA-256）失败，请重新下载。',
@@ -307,7 +311,10 @@ let pasteCounter = 0;
 const optimisticMessagesBySession = new Map<string, any[]>();
 const optimisticQueuedBySession = new Map<string, any[]>();
 const sessionSendChain = new Map<string, Promise<any>>();
-let newSessionCreatePromise: Promise<any> | null = null;
+let accountEpoch = 0;
+const creatingDrafts = new Set<string>();
+const draftAttachments = new Map<string, any[]>();
+let visibleDraftKey: string | null = null;
 let live: { text: string; thinking: string; toolOutput: Map<any, any> } = { text: '', thinking: '', toolOutput: new Map() };
 const questionDrafts = new Map<string, any>();
 const questionMeta = new Map<string, any>();
@@ -1961,6 +1968,21 @@ function disposeAttachment(att) {
     try { URL.revokeObjectURL(att.previewUrl); } catch {}
   }
 }
+function restoreComposer() {
+  const nextKey = keyFor();
+  if (visibleDraftKey !== nextKey) {
+    if (visibleDraftKey && pendingAttachments.length) draftAttachments.set(visibleDraftKey, pendingAttachments);
+    pendingAttachments = nextKey ? draftAttachments.get(nextKey) ?? [] : [];
+    if (nextKey) draftAttachments.delete(nextKey);
+    visibleDraftKey = nextKey;
+    hideComposerPopup();
+    closeDockFilePreview();
+    dockSearchOverride = null;
+    $('dock-files-filter').value = '';
+    renderPendingAttachments();
+  }
+  $('draft').value = draftAt(nextKey).text ?? '';
+}
 function clearPendingAttachments() {
   for (const att of pendingAttachments) disposeAttachment(att);
   pendingAttachments = [];
@@ -2232,7 +2254,6 @@ function select(id, { forceReload = false, resetPending = false } = {}) {
   const changed = id !== selected;
   if (changed || forceReload || (resetPending && id === null)) {
     resetHistory();
-    if (changed) clearPendingAttachments();
     if ((changed || resetPending) && id === null) resetPendingSelection();
     if (changed) {
       closeCtxPopover(true);
@@ -2273,7 +2294,7 @@ function select(id, { forceReload = false, resetPending = false } = {}) {
       updateHistoryUI();
     }
   }
-  $('draft').value = draftAt(keyFor()).text ?? '';
+  restoreComposer();
   renderQueuedMessages();
 }
 
@@ -2307,18 +2328,15 @@ function startNewChatInProject(targetProjectId) {
   activeDialog()?.close();
   drawer(false);
   tab = 'chat';
-  const changedProject = projectId !== p.id;
   projectId = p.id;
   groups.set(p.id, true);
   if (selected !== null) {
     resetHistory();
-    clearPendingAttachments();
     resetPendingSelection();
     selected = null;
-  } else if (changedProject) {
-    clearPendingAttachments();
+    closeThreadSearch();
   }
-  $('draft').value = draftAt(keyFor(null, p.id)).text ?? '';
+  restoreComposer();
   notify();
   render();
   if (!narrow.matches) $('draft').focus({ preventScroll: true });
@@ -2350,10 +2368,49 @@ function loginView(localName?: any, restore: any = false, detail?: any, serverUr
     selected = projectId = consent = null;
     clearPendingAttachments();
     resetPendingSelection();
+    for (const bucket of [optimisticMessagesBySession, optimisticQueuedBySession]) {
+      for (const items of bucket.values()) {
+        for (const item of items) item.uploadAtts?.forEach(disposeAttachment);
+      }
+    }
     optimisticMessagesBySession.clear();
     optimisticQueuedBySession.clear();
     sessionSendChain.clear();
-    newSessionCreatePromise = null;
+    accountEpoch++;
+    creatingDrafts.clear();
+    visibleDraftKey = null;
+    for (const items of draftAttachments.values()) items.forEach(disposeAttachment);
+    draftAttachments.clear();
+    sentInputHistory.clear();
+    pluginsStatus = null;
+    pluginsScopeDrafts.clear();
+    pluginsEditingId = null;
+    if (pluginsOAuthPollTimer) clearTimeout(pluginsOAuthPollTimer);
+    $('plugins-edit-form').reset();
+    $('plugins-import-json').value = '';
+    questionDrafts.clear();
+    questionMeta.clear();
+    userMemoryToken++;
+    projectMemoryToken++;
+    dockMemoryToken++;
+    dockMemoryLoadedKey = '';
+    dockMemoryScope = 'workspace';
+    $('dock-mem-form').reset();
+    $('dock-mem-feedback').textContent = '';
+    for (const prefix of ['project', 'user']) {
+      resetMemoryEditor(prefix);
+      $(prefix + '-memory-list').replaceChildren();
+    }
+    $('dock-mem-list').replaceChildren();
+    workspaceTreeCache.clear();
+    workspaceGitCache.clear();
+    dockSearchOverride = null;
+    dockGitPollWs = '';
+    closeThreadSearch();
+    closeDockFilePreview();
+    hideComposerPopup();
+    deferredMediaCache.clear();
+    deferredMediaInflight.clear();
     sidebarKey = searchKey = fleetKey = deviceKey = null;
     queueDeadlines.clear();
     clearWebStateCache();
@@ -3963,7 +4020,7 @@ function controls() {
   $('send').classList.toggle('steer-mode', inActiveTurn);
   const sendIconUse = $('send').querySelector('use');
   if (sendIconUse) sendIconUse.setAttribute('href', inActiveTurn ? '#i-steer' : '#i-up');
-  $('send').disabled = sendDisabled;
+  $('send').disabled = sendDisabled || creatingDrafts.has(keyFor() ?? '');
   const sendLabel = missingSelection
     ? missingSelection.message
     : failedAtt
@@ -4151,6 +4208,7 @@ function render() {
   $('status-dot').className = 'dot ' + (d?.online && online ? 'online' : 'offline');
   $('status-dot').hidden = !d;
   $('device-status').title = d ? deviceName(d) + ' · ' + status(d) : '我的设备';
+  $('device-status').setAttribute('aria-label', $('device-status').title);
   const tbSub = $('titlebar-subtitle');
   if (tbSub) {
     const subText = p ? `${p.label} · ${deviceName(d)}` : (d ? deviceName(d) : '');
@@ -4243,7 +4301,9 @@ function drawHistory(next, fromStart = false, { force = false, scrollToBottom = 
     }
   }
   hydrateDeferredMedia(events);
-  if (shouldPin) scrollTimelineToBottom(view, { pin: true });
+  if (!$('thread-search-bar').hidden && $('thread-search-input').value.trim()) {
+    threadSearch.match($('thread-search-input').value, true);
+  } else if (shouldPin) scrollTimelineToBottom(view, { pin: true });
   else if (shouldFollow) scrollTimelineToBottom(view);
   updateScrollBottomBtn({ hasNew: !shouldFollow });
   return true;
@@ -5347,6 +5407,8 @@ function releaseOptimisticUploadPreviews(optItem) {
   }
 }
 async function deliverOptimisticItem(sessionId, optItem, isQueuedTarget) {
+  const currentAccount = () => accountEpoch === optItem.ownerEpoch && state?.user?.id === optItem.ownerId;
+  if (!currentAccount()) return;
   try {
     const attIds: any[] = [];
     for (const att of optItem.uploadAtts ?? []) {
@@ -5357,6 +5419,7 @@ async function deliverOptimisticItem(sessionId, optItem, isQueuedTarget) {
         optItem.label = `正在上传附件「${att.name}」…`;
         renderOptimisticView(sessionId);
         const uploaded = await uploadPendingItem(att, sessionId);
+        if (!currentAccount()) return;
         if (!uploaded?.id) throw Error(att.error || '附件上传失败，请重试。');
         attIds.push(uploaded.id);
         const meta = optItem.attachments.find(a => a.localId === att.localId);
@@ -5375,6 +5438,7 @@ async function deliverOptimisticItem(sessionId, optItem, isQueuedTarget) {
       ...(optItem.localFiles?.length ? { localFiles: optItem.localFiles } : {}),
       ...(optItem.sendMode ? { mode: optItem.sendMode } : {}),
     });
+    if (!currentAccount()) return;
     const target = state?.sessions?.find(item => item.id === sessionId) ?? null;
     if (sent?.queued) {
       removeFromOptimisticBucket(optimisticMessagesBySession, sessionId, optItem.requestId);
@@ -5427,10 +5491,12 @@ async function deliverOptimisticItem(sessionId, optItem, isQueuedTarget) {
       void syncHistory({ forceCheck: true });
     }
   } catch (err: any) {
+    if (!currentAccount()) return;
     optItem.status = 'failed';
     optItem.error = message(err);
     renderOptimisticView(sessionId);
-    notify(optItem.error);
+    if (selected === sessionId) notify(optItem.error);
+    else showRemoteToast('其他会话有一条消息发送失败，可返回重试。');
   }
 }
 function retryOptimisticItem(sessionId, requestId, isQueued = false) {
@@ -5480,7 +5546,9 @@ async function sendMessage(requestedMode: any = null) {
   const stagedAtts = [...pendingAttachments];
   const text = rawText.trim() ? rawText : (stagedAtts.length ? '请查看附件。' : '');
   const entry = draftAt(originalKey);
-  if (!p || !originalKey || !text.trim()) return;
+  if (!p || !originalKey || !text.trim() || creatingDrafts.has(originalKey)) return;
+  const ownerEpoch = accountEpoch, ownerId = state.user.id;
+  const currentAccount = () => accountEpoch === ownerEpoch && state?.user?.id === ownerId;
   const requestId = entry.text === rawText && entry.requestId || crypto.randomUUID();
 
   let sessionId = selected;
@@ -5501,6 +5569,7 @@ async function sendMessage(requestedMode: any = null) {
       ...(a.isDirectory ? { isDirectory: true } : {}),
     }));
 
+  if (rawText.trim()) rememberSentPrompt(rawText, originalKey);
   // 立即清空输入区（不中断已在上传中的图片 XHR），实现零等待响应
   $('draft').value = '';
   pendingAttachments = [];
@@ -5517,40 +5586,57 @@ async function sendMessage(requestedMode: any = null) {
     if (pendingModel) options.model = pendingModel;
     if (pendingEffort) options.effort = pendingEffort;
     if (pendingAutonomous) options.autonomous = true;
+    creatingDrafts.add(originalKey);
     controls();
+    let created;
     try {
-      const createPromise = newSessionCreatePromise || (newSessionCreatePromise = action('create', {
-        requestId: createId,
-        title,
-        workspaceId: p.id,
+      created = await action('create', {
+        requestId: createId, title, workspaceId: p.id,
         ...(Object.keys(options).length ? { options } : {}),
-      }).finally(() => { newSessionCreatePromise = null; }));
-      const s = await createPromise;
-      if (s.workspaceId !== p.id || s.deviceId !== p.deviceId) throw Error('会话绑定设备不一致。');
-      state.sessions = [s, ...state.sessions.filter(t => t.id !== s.id)];
-      sessionId = s.id;
-      selected = sessionId;
-      sidebarStatus.markRead(state?.user?.id, s.id, s.lastSeq ?? 0);
-      if (resolvedAgent) saveLastChatSelection({ agent: resolvedAgent, model: pendingModel, effort: pendingEffort });
+      });
+      if (created.workspaceId !== p.id || created.deviceId !== p.deviceId) throw Error('会话绑定设备不一致。');
+    } catch (err: any) {
+      if (!currentAccount()) { stagedAtts.forEach(disposeAttachment); return; }
+      const visible = keyFor() === originalKey;
+      const nextText = visible ? $('draft').value : draftAt(originalKey).text;
+      const restored = nextText ? rawText + '\n' + nextText : rawText;
+      saveDraft(originalKey, { text: restored, ...(nextText ? {} : { requestId, title, createId }) });
+      if (visible) {
+        $('draft').value = restored;
+        pendingAttachments = [...stagedAtts, ...pendingAttachments];
+        renderPendingAttachments();
+        notify(message(err));
+      } else {
+        draftAttachments.set(originalKey, [...stagedAtts, ...(draftAttachments.get(originalKey) ?? [])]);
+        showRemoteToast('「' + p.label + '」创建会话失败，已保留原草稿');
+      }
+      return;
+    } finally {
+      if (currentAccount()) { creatingDrafts.delete(originalKey); controls(); }
+    }
+    if (!currentAccount()) { stagedAtts.forEach(disposeAttachment); return; }
+    const s = sessionById(created.id) ?? created;
+    state.sessions = [s, ...state.sessions.filter(t => t.id !== s.id)];
+    sessionId = s.id;
+    if (keyFor() === originalKey && tab === 'chat') {
+      selected = s.id;
+      visibleDraftKey = keyFor();
+      if ($('draft').value) {
+        saveDraft(visibleDraftKey, { text: $('draft').value });
+        sessionStorage.removeItem(originalKey);
+      }
+      sidebarStatus.markRead(ownerId, s.id, s.lastSeq ?? 0);
+      if (resolvedAgent) saveLastChatSelection({ agent: resolvedAgent, model: options.model, effort: options.effort });
       resetPendingSelection();
-      rows = [];
+      resetHistory();
       epoch = s.historyEpoch;
-      seq = s.lastSeq ?? 0;
-      firstSeq = 0; hasOlder = false;
       historySource = 'server'; historyStatus = 'ready';
       groups.set(s.workspaceId, true);
       render();
-      ensureStream({ immediate: true });
-    } catch (err: any) {
-      // 创建会话失败时无损还原草稿和附件
-      if (!$('draft').value.trim()) $('draft').value = rawText;
-      pendingAttachments = [...stagedAtts, ...pendingAttachments].slice(0, 16);
-      saveDraft(originalKey, { text: rawText, requestId, title, createId });
-      renderPendingAttachments();
-      controls();
-      notify(message(err));
-      return;
+      if (s.lastSeq) void syncHistory({ forceCheck: true });
+      else ensureStream({ immediate: true });
     }
+    if (rawText.trim()) rememberSentPrompt(rawText, keyFor(sessionId)!);
   }
 
   const targetSession = state?.sessions?.find(item => item.id === sessionId) ?? null;
@@ -5564,6 +5650,7 @@ async function sendMessage(requestedMode: any = null) {
   const isQueuedTarget = sendMode === 'queue' || (sendMode === 'steer' && !isNativeSteer);
 
   const optItem = {
+    ownerEpoch, ownerId,
     requestId,
     text,
     rawText,
@@ -7583,6 +7670,9 @@ function renderPresetsAndRegistry() {
 }
 
 function renderPluginsDialog() {
+  const warning = $('plugin-protection');
+  warning.textContent = pluginsStatus?.protectionWarning || '';
+  warning.hidden = !warning.textContent;
   renderPluginsRuntimes();
   renderInstalledPlugins();
   renderPresetsAndRegistry();
@@ -7600,9 +7690,12 @@ function renderPluginsDialog() {
 }
 
 async function refreshPluginsStatus() {
-  if (!native) return;
+  if (!native || !state?.user) return;
+  const ownerEpoch = accountEpoch;
   try {
-    pluginsStatus = await action('pluginsStatus');
+    const res = await action('pluginsStatus');
+    if (ownerEpoch !== accountEpoch) return;
+    pluginsStatus = res;
     if (pluginsStatus?.summary && state) state.localPlugins = pluginsStatus.summary;
     renderPluginsDialog();
   } catch (err: any) {
@@ -7625,7 +7718,9 @@ async function runPluginAction(fn) {
   pluginsBusy = true;
   renderPluginsDialog();
   try {
+    const ownerEpoch = accountEpoch;
     const nextStatus = await fn();
+    if (ownerEpoch !== accountEpoch) return;
     if (nextStatus && nextStatus.plugins) {
       pluginsStatus = nextStatus;
       if (state) state.localPlugins = nextStatus.summary;
@@ -7834,11 +7929,11 @@ function canUseDockBrowserTab() {
 function resolveAvailableDockTab(preferred?: 'files' | 'browser' | 'plugins' | 'memory'): 'files' | 'browser' | 'plugins' | 'memory' {
   if (preferred === 'files') return 'files';
   if (preferred === 'browser' && canUseDockBrowserTab()) return 'browser';
-  if (preferred === 'plugins' && native) return 'plugins';
+  if (preferred === 'plugins') return 'plugins';
   if (preferred === 'memory') return 'memory';
   if (toolDockTab === 'files') return 'files';
   if (toolDockTab === 'browser' && canUseDockBrowserTab()) return 'browser';
-  if (toolDockTab === 'plugins' && native) return 'plugins';
+  if (toolDockTab === 'plugins') return 'plugins';
   if (canUseDockBrowserTab()) return 'browser';
   if (native) return 'plugins';
   return 'files';
@@ -7846,14 +7941,11 @@ function resolveAvailableDockTab(preferred?: 'files' | 'browser' | 'plugins' | '
 
 function setToolDockTab(nextTab: 'files' | 'browser' | 'plugins' | 'memory') {
   toolDockTab = resolveAvailableDockTab(nextTab);
+  if (toolDockTab === 'memory') dockMemoryLoadedKey = '';
   renderBrowserDockUI();
   scheduleBrowserDockSync(true);
-  if (browserDockOpen && toolDockTab === 'files') void loadDockFilesPanel(false);
-  if (browserDockOpen && toolDockTab === 'plugins' && native && !pluginsStatus && !pluginsBusy) {
+  if (browserDockOpen && toolDockTab === 'plugins' && native && (!project() || isLocal(project())) && !pluginsStatus && !pluginsBusy) {
     void refreshPluginsStatus();
-  }
-  if (browserDockOpen && toolDockTab === 'memory') {
-    void loadDockMemoryPanel(true);
   }
 }
 
@@ -7861,6 +7953,7 @@ function setBrowserDockOpen(open: boolean, preferredTab?: 'files' | 'browser' | 
   const next = Boolean(open);
   if (next) {
     toolDockTab = resolveAvailableDockTab(preferredTab ?? toolDockTab);
+    if (toolDockTab === 'memory') dockMemoryLoadedKey = '';
     if (!narrow.matches && window.innerWidth < 1180) {
       $('app').classList.add('folded');
     }
@@ -7868,12 +7961,8 @@ function setBrowserDockOpen(open: boolean, preferredTab?: 'files' | 'browser' | 
   browserDockOpen = next;
   renderBrowserDockUI();
   scheduleBrowserDockSync(true);
-  if (next && toolDockTab === 'files') void loadDockFilesPanel(false);
-  if (next && toolDockTab === 'plugins' && native && !pluginsStatus && !pluginsBusy) {
+  if (next && toolDockTab === 'plugins' && native && (!project() || isLocal(project())) && !pluginsStatus && !pluginsBusy) {
     void refreshPluginsStatus();
-  }
-  if (next && toolDockTab === 'memory') {
-    void loadDockMemoryPanel(true);
   }
 }
 
@@ -7926,7 +8015,7 @@ function renderDockProjectMcpSection() {
   const importAllBtn = $('dock-project-mcp-import-all');
   if (!sec || !listEl) return;
   const p = project();
-  const isLocalProject = Boolean(native && p && (!state?.deviceId || p.deviceId === state.deviceId));
+  const isLocalProject = isLocal(p);
   const cfgs = isLocalProject && Array.isArray(p?.projectMcpConfigs) ? p.projectMcpConfigs : [];
   sec.hidden = cfgs.length === 0;
   if (!cfgs.length) {
@@ -7939,7 +8028,7 @@ function renderDockProjectMcpSection() {
       void runPluginAction(async () => {
         const res = await action('pluginsImportProjectMcp', { workspaceId: p.id });
         const n = (res?.added || []).length;
-        showRemoteToast(`已从项目配置导入 ${n} 个 MCP 插件（默认关闭）`);
+        showRemoteToast(`已从项目配置导入 ${n} 个 MCP 插件（默认关闭，仅当前项目）`);
         return res?.status ?? null;
       });
     };
@@ -7960,7 +8049,7 @@ function renderDockProjectMcpSection() {
           serverName: cfg.name,
           sourceFile: cfg.sourceFile,
         });
-        showRemoteToast(`已导入项目插件「${cfg.name}」（默认关闭）`);
+        showRemoteToast(`已导入项目插件「${cfg.name}」（默认关闭，仅当前项目）`);
         return res?.status ?? null;
       });
     };
@@ -7982,6 +8071,30 @@ function renderDockPluginsPanel() {
   const summaryEl = $('dock-plugins-summary');
   const badgeEl = $('dock-plugins-badge');
   if (!listEl) return;
+  const p = project();
+  const local = native && (!p || isLocal(p));
+  $('dock-plugins-manage').hidden = !local;
+  $('dock-plugins-title').textContent = local ? '本地 MCP 插件与工具' : '项目 MCP 插件与工具';
+  if (!local) {
+    const remote = isRemoteAuthorized(p) && online ? p.plugins : null;
+    const active = Array.isArray(remote?.active) ? remote.active : [];
+    badgeEl.hidden = !active.length;
+    badgeEl.textContent = String(active.length);
+    summaryEl.textContent = remote
+      ? '已启用 ' + active.length + ' 个插件 · ' + Number(remote.toolCount || 0) + ' 个工具 · 仅查看'
+      : '暂无项目插件状态';
+    listEl.replaceChildren(...active.map(plugin => {
+      const card = element('article', undefined, 'dock-plugin-row');
+      const label = ({ ready: '已连接', starting: '连接中', error: '异常', idle: '待连接' })[plugin.status] || '未连接';
+      card.append(element('strong', plugin.name || plugin.id),
+        element('p', [label, Number(plugin.toolCount || 0) + ' 工具', Number(plugin.resourceCount || 0) + ' 资源',
+          Number(plugin.promptCount || 0) + ' 提示'].join(' · '), 'dock-plugin-desc'));
+      return card;
+    }));
+    if (!active.length) listEl.append(element('p', remote ? '当前项目没有启用的插件。' : '请选择在线且已授权的项目。插件由执行设备管理。', 'list-empty'));
+    renderDockProjectMcpSection();
+    return;
+  }
   const sum = pluginsStatus?.summary ?? state?.localPlugins ?? null;
   const enabledCount = Number(sum?.enabledCount ?? 0);
   if (badgeEl) {
@@ -7992,11 +8105,6 @@ function renderDockPluginsPanel() {
     summaryEl.textContent = sum
       ? `已启用 ${enabledCount} / ${Number(sum.totalCount ?? pluginsStatus?.plugins?.length ?? 0)} 个插件 · ${Number(sum.toolCount ?? 0)} 个工具`
       : '本机 MCP 插件与工具';
-  }
-  if (!native) {
-    listEl.replaceChildren(element('p', '本地 MCP 插件仅在桌面客户端可用。', 'list-empty'));
-    renderDockProjectMcpSection();
-    return;
   }
   const items = Array.isArray(pluginsStatus?.plugins) ? pluginsStatus.plugins : [];
   if (!items.length) {
@@ -8107,8 +8215,20 @@ function renderDockSkillsPanel() {
   const countEl = $('dock-skills-count');
   if (!listEl) return;
   const p = project();
-  const skills = Array.isArray(p?.projectSkills) ? p.projectSkills : [];
-  if (countEl) countEl.textContent = String(skills.length);
+  const filter = $('dock-skills-filter');
+  if (filter.dataset.project !== (p?.id ?? '')) {
+    filter.dataset.project = p?.id ?? '';
+    filter.value = '';
+  }
+  const all = Array.isArray(p?.projectSkills) ? p.projectSkills : [];
+  filter.hidden = !all.length;
+  const query = filter.value.trim().toLocaleLowerCase();
+  const skills = all.filter(s => [s.id, s.name, s.description, s.path].join(' ').toLocaleLowerCase().includes(query));
+  if (countEl) countEl.textContent = query ? skills.length + ' / ' + all.length : String(all.length);
+  if (all.length && !skills.length) {
+    listEl.replaceChildren(element('p', '未找到匹配的技能。', 'list-empty'));
+    return;
+  }
   if (!p) {
     listEl.replaceChildren(element('p', '选择项目后自动发现本地技能（.agents/skills、.claude/skills、skills 等）。', 'list-empty memory-empty'));
     return;
@@ -8143,6 +8263,7 @@ function renderDockSkillsPanel() {
     const useBtn = element('button', '使用', 'dock-link-btn');
     useBtn.type = 'button';
     useBtn.onclick = () => {
+      if (narrow.matches) setBrowserDockOpen(false);
       applyProjectSkillToDraft(skill);
       showRemoteToast(`已载入技能 /${skill.id}`);
     };
@@ -8288,6 +8409,7 @@ function renderBrowserDockChromeOnly() {
 }
 
 function renderBrowserDockUI() {
+  syncFileProject();
   const dock = $('browser-dock');
   const resizer = $('browser-resizer');
   const toggleBtn = $('tool-dock-toggle');
@@ -8306,7 +8428,7 @@ function renderBrowserDockUI() {
   if (resizer) resizer.hidden = !showPanel;
 
   const showBrowserTab = canUseDockBrowserTab();
-  const showPluginsTab = Boolean(native);
+  const showPluginsTab = true;
   const tabDefs: Array<['files' | 'browser' | 'plugins' | 'memory', boolean]> = [
     ['files', true],
     ['browser', showBrowserTab],
@@ -8473,7 +8595,11 @@ if ($('browser-dock-close')) {
 if ($('dock-tab-browser')) $('dock-tab-browser').onclick = () => setToolDockTab('browser');
 if ($('dock-tab-plugins')) $('dock-tab-plugins').onclick = () => setToolDockTab('plugins');
 if ($('dock-tab-memory')) $('dock-tab-memory').onclick = () => setToolDockTab('memory');
-if ($('dock-plugins-refresh')) $('dock-plugins-refresh').onclick = () => void refreshPluginsStatus();
+$('dock-plugins-refresh').onclick = () => {
+  if (native && (!project() || isLocal(project()))) void refreshPluginsStatus();
+  else void refresh(true);
+};
+$('dock-skills-filter').oninput = renderDockSkillsPanel;
 if ($('dock-plugins-manage')) $('dock-plugins-manage').onclick = () => void openPluginsDialog('installed');
 if ($('dock-ctx-compact-btn')) $('dock-ctx-compact-btn').onclick = () => void triggerCompactContext();
 if ($('dock-mem-scope-workspace')) {
@@ -8504,15 +8630,17 @@ if ($('dock-mem-form')) {
     const p = project();
     const scope: 'workspace' | 'user' = dockMemoryScope === 'workspace' && p ? 'workspace' : 'user';
     if (fb) fb.textContent = '正在保存…';
+    const token = dockMemoryToken;
     void (async () => {
       try {
         await action('memoriesSave', { scope, ...(scope === 'workspace' && p ? { workspaceId: p.id } : {}), key: k, content: c });
+        if (token !== dockMemoryToken) return;
         if (keyInput) keyInput.value = '';
         if (contentInput) contentInput.value = '';
         if (fb) fb.textContent = '已保存';
         await loadDockMemoryPanel(true);
       } catch (err: any) {
-        if (fb) fb.textContent = message(err);
+        if (token === dockMemoryToken && fb) fb.textContent = message(err);
       }
     })();
   };
@@ -8603,7 +8731,6 @@ if (!native) {
 function submitComposer(mode?: 'queue') {
   const rawVal = ($('draft')?.value || '').trim();
   if (!mode && rawVal.startsWith('/') && tryExecuteSlashInput(rawVal)) return;
-  if (rawVal) rememberSentPrompt(rawVal);
   if (mode) requestSend(mode);
   else requestSend();
 }
@@ -8614,9 +8741,10 @@ $('draft').onkeydown = e => {
   if (handleComposerPopupKey(e)) return;
   if (e.key === 'ArrowUp' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing) {
     const d = $('draft');
-    if (!d.value && sentInputHistory.length) {
+    const previous = sentInputHistory.get(keyFor() ?? '');
+    if (!d.value && previous) {
       e.preventDefault();
-      d.value = sentInputHistory[sentInputHistory.length - 1]!;
+      d.value = previous;
       rememberInput();
       return;
     }
@@ -8838,6 +8966,7 @@ function observeSessionTransitions() {
     }
     const curWs = project()?.id;
     if (curWs && finishedWorkspaces.has(curWs)) {
+      dockSubtree = null;
       syncStatusBarGitInfo();
       if (browserDockOpen && toolDockTab === 'files') void loadDockFilesPanel(true);
     }
@@ -9048,6 +9177,15 @@ function openAppearanceDialog() {
 }
 
 // Export current session as Markdown
+function readConversation(s: any, isCurrent = () => true) {
+  const stamp = generation;
+  const local = epoch === s.historyEpoch ? rows.slice() : [];
+  return completeTranscript(s, local, async afterSeq => {
+    if (!isCurrent() || stamp !== generation || selected !== s.id) throw Error('REQUEST_ABORTED');
+    return action('history', { sessionId: s.id, afterSeq });
+  });
+}
+
 async function exportCurrentSessionMarkdown() {
   const s = thread();
   if (!s) { showRemoteToast('请先选择一个会话'); return; }
@@ -9061,17 +9199,15 @@ async function exportCurrentSessionMarkdown() {
     '---',
     '',
   ];
-  for (const ev of effectiveRows(s.id, rows)) {
-    if (ev.type === 'user_message' && ev.payload?.text) {
-      lines.push('## 用户', '', String(ev.payload.text), '');
-    } else if (ev.type === 'assistant_message' && ev.payload?.text) {
-      lines.push('## AI 助手', '', String(ev.payload.text), '');
-    } else if (ev.type === 'tool_call') {
-      const label = ev.payload?.summary || ev.payload?.tool || '工具调用';
-      lines.push(`> 工具调用：\`${label}\``, '');
-    } else if (ev.type === 'context_compacted') {
-      lines.push('> *（已在此处压缩上下文）*', '');
-    }
+  const stamp = generation;
+  try {
+    const all = await readConversation(s);
+    if (generation !== stamp || selected !== s.id) return;
+    if (thread()?.historyEpoch !== s.historyEpoch) throw Error('会话历史已变化，请刷新重试。');
+    lines.push(transcriptMarkdown(all));
+  } catch (err: any) {
+    if (generation === stamp) showRemoteToast('导出失败：' + message(err));
+    return;
   }
   const safeName = String(s.title || 'telra-session').replace(/[\\/:*?"<>|\0-\x1f]+/g, '_').slice(0, 64) || 'telra-session';
   const markdown = lines.join('\n');
@@ -9097,40 +9233,34 @@ async function exportCurrentSessionMarkdown() {
 }
 
 // In-thread search
-let threadSearchHits: HTMLElement[] = [];
-let threadSearchIndex = -1;
-function clearThreadSearchHighlights() {
-  for (const el of document.querySelectorAll('.thread-search-hit, .thread-search-current')) {
-    el.classList.remove('thread-search-hit', 'thread-search-current');
-  }
-  threadSearchHits = [];
-  threadSearchIndex = -1;
-  if ($('thread-search-count')) $('thread-search-count').textContent = '0 / 0';
-}
-function focusThreadSearchHit(idx: number) {
-  if (!threadSearchHits.length) {
-    if ($('thread-search-count')) $('thread-search-count').textContent = '0 / 0';
-    return;
-  }
-  threadSearchIndex = ((idx % threadSearchHits.length) + threadSearchHits.length) % threadSearchHits.length;
-  threadSearchHits.forEach((el, i) => el.classList.toggle('thread-search-current', i === threadSearchIndex));
-  const target = threadSearchHits[threadSearchIndex]!;
-  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-  target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
-  if ($('thread-search-count')) $('thread-search-count').textContent = `${threadSearchIndex + 1} / ${threadSearchHits.length}`;
-}
+const threadSearch = new ThreadSearch($('events'), $('thread-search-count'), () => timelineScroller.unpin());
+let threadSearchRequest = 0;
+let searchTimer: ReturnType<typeof setTimeout> | undefined;
 function runThreadSearch() {
-  clearThreadSearchHighlights();
-  const q = ($('thread-search-input')?.value || '').trim().toLocaleLowerCase();
-  if (!q) return;
-  const candidates: HTMLElement[] = [...$('events').querySelectorAll('.user-message, .assistant-block, .turn-notice, .tool-step')];
-  for (const el of candidates) {
-    if ((el.textContent || '').toLocaleLowerCase().includes(q)) {
-      el.classList.add('thread-search-hit');
-      threadSearchHits.push(el);
+  const request = ++threadSearchRequest;
+  clearTimeout(searchTimer);
+  threadSearch.match($('thread-search-input').value);
+  const s = thread(), stamp = generation;
+  if (!s || !$('thread-search-input').value.trim() || (!hasOlder && seq >= s.lastSeq)) return;
+  const current = () => generation === stamp && selected === s.id && request === threadSearchRequest && !$('thread-search-bar').hidden;
+  $('thread-search-count').textContent = '搜索中…';
+  searchTimer = setTimeout(async () => {
+    try {
+      const all = await readConversation(s, current);
+      if (!current() || !all.length) return;
+      if (thread()?.historyEpoch !== s.historyEpoch) throw Error('INVALID_HISTORY_PAGE');
+      // Keep deltas received during pagination. Never overwrite newer messages.
+      rows = [...all, ...rows.filter(r => r.seq > all.length)];
+      firstSeq = 1;
+      hasOlder = false;
+      epoch = s.historyEpoch;
+      seq = rows.at(-1).seq;
+      updateOlderUI();
+      drawHistory(effectiveRows(), false, { force: true });
+    } catch {
+      if (current()) $('thread-search-count').textContent = '仅已加载 ' + threadSearch.count;
     }
-  }
-  if (threadSearchHits.length) focusThreadSearchHit(0);
+  }, 250);
 }
 function openThreadSearch() {
   const bar = $('thread-search-bar');
@@ -9141,8 +9271,11 @@ function openThreadSearch() {
   runThreadSearch();
 }
 function closeThreadSearch() {
+  threadSearchRequest++;
+  clearTimeout(searchTimer);
+  $('thread-search-input').value = '';
   if ($('thread-search-bar')) $('thread-search-bar').hidden = true;
-  clearThreadSearchHighlights();
+  threadSearch.clear();
 }
 
 // Right Dock: Files & Git Changes
@@ -9154,6 +9287,38 @@ let dockSearchOverride: { workspaceId: string; query: string; entries: any[] } |
 let dockFilesBusy = false;
 let dockPreviewPath = '';
 let dockGitPollWs = '';
+let dockProjectKey = '';
+let dockPreviewRequest = 0;
+let dockListRequest = 0;
+let dockSearchRequest = 0;
+let dockTreeDir = '.';
+let dockTreePage = 1;
+let dockSubtree: { entries: any[]; truncated: boolean } | null = null;
+let dockFilesError = '';
+
+function syncFileProject() {
+  const p = currentInspectableProject();
+  const key = JSON.stringify([accountEpoch, p?.id, p?.deviceId, p?.localMode ?? p?.mode, p?.grantVersion]);
+  if (key === dockProjectKey) return;
+  dockProjectKey = key;
+  workspaceTreeCache.clear();
+  workspaceGitCache.clear();
+  dockGitPollWs = '';
+  navigateDirectory('.', false);
+}
+function navigateDirectory(path: string, load = true) {
+  dockTreeDir = path;
+  dockSubtree = null;
+  dockTreePage = 1;
+  dockListRequest++;
+  dockSearchRequest++;
+  dockFilesBusy = false;
+  dockFilesError = '';
+  dockSearchOverride = null;
+  $('dock-files-filter').value = '';
+  closeDockFilePreview();
+  if (load) void loadDockFilesPanel(false);
+}
 
 function currentInspectableProject() {
   const p = project();
@@ -9180,6 +9345,7 @@ function citePathIntoDraft(relPath: string) {
   showRemoteToast(`已引用 ${relPath}`);
 }
 function syncStatusBarGitInfo() {
+  syncFileProject();
   const btn = $('sb-git-btn');
   const p = currentInspectableProject();
   if (!btn || !p) {
@@ -9189,15 +9355,17 @@ function syncStatusBarGitInfo() {
   }
   const cached = workspaceGitCache.get(p.id);
   if (!cached && dockGitPollWs !== p.id && (p.localMode ?? p.mode) === 'execute') {
+    const key = dockProjectKey;
     dockGitPollWs = p.id;
     void action('workspaceInspect', { workspaceId: p.id, action: 'gitStatus' })
       .then(data => {
+        if (key !== dockProjectKey || currentInspectableProject()?.id !== p.id) return;
         workspaceGitCache.set(p.id, { ts: Date.now(), data });
         syncStatusBarGitInfo();
         if (browserDockOpen && toolDockTab === 'files') renderDockFilesPanel();
       })
       .catch(() => {})
-      .finally(() => { if (dockGitPollWs === p.id) dockGitPollWs = ''; });
+      .finally(() => { if (key === dockProjectKey && dockGitPollWs === p.id) dockGitPollWs = ''; });
     return;
   }
   const g = cached?.data;
@@ -9214,13 +9382,18 @@ function syncStatusBarGitInfo() {
   if ($('dock-changes-count')) { $('dock-changes-count').textContent = String(cnt); $('dock-changes-count').hidden = cnt === 0; }
 }
 function closeDockFilePreview() {
+  dockPreviewRequest++;
   dockPreviewPath = '';
+  $('dock-preview-body')?.replaceChildren();
+  if ($('dock-preview-path')) $('dock-preview-path').textContent = '';
   if ($('dock-file-preview')) $('dock-file-preview').hidden = true;
   if ($('dock-files-list')) $('dock-files-list').hidden = false;
 }
-async function openDockFilePreview(relPath: string, kind: 'read' | 'diff', staged = false) {
+async function openDockFilePreview(relPath: string, kind: 'read' | 'diff', staged = false, offset = 0) {
   const p = currentInspectableProject();
   if (!p) return;
+  const request = ++dockPreviewRequest;
+  const current = () => request === dockPreviewRequest && currentInspectableProject()?.id === p.id;
   dockPreviewPath = relPath;
   if ($('dock-files-list')) $('dock-files-list').hidden = true;
   if ($('dock-file-preview')) $('dock-file-preview').hidden = false;
@@ -9230,7 +9403,7 @@ async function openDockFilePreview(relPath: string, kind: 'read' | 'diff', stage
   try {
     if (kind === 'diff') {
       const res = await action('workspaceInspect', { workspaceId: p.id, action: 'gitDiff', path: relPath, staged });
-      if (dockPreviewPath !== relPath) return;
+      if (!current()) return;
       if (!res?.diff) {
         body.replaceChildren(element('p', '该文件暂无可展示的文本差异。', 'list-empty'));
         return;
@@ -9246,9 +9419,10 @@ async function openDockFilePreview(relPath: string, kind: 'read' | 'diff', stage
         pre.append(span);
       }
       body.replaceChildren(pre);
+      if (res.truncated) body.prepend(element('p', '差异较大，仅显示部分内容。', 'dock-plugin-desc'));
     } else {
-      const res = await action('workspaceInspect', { workspaceId: p.id, action: 'read', path: relPath, offset: 0, length: 300 });
-      if (dockPreviewPath !== relPath) return;
+      const res = await action('workspaceInspect', { workspaceId: p.id, action: 'read', path: relPath, offset, length: 300 });
+      if (!current()) return;
       if (res?.image && res.dataBase64) {
         const img = document.createElement('img');
         img.src = `data:${res.mime || 'image/png'};base64,${res.dataBase64}`;
@@ -9265,9 +9439,23 @@ async function openDockFilePreview(relPath: string, kind: 'read' | 'diff', stage
       highlightCode(code, String(res?.content || ''), ext);
       pre.append(code);
       body.replaceChildren(pre);
+      body.scrollTop = 0;
+      if (offset || res.truncated) {
+        const pager = element('div', undefined, 'dock-preview-pager');
+        const prev = element('button', '上一页', 'dock-link-btn');
+        const next = element('button', '下一页', 'dock-link-btn');
+        prev.type = next.type = 'button';
+        prev.disabled = offset === 0;
+        next.disabled = !(res.endLine > offset && (res.totalLines == null ? res.truncated : res.endLine < res.totalLines));
+        prev.onclick = () => void openDockFilePreview(relPath, 'read', false, Math.max(0, offset - 300));
+        next.onclick = () => void openDockFilePreview(relPath, 'read', false, res.endLine);
+        pager.append(prev, element('span', res.startLine + '–' + res.endLine + ' / ' + (res.totalLines ?? '?')), next);
+        body.prepend(pager);
+        if (res.truncated && next.disabled) body.append(element('p', '单页过长，内容已截断。', 'dock-plugin-desc'));
+      }
     }
   } catch (err: any) {
-    if (dockPreviewPath !== relPath) return;
+    if (!current()) return;
     body.replaceChildren(element('p', '加载失败：' + message(err), 'list-empty'));
   }
 }
@@ -9294,6 +9482,12 @@ function renderDockFilesPanel() {
     }
     if (listEl) listEl.replaceChildren();
     closeDockFilePreview();
+    return;
+  }
+  if (dockFilesError && statusBox) {
+    statusBox.hidden = false;
+    statusBox.replaceChildren(element('span', dockFilesError));
+    listEl?.replaceChildren();
     return;
   }
   if (dockFilesMode === 'changes') {
@@ -9330,19 +9524,29 @@ function renderDockFilesPanel() {
     const files = Array.isArray(g.files) ? g.files : [];
     const badgeChar: Record<string, string> = { modified: 'M', added: 'A', deleted: 'D', renamed: 'R', untracked: 'U', conflict: '!' };
     const frag = document.createDocumentFragment();
-    for (const f of files) {
-      const row = element('button', undefined, 'dock-file-row');
-      row.type = 'button';
-      row.title = f.path;
-      const namePart = f.path.split('/').pop() || f.path;
-      const dirPart = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
-      const labelSpan = element('span', namePart, 'dock-file-name');
-      if (dirPart) labelSpan.append(element('span', dirPart, 'dock-file-dir'));
-      const cite = element('span', '引用', 'dock-file-cite');
-      cite.onclick = e => { e.stopPropagation(); citePathIntoDraft(f.path); };
-      row.append(element('span', badgeChar[f.status] || 'M', `git-badge ${f.status || 'modified'}`), labelSpan, cite);
-      row.onclick = () => void openDockFilePreview(f.path, 'diff', Boolean(f.staged && !f.unstaged));
-      frag.append(row);
+    if (g.truncated) frag.append(element('p', '变更数量或输出超过上限，仅显示部分文件。', 'dock-plugin-desc'));
+    const groups = [true, false].map(staged => ({
+      staged, files: files.filter(f => staged ? f.staged : f.unstaged || !f.staged),
+    }));
+    for (const { staged, files: group } of groups) {
+      if (!group.length) continue;
+      frag.append(element('strong', (staged ? '已暂存' : '未暂存') + ' · ' + group.length, 'dock-plugin-desc'));
+      for (const f of group) {
+        const row = element('button', undefined, 'dock-file-row');
+        row.type = 'button';
+        row.title = f.path;
+        const namePart = f.path.split('/').pop() || f.path;
+        const dirPart = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
+        const labelSpan = element('span', namePart, 'dock-file-name');
+        if (dirPart) labelSpan.append(element('span', dirPart, 'dock-file-dir'));
+        const cite = element('span', '引用', 'dock-file-cite');
+        cite.onclick = e => { e.stopPropagation(); citePathIntoDraft(f.path); };
+        row.append(element('span', badgeChar[f.status] || 'M', `git-badge ${f.status || 'modified'}`), labelSpan, cite);
+        const flag = staged ? f.indexStatus : f.worktreeStatus;
+        if (flag && flag !== '?' && flag !== ' ') row.firstElementChild!.textContent = flag;
+        row.onclick = () => void openDockFilePreview(f.path, 'diff', staged);
+        frag.append(row);
+      }
     }
     if (!files.length) frag.append(element('p', '工作区干净，暂无未提交变更。', 'list-empty'));
     if (listEl) listEl.replaceChildren(frag);
@@ -9351,7 +9555,8 @@ function renderDockFilesPanel() {
     const rawFilter = ($('dock-files-filter')?.value || '').trim();
     const filterText = rawFilter.toLocaleLowerCase();
     const override = dockSearchOverride && dockSearchOverride.workspaceId === p.id && dockSearchOverride.query === rawFilter ? dockSearchOverride : null;
-    const cached = workspaceTreeCache.get(p.id);
+    if (branchChip) branchChip.hidden = true;
+    const cached = dockTreeDir === '.' ? workspaceTreeCache.get(p.id) : dockSubtree;
     if (!override && !cached) {
       if (listEl && !dockPreviewPath) listEl.replaceChildren(element('p', dockFilesBusy ? '正在加载项目文件…' : '暂无文件数据，点击刷新。', 'list-empty'));
       return;
@@ -9360,7 +9565,14 @@ function renderDockFilesPanel() {
       ? override.entries
       : (cached?.entries || []).filter(e => !filterText || e.path.toLocaleLowerCase().includes(filterText));
     const frag = document.createDocumentFragment();
-    for (const entry of entries.slice(0, 260)) {
+    if (dockTreeDir !== '.' || override) {
+      const parent = element('button', override ? '← 返回目录' : '↑ 上一级 · ' + dockTreeDir, 'dock-file-row');
+      parent.type = 'button';
+      parent.onclick = () => navigateDirectory(override ? dockTreeDir : dockTreeDir.split('/').slice(0, -1).join('/') || '.');
+      frag.append(parent);
+    }
+    const limit = dockTreePage * 200;
+    for (const entry of entries.slice(0, limit)) {
       const row = element('button', undefined, 'dock-file-row');
       row.type = 'button';
       row.style.paddingLeft = `${8 + Math.max(0, (entry.depth - 1) * 14)}px`;
@@ -9376,12 +9588,17 @@ function renderDockFilesPanel() {
         row.append(cite);
         row.onclick = () => void openDockFilePreview(entry.path, 'read');
       } else {
-        row.onclick = () => {
-          dockSearchOverride = null;
-          if ($('dock-files-filter')) { $('dock-files-filter').value = entry.path + '/'; renderDockFilesPanel(); }
-        };
+        row.onclick = () => navigateDirectory(entry.path);
       }
       frag.append(row);
+    }
+    if (entries.length > limit) {
+      const more = element('button', '显示更多（剩余 ' + (entries.length - limit) + '）', 'dock-file-row');
+      more.type = 'button';
+      more.onclick = () => { dockTreePage++; renderDockFilesPanel(); };
+      frag.append(more);
+    } else if (!override && cached?.truncated) {
+      frag.append(element('p', '目录列表已截断，可进入子目录或按 Enter 搜索整个项目。', 'dock-plugin-desc'));
     }
     if (!entries.length) {
       frag.append(element('p', override ? `全项目未找到包含「${rawFilter}」的文件。` : (filterText ? '未匹配到文件，按 Enter 执行全项目搜索。' : '目录为空。'), 'list-empty'));
@@ -9391,40 +9608,47 @@ function renderDockFilesPanel() {
 }
 async function loadDockFilesPanel(force = false) {
   const p = currentInspectableProject();
-  if (!p) { renderDockFilesPanel(); return; }
+  if (!p || (!force && dockFilesBusy)) { renderDockFilesPanel(); return; }
   const now = Date.now();
   const needGit = dockFilesMode === 'changes' && (force || !workspaceGitCache.has(p.id) || now - (workspaceGitCache.get(p.id)?.ts || 0) > 25000);
-  const needTree = dockFilesMode === 'tree' && (force || !workspaceTreeCache.has(p.id) || now - (workspaceTreeCache.get(p.id)?.ts || 0) > 60000);
+  const needTree = dockFilesMode === 'tree' && (force || (dockTreeDir === '.'
+    ? !workspaceTreeCache.has(p.id) || now - (workspaceTreeCache.get(p.id)?.ts || 0) > 60000
+    : !dockSubtree));
   if (!needGit && !needTree) { renderDockFilesPanel(); return; }
+  const request = ++dockListRequest;
   dockFilesBusy = true;
+  dockFilesError = '';
   renderDockFilesPanel();
   try {
     if (needGit) {
       const data = await action('workspaceInspect', { workspaceId: p.id, action: 'gitStatus' });
+      if (request !== dockListRequest || currentInspectableProject()?.id !== p.id) return;
       workspaceGitCache.set(p.id, { ts: Date.now(), data });
       syncStatusBarGitInfo();
     }
     if (needTree) {
-      const data = await action('workspaceInspect', { workspaceId: p.id, action: 'tree', path: '.', depth: 3 });
-      workspaceTreeCache.set(p.id, { ts: Date.now(), entries: Array.isArray(data?.entries) ? data.entries : [], truncated: Boolean(data?.truncated) });
+      const data = await action('workspaceInspect', { workspaceId: p.id, action: 'tree', path: dockTreeDir, depth: dockTreeDir === '.' ? 3 : 1 });
+      if (request !== dockListRequest || currentInspectableProject()?.id !== p.id) return;
+      const result = { ts: Date.now(), entries: Array.isArray(data?.entries) ? data.entries : [], truncated: Boolean(data?.truncated) };
+      if (dockTreeDir === '.') workspaceTreeCache.set(p.id, result);
+      else dockSubtree = result;
     }
   } catch (err: any) {
-    if ($('dock-files-status')) {
-      $('dock-files-status').hidden = false;
-      $('dock-files-status').replaceChildren(element('span', '加载失败：' + message(err)));
-    }
+    if (request === dockListRequest) dockFilesError = '加载失败：' + message(err);
   } finally {
-    dockFilesBusy = false;
-    renderDockFilesPanel();
+    if (request === dockListRequest) {
+      dockFilesBusy = false;
+      renderDockFilesPanel();
+    }
   }
 }
 
 // Composer slash commands, @ file completion, and prompt history
-const sentInputHistory: string[] = [];
-function rememberSentPrompt(textVal: string) {
-  if (!textVal || sentInputHistory[sentInputHistory.length - 1] === textVal) return;
-  sentInputHistory.push(textVal);
-  if (sentInputHistory.length > 30) sentInputHistory.shift();
+const sentInputHistory = new Map<string, string>();
+function rememberSentPrompt(text: string, key: string) {
+  sentInputHistory.delete(key);
+  sentInputHistory.set(key, text);
+  if (sentInputHistory.size > 30) sentInputHistory.delete(sentInputHistory.keys().next().value!);
 }
 interface ComposerSuggestion { key: string; iconName: string; title: string; subtitle: string; apply: () => void; }
 let composerSuggestions: ComposerSuggestion[] = [];
@@ -9439,6 +9663,12 @@ function getSlashCommands(): ComposerSuggestion[] {
     { key: '/compact', iconName: 'compress', title: '/compact', subtitle: '压缩当前会话上下文', apply: () => { $('draft').value = ''; rememberInput(); setBrowserDockOpen(true, 'memory'); $('dock-ctx-compact-btn')?.click(); } },
     { key: '/new', iconName: 'new', title: '/new', subtitle: '开启新对话', apply: () => { $('draft').value = ''; rememberInput(); openThread(null); } },
     { key: '/auto', iconName: 'spark', title: '/auto', subtitle: '切换当前会话无人值守模式', apply: () => { $('draft').value = ''; rememberInput(); $('autonomous-toggle')?.click(); } },
+    { key: '/mcp', iconName: 'sliders', title: '/mcp', subtitle: '查看 MCP 插件与工具状态', apply: () => { $('draft').value = ''; rememberInput(); setBrowserDockOpen(true, 'plugins'); } },
+    { key: '/skills', iconName: 'spark', title: '/skills', subtitle: '浏览并搜索项目技能', apply: () => {
+      $('draft').value = ''; rememberInput(); setBrowserDockOpen(true, 'memory');
+      $('dock-skills-card').scrollIntoView({ block: 'nearest' });
+      $('dock-skills-filter').focus();
+    } },
     { key: '/files', iconName: 'diff', title: '/files', subtitle: '打开右侧项目文件与 Git 变更面板', apply: () => { $('draft').value = ''; rememberInput(); setBrowserDockOpen(true, 'files'); } },
     { key: '/export', iconName: 'export', title: '/export', subtitle: '导出当前会话为 Markdown', apply: () => { $('draft').value = ''; rememberInput(); exportCurrentSessionMarkdown(); } },
     { key: '/search', iconName: 'search', title: '/search', subtitle: '在当前对话中搜索消息', apply: () => { $('draft').value = ''; rememberInput(); openThreadSearch(); } },
@@ -9517,8 +9747,10 @@ function updateComposerPopup() {
     const term = mentionMatch[1]!.toLocaleLowerCase();
     const cached = workspaceTreeCache.get(p.id);
     if (!cached && !dockFilesBusy) {
+      const key = dockProjectKey;
       void action('workspaceInspect', { workspaceId: p.id, action: 'tree', path: '.', depth: 3 })
         .then(data => {
+          if (key !== dockProjectKey || currentInspectableProject()?.id !== p.id) return;
           workspaceTreeCache.set(p.id, { ts: Date.now(), entries: Array.isArray(data?.entries) ? data.entries : [], truncated: Boolean(data?.truncated) });
           updateComposerPopup();
         })
@@ -9568,11 +9800,13 @@ function handleComposerPopupKey(e: KeyboardEvent): boolean {
 function initMilestone5Controls() {
   applyChatAppearance(false);
   if ($('dock-tab-files')) $('dock-tab-files').onclick = () => setToolDockTab('files');
-  if ($('dock-files-mode-changes')) $('dock-files-mode-changes').onclick = () => { dockFilesMode = 'changes'; dockSearchOverride = null; closeDockFilePreview(); void loadDockFilesPanel(false); };
-  if ($('dock-files-mode-tree')) $('dock-files-mode-tree').onclick = () => { dockFilesMode = 'tree'; dockSearchOverride = null; closeDockFilePreview(); void loadDockFilesPanel(false); };
+  if ($('dock-files-mode-changes')) $('dock-files-mode-changes').onclick = () => { dockFilesMode = 'changes'; navigateDirectory('.'); };
+  if ($('dock-files-mode-tree')) $('dock-files-mode-tree').onclick = () => { dockFilesMode = 'tree'; navigateDirectory('.'); };
   if ($('dock-files-refresh')) $('dock-files-refresh').onclick = () => { dockSearchOverride = null; closeDockFilePreview(); void loadDockFilesPanel(true); };
   if ($('dock-files-filter')) {
     $('dock-files-filter').oninput = () => {
+      dockSearchRequest++;
+      dockTreePage = 1;
       const cur = ($('dock-files-filter')?.value || '').trim();
       if (dockSearchOverride && dockSearchOverride.query !== cur) dockSearchOverride = null;
       renderDockFilesPanel();
@@ -9583,8 +9817,10 @@ function initMilestone5Controls() {
         const p = currentInspectableProject();
         const q = ($('dock-files-filter').value || '').trim();
         if (!p || !q) return;
+        const request = ++dockSearchRequest;
         void action('workspaceInspect', { workspaceId: p.id, action: 'searchFiles', query: q })
           .then(res => {
+            if (request !== dockSearchRequest || currentInspectableProject()?.id !== p.id) return;
             const found = (res?.files || []).map((fp: string) => ({ name: fp.split('/').pop() || fp, path: fp, kind: 'file', depth: 1 }));
             dockSearchOverride = { workspaceId: p.id, query: q, entries: found };
             renderDockFilesPanel();
@@ -9598,6 +9834,20 @@ function initMilestone5Controls() {
   if ($('dock-preview-close')) $('dock-preview-close').onclick = () => closeDockFilePreview();
   if ($('sb-git-btn')) $('sb-git-btn').onclick = () => { dockFilesMode = 'changes'; closeDockFilePreview(); setBrowserDockOpen(true, 'files'); void loadDockFilesPanel(true); };
 
+  const more = $('session-more-dialog');
+  $('session-more').onclick = () => {
+    const id = selected;
+    for (const button of more.querySelectorAll('button[data-action]')) {
+      const target = $(button.dataset.action);
+      button.disabled = target.disabled;
+      button.hidden = target.hidden;
+      button.onclick = () => {
+        more.close();
+        if (id && id === selected) target.click();
+      };
+    }
+    more.showModal();
+  };
   if ($('search-thread-btn')) $('search-thread-btn').onclick = () => openThreadSearch();
   if ($('export-session-btn')) $('export-session-btn').onclick = () => exportCurrentSessionMarkdown();
   if ($('appearance-btn')) $('appearance-btn').onclick = () => openAppearanceDialog();
@@ -9607,11 +9857,11 @@ function initMilestone5Controls() {
     $('thread-search-input').oninput = () => runThreadSearch();
     $('thread-search-input').onkeydown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') { e.preventDefault(); closeThreadSearch(); }
-      else if (e.key === 'Enter') { e.preventDefault(); focusThreadSearchHit(threadSearchIndex + (e.shiftKey ? -1 : 1)); }
+      else if (e.key === 'Enter') { e.preventDefault(); threadSearch.move(e.shiftKey ? -1 : 1); }
     };
   }
-  if ($('thread-search-prev')) $('thread-search-prev').onclick = () => focusThreadSearchHit(threadSearchIndex - 1);
-  if ($('thread-search-next')) $('thread-search-next').onclick = () => focusThreadSearchHit(threadSearchIndex + 1);
+  if ($('thread-search-prev')) $('thread-search-prev').onclick = () => threadSearch.move(-1);
+  if ($('thread-search-next')) $('thread-search-next').onclick = () => threadSearch.move(1);
   if ($('thread-search-close')) $('thread-search-close').onclick = () => closeThreadSearch();
 
   for (const b of document.querySelectorAll<HTMLButtonElement>('#ap-theme-group [data-ap-theme]')) {

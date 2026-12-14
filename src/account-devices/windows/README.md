@@ -38,7 +38,7 @@
 
 ## 重建 Windows x64 安装包
 
-在仓库根目录运行 `bundle.py` 生成应用压缩包。在 Windows 上用 .NET Framework 的 C# 编译器将 `WorkspaceSnapshot.cs` 和 `WorkspaceTree.cs` 一同编译为 `WorkspaceSnapshot.exe`，引用 `System.Web.Extensions.dll`。将 `PeerHost.cs`、`TaskHost.cs` 和 `LoginProtection.cs` 分别编译为同名 EXE，登录保护程序引用 `System.Security.dll`。四个程序均使用 x64 并放入同一目录。构建机使用 Python 3.11+、Pillow 和 NSIS 3。将以下参数替换为构建机上的实际路径，`build/payload` 应为空缺目录。
+在仓库根目录运行 `bundle.py` 生成应用压缩包。在 Windows 上用 .NET Framework 的 C# 编译器将 `WorkspaceSnapshot.cs` 和 `WorkspaceTree.cs` 一同编译为 `WorkspaceSnapshot.exe`，引用 `System.Web.Extensions.dll`。将 `PeerHost.cs`、`TaskHost.cs` 和 `LoginProtection.cs` 分别编译为同名 EXE，登录保护程序引用 `System.Security.dll`。四个程序均使用 x64 并放入同一目录。构建机使用 Node.js 24+、Python 3.11+、Pillow 和 NSIS 3。请先安装仓库开发依赖，打包脚本用 resedit 将 Telra 名称和图标写入 EXE，Windows 通知中心会读取这些资源。将以下参数替换为构建机上的实际路径，`build/payload` 应为空缺目录。
 
 ```sh
 python3 src/account-devices/windows/bundle.py ws-8.22.0.tgz desktop-commander-0.3.3.tgz windows-app.zip

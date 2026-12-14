@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.ui.json",
+  "compilerOptions": { "noImplicitAny": true },
+  "include": ["src/account-devices/ui/parts/**/*.ts"]
+}

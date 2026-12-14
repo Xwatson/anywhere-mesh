@@ -20,7 +20,7 @@ subprocess.run([node_bin, str(root / "scripts/build-runtime.ts")], cwd=str(root)
 modules = root / "dist" / "src"
 WS_INTEGRITY = "sha512-Ydggc987+RO0AnWtZ/7Wq9FtNvcrL1b/RO0ud9mWjUPgDrsAAwQSF51sm2hm1XofbU/4jkpGEsLFsZZxU+1DOg=="
 lock = root / "package-lock.json"
-ws_integrity = json.loads(lock.read_text())["packages"]["node_modules/ws"]["integrity"] if lock.exists() else WS_INTEGRITY
+ws_integrity = json.loads(lock.read_text())["packages"]["src/execution/node_modules/ws"]["integrity"] if lock.exists() else WS_INTEGRITY
 vendor = json.loads((raw_modules / "desktop-commander/vendor/provenance.json").read_text())
 if "sha512-" + base64.b64encode(hashlib.sha512(ws_archive.read_bytes()).digest()).decode() != ws_integrity:
     raise SystemExit("ws archive checksum mismatch")

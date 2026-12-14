@@ -555,6 +555,22 @@ export class SessionHost extends EventEmitter {
     return s;
   }
 
+  // SQLite tracks local writes and commits from other connections separately.
+  // Only idle sessions are cacheable: queue countdowns, questions and compaction are live state.
+  private idleSnapshot: { version: string; json: string } | undefined;
+
+  sessionsJson(): string {
+    const db = this.store.db;
+    const canCache = !db.isTransaction && !this.compacting.size;
+    if (!canCache) return JSON.stringify(this.sessions());
+    const version = JSON.stringify(db.prepare('SELECT total_changes() AS writes, data_version FROM pragma_data_version').get());
+    if (this.idleSnapshot?.version === version) return this.idleSnapshot.json;
+    const sessions = this.sessions();
+    const json = JSON.stringify(sessions);
+    this.idleSnapshot = sessions.some(s => s.activeTurnId || s.activeTurn) ? undefined : { version, json };
+    return json;
+  }
+
   sessions(): any[] {
     return this.store
       .all('sessions')
@@ -1032,7 +1048,27 @@ export class SessionHost extends EventEmitter {
     else await this.broker(this.workspace(t.workspaceId), 'stopTurn', { sessionId: t.sessionId, turnId: t.id, turnEpoch: 1 });
   }
 
+  private readonly pendingSends = new Map<string, { digest: string; result: Promise<any> }>();
+
+  private async onceWhileSending(key: string, digest: string, run: () => Promise<any>): Promise<any> {
+    const pending = this.pendingSends.get(key);
+    if (pending) {
+      if (pending.digest !== digest) throw Error('REQUEST_CONFLICT');
+      return pending.result;
+    }
+    // Register before any synchronous delta listeners or an async engine can re-enter.
+    const result = Promise.resolve().then(run);
+    this.pendingSends.set(key, { digest, result });
+    try { return await result; }
+    finally { this.pendingSends.delete(key); }
+  }
+
   async send(sessionId: string, body: any): Promise<any> {
+    uuid(body?.requestId);
+    return this.onceWhileSending(body.requestId, hash({ sessionId, body }), () => this.sendOnce(sessionId, body));
+  }
+
+  private async sendOnce(sessionId: string, body: any): Promise<any> {
     fields(body, ['requestId', 'text'], ['attachments', 'localFiles', 'mode']);
     uuid(body.requestId);
     text(body.text);
@@ -1332,6 +1368,10 @@ export class SessionHost extends EventEmitter {
 
   async steerPendingMessage(sessionId: string, queueId: string): Promise<any> {
     uuid(queueId);
+    return this.onceWhileSending('queue:' + queueId, sessionId, () => this.steerQueuedOnce(sessionId, queueId));
+  }
+
+  private async steerQueuedOnce(sessionId: string, queueId: string): Promise<any> {
     const s = this.session(sessionId);
     const list = Array.isArray(s.pendingMessages) ? s.pendingMessages : [];
     const item = list.find((m: any) => m.id === queueId);

@@ -325,6 +325,7 @@ async function listDirTree(root: string, rel: string, maxDepth = 2, signal?: any
     }
   };
   await walk(fullPath, rel === '.' ? '' : rel, 1);
+  if (lines.length >= 400) lines.push('[results truncated]');
   return {
     content: [{ type: 'text', text: lines.length ? lines.join('\n') : '(empty directory)' }],
   };
@@ -532,7 +533,7 @@ export function linuxWorkspace({ browserManager = null, pluginManager = null }: 
     const pluginResources = pluginManager?.exposedResources?.(ctx) ?? [];
     const pluginPrompts = pluginManager?.exposedPrompts?.(ctx) ?? [];
     const pluginInfo = pluginManager?.publicState?.(ctx) ?? null;
-    const discovered = ctx?.workspaceRoot ? discoverProjectContext(ctx.workspaceRoot) : null;
+    const discovered = ctx?.discovered ?? (ctx?.workspaceRoot ? discoverProjectContext(ctx.workspaceRoot) : null);
     return {
       platform: 'linux',
       shell: '/bin/bash',
@@ -546,7 +547,6 @@ export function linuxWorkspace({ browserManager = null, pluginManager = null }: 
       ...(pluginPrompts.length ? { pluginPrompts } : {}),
       ...(pluginInfo ? { plugins: pluginInfo } : {}),
       ...(discovered?.skills?.length ? { projectSkills: discovered.skills } : {}),
-      ...(discovered?.mcpConfigs?.length ? { projectMcpConfigs: discovered.mcpConfigs } : {}),
     };
   };
 

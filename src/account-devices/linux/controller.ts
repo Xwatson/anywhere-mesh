@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { BrowserManager } from '../../browser/manager.ts';
+import { pluginKeyProtection } from '../../plugins/store.ts';
 import { PluginManager } from '../../plugins/manager.ts';
 import { linuxWorkspace } from '../linux-workspace.ts';
 import { loadSavedServerUrl, readDefaultServerUrl, saveServerUrl } from '../server-config.ts';
@@ -51,7 +52,15 @@ const browserManager = new BrowserManager({
     reply({ event: 'stream', data: { type: 'browser_state', payload: browserManager.publicState() } });
   },
 });
+async function readPluginKey() {
+  if (process.env.TELRA_PLUGIN_KEY_PIPE !== '1') return null;
+  delete process.env.TELRA_PLUGIN_KEY_PIPE;
+  const chunks: Buffer[] = [];
+  for await (const chunk of createReadStream('', { fd: 3, autoClose: true })) chunks.push(chunk);
+  return pluginKeyProtection(Buffer.concat(chunks));
+}
 const pluginManager = new PluginManager({
+  secretProtection: await readPluginKey().catch(() => null),
   stateDir: cfg.stateDir,
   toolsDir: process.env.ANYWHERE_MESH_TOOLS_DIR || dirname(process.execPath),
   bridgeUrl: process.env.ANYWHERE_BUILTIN_BROWSER_URL || null,

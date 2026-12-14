@@ -28,7 +28,14 @@ import tempfile
 WS_INTEGRITY = "sha512-Ydggc987+RO0AnWtZ/7Wq9FtNvcrL1b/RO0ud9mWjUPgDrsAAwQSF51sm2hm1XofbU/4jkpGEsLFsZZxU+1DOg=="
 MANIFEST_DOMAIN_PREFIX = "anywhere-mesh-update-v1\n"
 LINUX_RUNTIME_ABI = "e45.3.3-n24.21.0-et2.6.4-lin"
-MAC_RUNTIME_ABI = "e45.3.3-n24.21.0-et2.6.4-mac"
+
+
+# The icon lives outside Resources/app. Older runtimes need a complete .app
+# replacement even if their JS already reports a recent Telra version.
+def compute_mac_runtime_abi(src_root: Path) -> str:
+    icon = src_root / "src/account-devices/macos/icon-1024.png"
+    return "e45.3.3-n24.21.0-et2.6.4-mac-" + hashlib.sha256(icon.read_bytes()).hexdigest()[:8]
+
 
 WIN_FILES = {
     "desktop": ["main.cjs", "builtin-browser.cjs", "package.json", "contract.cjs", "updater-core.mjs", "updater.cjs", "apply-update.mjs"],
@@ -100,8 +107,9 @@ def sign_manifest(manifest: dict, private_key_path: Path) -> dict:
 def compute_windows_runtime_abi(src_root: Path) -> str:
     win_dir = src_root / "src/account-devices/windows"
     h = hashlib.sha256()
-    for cs_name in ("WorkspaceSnapshot.cs", "PeerHost.cs", "TaskHost.cs", "LoginProtection.cs"):
-        h.update((win_dir / cs_name).read_bytes())
+    for resource_name in ("WorkspaceSnapshot.cs", "PeerHost.cs", "TaskHost.cs", "LoginProtection.cs",
+                          "brand-exe.mjs", "icon-512.png"):
+        h.update((win_dir / resource_name).read_bytes())
     return f"e45.3.3-n24.21.0-et2.6.4-win-{h.hexdigest()[:8]}"
 
 
@@ -305,7 +313,7 @@ def main():
     version = json.loads((src_root / "package.json").read_text(encoding="utf-8"))["version"]
     win_abi = compute_windows_runtime_abi(src_root)
     lin_abi = LINUX_RUNTIME_ABI
-    mac_abi = MAC_RUNTIME_ABI
+    mac_abi = compute_mac_runtime_abi(src_root)
 
     notes = args.notes
     if args.notes_file is not None:

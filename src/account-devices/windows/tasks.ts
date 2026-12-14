@@ -61,15 +61,24 @@ export function buildTaskEnv(baseEnv = process.env, runtimeDir = dirname(process
   return env;
 }
 
-function killTree(pid) {
-  if (!pid) return;
+function killTree(child: import('node:child_process').ChildProcess) {
+  const pid = child.pid;
+  if (!pid || child.exitCode !== null || child.signalCode !== null) return;
+  const killShell = () => {
+    try { child.kill(); } catch {}
+  };
   if (process.platform === 'win32') {
+    // taskkill needs the parent PID alive to enumerate and stop its descendants.
     try {
-      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, () => {});
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 2500 }, error => {
+        if (error) killShell();
+      });
+      return;
     } catch {}
   } else {
     try { process.kill(-pid, 'SIGKILL'); } catch {}
   }
+  killShell();
 }
 
 function abortError(signal) {
@@ -103,9 +112,11 @@ export async function runTask({ stateDir, workspaceRoot, rootIdentity, identifyR
       let aborted = false;
       let timedOut = false;
       let abortWatch: ReturnType<typeof setTimeout> | null = null;
+      let terminating = false;
       const terminate = () => {
-        killTree(child.pid);
-        try { child.kill(); } catch {}
+        if (terminating) return;
+        terminating = true;
+        killTree(child);
       };
       const onAbort = () => {
         aborted = true;

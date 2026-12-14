@@ -1,6 +1,8 @@
 // Safe, read-only local project discovery for Agent Skills (SKILL.md) and project MCP configs (.mcp.json).
 // Runs locally on the user's device; never follows symlinks outside workspaceRoot and never leaks secret env/header values.
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { Worker, parentPort, workerData } from 'node:worker_threads';
+import { openSync, closeSync, readSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, relative, sep } from 'node:path';
 
 export interface DiscoveredProjectSkill {
@@ -189,12 +191,20 @@ export function discoverProjectSkills(workspaceRoot: string): DiscoveredProjectS
       if (!seenPaths.has(relPath)) {
         seenPaths.add(relPath);
         try {
-          const buf = readFileSync(skillFile);
+          const fd = openSync(skillFile, 'r');
+          const buffer = Buffer.alloc(MAX_SKILL_HEAD_BYTES);
+          let buf: Buffer;
+          try {
+            buf = buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, 0));
+          } finally { closeSync(fd); }
           if (!buf.subarray(0, 1024).includes(0)) {
-            const head = buf.subarray(0, MAX_SKILL_HEAD_BYTES).toString('utf8');
+            const head = buf.toString('utf8');
             const dirName = basename(realDir);
             const meta = parseSkillFrontmatter(head, dirName);
-            const id = dirName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 48) || `skill-${out.length + 1}`;
+            const slug = dirName.normalize('NFKC').toLowerCase();
+            const id = /^[a-z0-9_-]{1,48}$/.test(slug) ? slug
+              : /^[a-z0-9][a-z0-9_-]{0,47}$/i.test(meta.name) ? meta.name.toLowerCase()
+              : 'skill-' + createHash('sha256').update(relPath).digest('hex').slice(0, 10);
             const nameKey = meta.name.toLowerCase();
             if (!seenIds.has(id) && !seenNames.has(nameKey)) {
               seenIds.add(id);
@@ -309,13 +319,16 @@ export function discoverProjectMcpConfigs(workspaceRoot: string): DiscoveredProj
       if (!rawUrl && !rawCmd) continue;
       const transport: 'stdio' | 'http' =
         rawUrl || entry.type === 'http' || entry.type === 'streamable-http' || entry.type === 'sse' ? 'http' : 'stdio';
-      const argsPreview = Array.isArray(entry.args) ? entry.args.map(String).slice(0, 8).join(' ') : '';
+      let origin = '';
+      if (transport === 'http') {
+        try { origin = new URL(rawUrl).origin; } catch { /* invalid config */ }
+      }
       out.push({
         name: String(name).slice(0, 64),
         sourceFile: relFile,
         transport,
-        commandPreview: transport === 'stdio' ? `${rawCmd}${argsPreview ? ' ' + argsPreview : ''}`.slice(0, 180) : '',
-        url: transport === 'http' ? rawUrl.slice(0, 260) : '',
+        commandPreview: transport === 'stdio' ? basename(rawCmd).slice(0, 80) : '',
+        url: origin,
         envKeys: entry.env && typeof entry.env === 'object' ? Object.keys(entry.env).slice(0, 24) : [],
         headerKeys: entry.headers && typeof entry.headers === 'object' ? Object.keys(entry.headers).slice(0, 24) : [],
       });
@@ -358,15 +371,83 @@ export function discoverProjectContext(
     mcpConfigs: discoverProjectMcpConfigs(workspaceRoot),
     scannedAt: Date.now(),
   };
+  rememberSnapshot(workspaceRoot, snap);
+  return snap;
+}
+
+function rememberSnapshot(workspaceRoot: string, snap: ProjectDiscoverySnapshot) {
   discoveryCache.set(workspaceRoot, snap);
   if (discoveryCache.size > 48) {
     const oldest = discoveryCache.keys().next().value;
     if (oldest) discoveryCache.delete(oldest);
   }
-  return snap;
+}
+
+// Filesystem walks (including network-mounted directories) must not block RPC or heartbeats.
+// Serialize background scans across projects and discard results invalidated during a scan.
+type DiscoveryJob = { allowed: () => boolean; changed: () => void };
+const pendingScans = new Map<string, DiscoveryJob>();
+let activeScan: { root: string; worker: Worker } | undefined;
+const emptySnapshot: ProjectDiscoverySnapshot = { skills: [], mcpConfigs: [], scannedAt: 0 };
+
+export function cachedProjectContext(root: string): ProjectDiscoverySnapshot {
+  return discoveryCache.get(root) ?? emptySnapshot;
+}
+
+export function scheduleProjectDiscovery(root: string, allowed: () => boolean, changed: () => void) {
+  const cached = cachedProjectContext(root);
+  if (Date.now() - cached.scannedAt >= CACHE_TTL_MS && !pendingScans.has(root)) {
+    pendingScans.set(root, { allowed, changed });
+    startNextScan();
+  }
+  return cachedProjectContext(root);
+}
+
+function startNextScan() {
+  if (activeScan) return;
+  for (const [root, job] of pendingScans) {
+    if (!job.allowed()) { pendingScans.delete(root); discoveryCache.delete(root); continue; }
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL(import.meta.url), {
+        // A file worker cannot inherit stdin-only Node flags such as --input-type.
+        workerData: { job: 'telra-project-discovery', root }, env: {}, execArgv: [],
+      });
+    } catch { pendingScans.delete(root); continue; }
+    activeScan = { root, worker };
+    const timeout = setTimeout(() => void worker.terminate(), 15000);
+    timeout.unref();
+    worker.once('message', (snap: ProjectDiscoverySnapshot) => {
+      if (pendingScans.get(root) !== job) return;
+      if (!job.allowed()) { discoveryCache.delete(root); return; }
+      const prev = cachedProjectContext(root);
+      rememberSnapshot(root, snap);
+      if (JSON.stringify(prev.skills) !== JSON.stringify(snap.skills) ||
+          JSON.stringify(prev.mcpConfigs) !== JSON.stringify(snap.mcpConfigs)) job.changed();
+    });
+    worker.once('error', () => { /* retry on the next authorized poll */ });
+    worker.once('exit', () => {
+      clearTimeout(timeout);
+      if (pendingScans.get(root) === job) pendingScans.delete(root);
+      activeScan = undefined;
+      startNextScan();
+    });
+    worker.unref();
+    break;
+  }
 }
 
 export function invalidateProjectDiscoveryCache(workspaceRoot?: string): void {
-  if (workspaceRoot) discoveryCache.delete(workspaceRoot);
-  else discoveryCache.clear();
+  if (workspaceRoot) {
+    discoveryCache.delete(workspaceRoot);
+    pendingScans.delete(workspaceRoot);
+  } else {
+    discoveryCache.clear();
+    pendingScans.clear();
+  }
+  if (activeScan && (!workspaceRoot || activeScan.root === workspaceRoot)) void activeScan.worker.terminate();
+}
+
+if (parentPort && workerData?.job === 'telra-project-discovery') {
+  parentPort.postMessage(discoverProjectContext(workerData.root));
 }

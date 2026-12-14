@@ -181,6 +181,7 @@
       <button id="show-rail" class="icon-button" aria-label="打开侧栏" title="打开侧栏"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-panel"></use></svg></button>
       <div class="crumb"><svg class="icon " aria-hidden="true" focusable="false"><use href="#i-folder"></use></svg><span id="crumb-project">工作区</span><i aria-hidden="true">/</i><span id="session-title">新对话</span></div>
       <div id="session-actions" class="session-actions" hidden>
+        <button id="session-more" type="button" class="icon-button" aria-label="更多会话操作" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-more"></use></svg></button>
         <button id="rename-session" class="icon-button" type="button" title="重命名会话" aria-label="重命名会话"><svg class="icon" aria-hidden="true"><use href="#i-edit"></use></svg></button>
         <button id="search-thread-btn" class="icon-button" type="button" title="会话内搜索" aria-label="会话内搜索"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg></button>
         <button id="export-session-btn" class="icon-button" type="button" title="导出对话为 Markdown" aria-label="导出对话为 Markdown"><svg class="icon" aria-hidden="true"><use href="#i-export"></use></svg></button>
@@ -427,7 +428,7 @@
         <section id="dock-panel-plugins" class="dock-panel dock-panel-scroll" role="tabpanel" aria-labelledby="dock-tab-plugins" hidden>
           <div class="dock-section-head">
             <div class="dock-section-title">
-              <strong>本地 MCP 插件与工具</strong>
+              <strong id="dock-plugins-title">本地 MCP 插件与工具</strong>
               <small id="dock-plugins-summary" class="muted">本机工具与服务状态</small>
             </div>
             <div class="dock-section-actions">
@@ -464,6 +465,7 @@
               <span class="dock-card-title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-spark"></use></svg><span>项目技能 (Skills)</span></span>
               <span id="dock-skills-count" class="dock-skills-count">0</span>
             </div>
+            <input type="search" id="dock-skills-filter" aria-label="筛选项目技能" placeholder="按名称、说明或路径筛选技能">
             <div id="dock-skills-list" class="dock-skills-list"></div>
           </div>
           <div class="dock-card dock-mem-card">
@@ -518,6 +520,15 @@
   <div id="attention-list" class="attention-list"></div>
 </div>
 
+<dialog id="session-more-dialog" aria-labelledby="session-more-title">
+  <h2 id="session-more-title">会话操作</h2>
+  <button type="button" data-action="rename-session">重命名</button>
+  <button type="button" data-action="search-thread-btn">搜索会话</button>
+  <button type="button" data-action="export-session-btn">导出为 Markdown</button>
+  <button type="button" data-action="appearance-btn">阅读外观</button>
+  <button type="button" class="danger-text" data-action="delete-session">删除会话</button>
+  <button class="secondary dialog-close" type="button">取消</button>
+</dialog>
 <dialog id="search-dialog" class="palette-dialog" aria-labelledby="search-heading">
   <div class="dialog-head palette-head">
     <h2 id="search-heading" class="dialog-title-with-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-command"></use></svg><span>快速跳转与命令面板</span></h2>
@@ -840,6 +851,7 @@
   <div class="dialog-head"><h2 id="plugins-heading">插件管理 (MCP)</h2><button class="icon-button dialog-close" type="button" aria-label="关闭"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></div>
   <div class="dialog-body">
     <div class="plugins-top-meta">
+      <p id="plugin-protection" role="status" class="plugin-hint" hidden></p>
       <div id="plugins-runtimes" class="plugin-runtimes"></div>
     </div>
     <p class="browser-note">安全提示：插件仅在本机安装与运行，服务端无法远程开启。浏览器接管插件可访问已登录网页，Computer Use 插件可控制桌面键鼠，请按需开启，随时关闭即立即终止进程。</p>

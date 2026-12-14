@@ -253,7 +253,6 @@ test('concurrent sessions on the same project run in parallel with per-engine la
   await clientA.act('subscribe', { sessionId: s2.id, afterSeq: 0 });
   await new Promise(r => setTimeout(r, 40));
 
-  const t0 = Date.now();
   // Send Session 1 (Codex) -> enters immediately!
   const sent1 = await clientA.act('send', { sessionId: s1.id, requestId: randomUUID(), text: '读取第一行 #1' });
   assert.equal(Boolean(sent1.activeTurn?.queued), false);
@@ -266,6 +265,7 @@ test('concurrent sessions on the same project run in parallel with per-engine la
   assert.ok(sent2.activeTurn?.queueRemainingMs > 0);
 
   // Immediately send Antigravity session on SAME workspace -> independent queue, starts immediately with 0 wait!
+  const agyRequestedAt = Date.now();
   const sentAgy = await clientA.act('send', { sessionId: sAgy.id, requestId: randomUUID(), text: 'Antigravity 并发测试' });
   assert.equal(Boolean(sentAgy.activeTurn?.queued), false);
 
@@ -302,7 +302,7 @@ test('concurrent sessions on the same project run in parallel with per-engine la
   assert.ok(gapMs >= 200 && gapMs < 500, `Expected Turn 2 to enter after stagger (~260-320ms) without waiting for Turn 1 (540ms), got gap=${gapMs}ms`);
   // Antigravity entered immediately without waiting for Codex cooldown!
   assert.equal(agyEntered.length, 1);
-  assert.ok(agyEntered[0].at - t0 < 220, `Expected Antigravity to start immediately, took ${agyEntered[0].at - t0}ms`);
+  assert.ok(agyEntered[0].at - agyRequestedAt < 220, `Expected Antigravity to start immediately, took ${agyEntered[0].at - agyRequestedAt}ms`);
 
   // Verify SSE stream received queue unblocking delta for s2
   assert.ok(streamA.some(m => m.type === 'delta' && m.payload?.sessionId === s2.id && m.payload?.delta?.kind === 'queue' && m.payload.delta.queued === false));

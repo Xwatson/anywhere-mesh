@@ -1,6 +1,6 @@
 {
   "name": "anywhere-mesh",
-  "version": "0.12.1",
+  "version": "0.12.3",
   "description": "Telra — One AI workspace across every machine you own. Control local codebases and tools across all your devices over an encrypted mesh.",
   "private": true,
   "type": "module",
@@ -16,12 +16,13 @@
     "src/workspace"
   ],
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.ui.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.ui.json --noEmit && tsc -p tsconfig.ui.strict.json --noEmit",
     "typecheck:node": "tsc -p tsconfig.json --noEmit",
-    "typecheck:ui": "tsc -p tsconfig.ui.json --noEmit",
+    "typecheck:ui": "tsc -p tsconfig.ui.json --noEmit && tsc -p tsconfig.ui.strict.json --noEmit",
     "build:ui": "node scripts/build-runtime.ts --ui",
     "build:client": "node scripts/build-runtime.ts --client",
     "build:wan": "bash src/account-devices/wan/build.sh",
+    "test:ui": "node scripts/build-runtime.ts --ui && node scripts/ui-smoke.mjs",
     "test": "node scripts/run-tests.ts"
   },
   "dependencies": {
@@ -32,6 +33,7 @@
     "@types/node": "^26.6.12",
     "@types/ws": "^8.18.2",
     "esbuild": "^0.28.2",
+    "resedit": "3.1.1",
     "typescript": "^7.0.2"
   }
 }

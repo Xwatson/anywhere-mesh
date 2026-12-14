@@ -1,9 +1,9 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, protocol, session, net, screen, clipboard, dialog, Menu, nativeTheme, powerMonitor, shell, Notification } = require('electron');
+const { app, safeStorage, BrowserWindow, ipcMain, protocol, session, net, screen, clipboard, dialog, Menu, nativeTheme, powerMonitor, shell, Notification } = require('electron');
 const { spawn } = require('node:child_process');
-const { accessSync, realpathSync, mkdirSync, existsSync, copyFileSync, readFileSync, writeFileSync, statSync, constants } = require('node:fs');
+const { accessSync, realpathSync, mkdirSync, unlinkSync, existsSync, copyFileSync, readFileSync, writeFileSync, statSync, constants } = require('node:fs');
 const { homedir } = require('node:os');
-const { basename, resolve, sep, extname } = require('node:path');
+const { basename, resolve, relative, sep, extname } = require('node:path');
 const { fileURLToPath, pathToFileURL } = require('node:url');
 const { createInterface } = require('node:readline');
 const { trustedSender } = require('./contract.cjs');
@@ -31,6 +31,23 @@ let pickingWorkspace=false;
 let updater = null;
 let builtinBrowser = null;
 let windowLoaded = false;
+
+// Send the unwrapped key over a dedicated pipe, never via argv or inherited environment.
+function desktopPluginKey(root) {
+  try {
+    if (!root || !safeStorage.isEncryptionAvailable()) return null;
+    if (process.platform === 'linux' && !['gnome_libsecret', 'kwallet', 'kwallet5', 'kwallet6'].includes(safeStorage.getSelectedStorageBackend())) return null;
+    const file = resolve(root, 'plugin-key.sealed');
+    if (existsSync(file)) {
+      const key = Buffer.from(safeStorage.decryptString(readFileSync(file)), 'base64');
+      return key.length === 32 ? key : null;
+    }
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    const key = require('node:crypto').randomBytes(32);
+    writeFileSync(file, safeStorage.encryptString(key.toString('base64')), { flag: 'wx', mode: 0o600 });
+    return key;
+  } catch { return null; }
+}
 
 function parseSafeExternalUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return null;
@@ -204,6 +221,24 @@ const profile = installedMac ? resolve(macRoot, 'profile') : windowsDevice ? res
 mkdirSync(profile, { recursive: true, mode: 0o700 });
 app.setPath('userData', profile);
 app.setName('Telra');
+const windowsAppId = 'Telra.Desktop';
+if (installedWindows) app.setAppUserModelId(windowsAppId);
+
+// Electron 45 used the old EXE's ProductName to create a second Start menu
+// link for our AUMID. It can still win sender lookup after the EXE is gone.
+function removeLegacyNotificationShortcut() {
+  const link = resolve(app.getPath('appData'), 'Microsoft/Windows/Start Menu/Programs/Electron.lnk');
+  if (!existsSync(link)) return;
+  try {
+    const { appUserModelId, target, args } = shell.readShortcutLink(link);
+    if (appUserModelId !== windowsAppId || args || !target) return;
+    const installedTarget = relative(resolve(process.execPath, '../..'), target);
+    if (/^app-[a-f0-9]{16}\\Telra\.exe$/i.test(installedTarget)) unlinkSync(link);
+  } catch (err) {
+    console.warn('Could not check the legacy Telra notification shortcut:', err.message);
+  }
+}
+
 app.disableHardwareAcceleration();
 app.enableSandbox();
 protocol.registerSchemesAsPrivileged([{ scheme: 'anywhere-desktop', privileges: { standard: true, secure: true, supportFetchAPI: false, corsEnabled: false } }]);
@@ -243,7 +278,7 @@ async function stop() {
 }
 if (single) app.whenReady().then(async () => {
   if (installedWindows) {
-    app.setAppUserModelId('Telra.Desktop');
+    removeLegacyNotificationShortcut();
     mkdirSync(resolve(windowsRoot,'project'), {recursive:true});
     if (!existsSync(resolve(windowsRoot,'ca.crt'))) {
       copyFileSync(resolve(process.resourcesPath,'tools/ca.crt'),resolve(windowsRoot,'ca.crt'),constants.COPYFILE_EXCL);
@@ -318,9 +353,16 @@ if (single) app.whenReady().then(async () => {
   const controllerPath = existsSync(resolve(appDir, `${controllerStem}.mjs`))
     ? resolve(appDir, `${controllerStem}.mjs`)
     : resolve(appDir, `${controllerStem}.ts`);
+  const pluginKey = desktopPluginKey(linuxRoot || macRoot);
+  if (pluginKey) env.TELRA_PLUGIN_KEY_PIPE = '1';
   child = spawn(backend, [controllerPath, ...(deviceSlot ? [deviceSlot] : []), ...(wanProfile ? ['wan'] : [])], {
-    stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...env, ...builtinEnv, NODE_NO_WARNINGS: '1' },
+    stdio: pluginKey ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...env, ...builtinEnv, NODE_NO_WARNINGS: '1' },
   });
+  if (pluginKey) {
+    const pipe = child.stdio[3];
+    pipe.on('error', () => pluginKey.fill(0));
+    pipe.end(pluginKey, () => pluginKey.fill(0));
+  }
   child.stderr.on('data', chunk => process.stderr.write(chunk));
   const lines = createInterface({ input: child.stdout });
   const maybeMarkHealthy = () => {
@@ -637,7 +679,7 @@ if (single) app.whenReady().then(async () => {
     try {
       const state = await request('state', {});
       if (!state) throw Error('DESKTOP_STATE_UNAVAILABLE');
-      if (!updater || !updater.canInstall || updater.runtimeAbi !== 'e45.3.3-n24.21.0-et2.6.4-mac') {
+      if (!updater || !updater.canInstall || !/^e45\.3\.3-n24\.21\.0-et2\.6\.4-mac-[a-f0-9]{8}$/.test(updater.runtimeAbi)) {
         throw Error('MACOS_UPDATER_NOT_CONFIGURED');
       }
       console.log('macOS desktop smoke passed');

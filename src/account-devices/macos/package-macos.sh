@@ -112,7 +112,7 @@ with tarfile.open(archive, "r:gz") as tar:
     "name": "anywhere-mesh",
     "productName": "Telra",
     "version": version,
-    "runtimeAbi": "e45.3.3-n24.21.0-et2.6.4-mac",
+    "runtimeAbi": runpy.run_path("src/account-devices/wan/publish-update.py")["compute_mac_runtime_abi"](Path.cwd()),
     "main": "src/desktop/main.cjs",
 }, indent=2) + "\n")
 PY
@@ -126,6 +126,12 @@ plutil -replace CFBundleIconFile -string Telra "$plist"
 plutil -replace CFBundleIdentifier -string com.anywheremesh.desktop "$plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$plist"
 plutil -replace CFBundleVersion -string "$version" "$plist"
+
+test "$(plutil -extract CFBundleIconFile raw "$plist")" = Telra
+test "$(plutil -extract CFBundleDisplayName raw "$plist")" = Telra
+test ! -e "$resources/electron.icns"
+iconutil -c iconset "$resources/Telra.icns" -o "$stage/verify.iconset"
+test -s "$stage/verify.iconset/icon_512x512@2x.png"
 
 codesign --force --deep --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"
@@ -166,8 +172,10 @@ const appDir = join(bundleDir, "Contents/Resources/app");
 const core = await import(join(appDir, "src/desktop/updater-core.mjs"));
 const req = createRequire(import.meta.url);
 const { checkStartupRollbackSync } = req(join(appDir, "src/desktop/updater.cjs"));
+const runtimeAbi = core.readInstalledMeta(appDir).runtimeAbi;
+assert.match(runtimeAbi, /^e45\.3\.3-n24\.21\.0-et2\.6\.4-mac-[a-f0-9]{8}$/);
 const tarGz = core.createTarGz([
-  { name: "package.json", content: JSON.stringify({ name: "anywhere-mesh", productName: "Telra", version: nextVer, runtimeAbi: "e45.3.3-n24.21.0-et2.6.4-mac", main: "src/desktop/main.cjs" }) + "\n" },
+  { name: "package.json", content: JSON.stringify({ name: "anywhere-mesh", productName: "Telra", version: nextVer, runtimeAbi, main: "src/desktop/main.cjs" }) + "\n" },
   { name: "src/desktop/main.cjs", content: readFileSync(join(appDir, "src/desktop/main.cjs")) },
 ]);
 mkdirSync(join(dataRoot, "updates/runner"), { recursive: true });
@@ -223,3 +231,36 @@ grep -Fx 'macOS desktop smoke passed' "$smoke_log"
 archive="$output_dir/Telra-$version-macos-$arch.zip"
 ditto -c -k --keepParent "$bundle" "$archive"
 (cd "$output_dir" && shasum -a 256 "$(basename "$archive")" > "$(basename "$archive").sha256")
+
+# Exercise the actual full-update runner against a legacy app path. Its
+# Resources/app may be up to date even though it still has electron.icns.
+legacy="$stage/updater-test/AnywhereMesh.app"
+mkdir -p "$legacy/Contents/Resources"
+touch "$legacy/Contents/Resources/electron.icns"
+"$tools/node" --input-type=module - "$resources/app" "$archive" "$legacy" "$version" <<'JS'
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { statSync, writeFileSync } from "node:fs";
+import { join, dirname } from "node:path";
+const [app, archivePath, installDir, version] = process.argv.slice(2);
+const core = await import(join(app, "src/desktop/updater-core.mjs"));
+const platformKey = "darwin-" + process.arch;
+const { runtimeAbi } = core.readInstalledMeta(app);
+const sha256 = await core.computeFileSha256(archivePath);
+const full = { url: "/updates/full.zip", size: statSync(archivePath).size, sha256, kind: "macos-zip" };
+const bundle = { url: "/updates/app.tar.gz", size: 1024, sha256: "0".repeat(64), runtimeAbi };
+const manifest = { schemaVersion: 1, channel: "stable", version, targets: { [platformKey]: { full, bundle } } };
+const fromVersion = "0.5.5";
+const select = abi => core.selectUpdateArtifact(manifest, { currentVersion: fromVersion, platformKey, runtimeAbi: abi });
+assert.equal(select(runtimeAbi).mode, "bundle");
+const { mode, kind } = select("e45.3.3-n24.21.0-et2.6.4-mac");
+assert.equal(mode, "full");
+const stateFile = join(dirname(installDir), "legacy-state.json");
+const job = join(dirname(installDir), "full-job.json");
+writeFileSync(job, JSON.stringify({ mode, kind, fromVersion, targetVersion: version, archivePath, sha256, installDir, stateFile, relaunch: false }));
+execFileSync(process.execPath, [join(app, "src/desktop/apply-update.mjs"), job], { stdio: "inherit", timeout: 150000 });
+JS
+test ! -e "$legacy/Contents/Resources/electron.icns"
+cmp "$legacy/Contents/Resources/Telra.icns" "$resources/Telra.icns"
+codesign --verify --deep --strict "$legacy"
+echo "macOS legacy notification icon migration passed"

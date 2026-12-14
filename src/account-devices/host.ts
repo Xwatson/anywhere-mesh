@@ -165,18 +165,17 @@ export async function startServer(config) {
   }
   function deviceRows(id?: any) {
     return directory.devices(id).map(d => ({ ...d, disabled: Boolean(d.disabled), online: online.has(d.id),
-      lastSeen: online.get(d.id)?.lastSeen ?? d.lastSeen }));
+      lastSeen: online.get(d.id)?.saved ?? d.lastSeen }));
   }
   function workspaceRows(userId, thisDevice) {
     return directory.workspaces(userId).map(p => {
       const broker = projects.get(p.id)?.broker;
       const unknownOps = broker?.workspaceStatus?.unknownOperations ?? [];
-      const sandbox = broker?.workspaceStatus?.sandbox ?? null;
+      const sandbox = broker?.grant.revoked ? null : broker?.workspaceStatus?.sandbox ?? null;
       const browser = sandbox?.browser ?? null;
       const plugins = sandbox?.plugins ?? null;
       const mode = broker?.grant.mode ?? 'revoked';
       const projectSkills = mode !== 'revoked' && Array.isArray(sandbox?.projectSkills) ? sandbox.projectSkills : [];
-      const projectMcpConfigs = mode !== 'revoked' && Array.isArray(sandbox?.projectMcpConfigs) ? sandbox.projectMcpConfigs : [];
       return {
         id: p.id, label: p.label, deviceId: p.deviceId,
         ready: online.has(p.deviceId) && broker?.phase === 'ready',
@@ -185,7 +184,6 @@ export async function startServer(config) {
         ...(browser ? { browser } : {}),
         ...(plugins ? { plugins } : {}),
         ...(projectSkills.length ? { projectSkills } : {}),
-        ...(projectMcpConfigs.length ? { projectMcpConfigs } : {}),
         ...(p.deviceId === thisDevice ? { localId: p.localId } : {}),
       };
     });
@@ -590,9 +588,10 @@ export async function startServer(config) {
         engines,
         ...(fallbackModels ? { models: fallbackModels } : {}),
         ...(Object.keys(engineModels).length ? { engineModels } : {}),
-        devices: deviceRows(user.id), projects: workspaceRows(user.id, deviceId), sessions: host.sessions(),
+        devices: deviceRows(user.id), projects: workspaceRows(user.id, deviceId),
       };
-      const bodyStr = JSON.stringify(payload);
+      const metadata = JSON.stringify(payload);
+      const bodyStr = metadata.slice(0, -1) + ',"sessions":' + host.sessionsJson() + '}';
       const etag = '"' + createHash('sha256').update(bodyStr).digest('base64url').slice(0, 24) + '"';
       const ifNoneMatch = String(req.headers['if-none-match'] ?? '').trim();
       if (ifNoneMatch && ifNoneMatch.split(',').some(tag => tag.trim().replace(/^W\//, '') === etag)) {

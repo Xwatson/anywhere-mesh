@@ -1901,6 +1901,7 @@ body.has-titlebar .workspace {
   padding-top: 8px;
   border-top: 1px solid var(--soft-line);
 }
+#dock-skills-filter,
 .dock-mem-form input,
 .dock-mem-form textarea {
   width: 100%;
@@ -1912,6 +1913,7 @@ body.has-titlebar .workspace {
   color: var(--ink);
   resize: vertical;
 }
+#dock-skills-filter:focus,
 .dock-mem-form input:focus,
 .dock-mem-form textarea:focus {
   border-color: var(--accent);
@@ -3101,3 +3103,31 @@ body.has-titlebar #topbar-attention-btn {
   }
 }
 
+
+#session-more { display: none; }
+#session-more-dialog { width: min(310px, 90vw); padding: 18px; }
+#session-more-dialog h2 { font-size: 16px; margin: 0 0 10px; }
+#session-more-dialog button { display: block; width: 100%; padding: 11px; border-radius: 8px; text-align: left; }
+#session-more-dialog button:hover { background: var(--hover); }
+#session-more-dialog .dialog-close { margin-top: 10px; text-align: center; }
+.dock-skill-foot > span { overflow-wrap: anywhere; min-width: 0; }
+#dock-skills-filter { width: 100%; min-width: 0; margin: 8px 0; }
+.dock-preview-pager { display: flex; align-items: center; justify-content: space-between; padding: 6px; gap: 6px; font-size: 12px; }
+.crumb { overflow: hidden; }
+#session-title.editable { margin-inline: 0; }
+@media (max-width: 720px) {
+  .topbar { padding-inline: 8px; gap: 4px; }
+  .topbar-right { gap: 3px; }
+  .crumb { flex: 1; min-width: 0; }
+  #crumb-project, .crumb > i, .session-actions > :not(#session-more), .browser-topbar-chip span { display: none; }
+  .session-actions { margin: 0; flex: none; }
+  #session-more { display: inline-flex; }
+  #session-title, #session-title.editable { min-width: 0; margin: 0; padding-inline: 0; }
+  #thread-search-input { min-width: 0; }
+  .browser-topbar-chip { padding-inline: 6px; }
+}
+@media (max-width: 500px) {
+  #device-status > :not(#status-dot), #topbar-update-label { display: none; }
+  #device-status, #topbar-update-btn { width: 28px; height: 28px; padding: 0; justify-content: center; }
+  #device-status:has(#status-dot[hidden]) > .icon { display: block; }
+}

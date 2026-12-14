@@ -22,7 +22,7 @@ const input = createInterface({input:process.stdin});
 const peer = new WindowsPeer(root,readFileSync(cfg.ca),initialServerUrl);
 const protector=fileURLToPath(new URL('./LoginProtection.exe',import.meta.url));
 function protect(mode: string, input: any) {
-  const result=spawnSync(protector,[mode],{input,windowsHide:true,timeout:6000,maxBuffer:16384});
+  const result=spawnSync(protector,[mode],{input,windowsHide:true,timeout:6000,maxBuffer:512 * 1024});
   if(result.status!==0 || !result.stdout?.length) throw Error('LOGIN_STORAGE_UNAVAILABLE');
   return result.stdout;
 }

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { pluginKeyProtection } from '../plugins/store.ts';
+import { lstatSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -386,11 +387,21 @@ async function main() {
       : null,
   });
   let client: any = null;
+  const keyFile = process.env.TELRA_PLUGIN_KEY_FILE;
+  delete process.env.TELRA_PLUGIN_KEY_FILE;
+  if (keyFile) {
+    const stat = lstatSync(keyFile);
+    if (!stat.isFile() || stat.size !== 32 || (stat.mode & 0o077) || stat.uid !== process.getuid?.()) {
+      throw Error('TELRA_PLUGIN_KEY_FILE must be a private 32-byte key owned by this user');
+    }
+  }
   const pluginManager = new PluginManager({
+    secretProtection: keyFile ? pluginKeyProtection(readFileSync(keyFile)) : null,
     stateDir: opts.state,
     toolsDir: process.env.ANYWHERE_MESH_TOOLS_DIR || dirname(process.execPath),
     onChange: () => { client?.notifyWorkspaceChanged(); },
   });
+  if (pluginManager.store.protectionWarning) console.warn('[MCP]', pluginManager.store.protectionWarning);
   const ws = linuxWorkspace({ browserManager, pluginManager });
   client = new LinuxAgentClient(
     { name: opts.name, url: opts.url, ca: opts.ca, stateDir: opts.state, projects: opts.projects },

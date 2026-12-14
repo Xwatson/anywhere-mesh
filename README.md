@@ -33,9 +33,19 @@ src/
 需要 Node.js 24+（使用内置 `node:sqlite` 与 `node:test`）：
 
 ```bash
-npm install
+npm ci
+npm run typecheck
 npm test
 ```
+
+执行 `npm run test:ui` 会构建 Web UI，在临时 Chrome 配置中用本地模拟服务检查窄屏菜单、历史搜索与导出、远端 MCP、技能、文件翻页、草稿和账号切换。默认调用 `google-chrome`，也可通过 `CHROME_BIN` 指定浏览器路径。新增的 `ui/parts/` 模块单独执行严格类型检查，并随 `app.js` 一起发布。
+
+## MCP 与项目技能
+
+- 在聊天中输入 `/mcp` 查看当前项目的插件状态。远程会话仅提供状态查看，管理和项目配置导入在执行设备上完成。项目导入的插件默认关闭，启用后默认仅适用于该项目。先检查命令、参数和授权范围再启用。
+- 输入 `/skills` 可按名称、说明或路径筛选项目技能。授权后设备在后台发现 `.agents/skills/`、`.claude/skills/`、`.codex/skills/`、`.cursor/skills/`、`.gemini/skills/` 和 `skills/` 下的 `SKILL.md`，最多展示 64 项。撤销项目权限会取消扫描并清空发现缓存。
+- 插件参数、URL、环境变量、请求头和 OAuth 凭据会加密保存。Windows 使用当前用户的 DPAPI，macOS 和支持系统密钥环的 Linux 桌面通过 Electron 保护本机加密密钥。无界面 Linux Agent 支持 `TELRA_PLUGIN_KEY_FILE`，指定一个位于项目目录外、当前用户独占可读、长度恰好为 32 字节的随机二进制密钥文件。密钥必须稳定保存，丢失后无法恢复已加密的配置。
+- 安全存储可用时，首次加载会迁移旧版明文配置。缺少安全存储时，新增的敏感配置只保留到本次进程退出。若已有配置无法解密或迁移，程序会保留原文件、暂停修改并停用自动启动。旧文件此时可能仍有明文，请先恢复原密钥或解锁系统密钥环，再重启客户端确认警告消失。
 
 ## Linux 客户端（桌面 GUI + 无界面 CLI Agent）
 
@@ -47,7 +57,7 @@ npm test
     --archives /path/to/images \
     --ws /path/to/ws-8.22.0.tgz \
     --ca /path/to/ca.crt \
-    --output ./Telra-0.9.0-linux-x64.tar.gz
+    --output ./Telra-linux-x64.tar.gz
   ```
 - **直接从源码运行无界面 CLI Agent**：
   ```bash

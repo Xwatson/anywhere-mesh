@@ -202,6 +202,67 @@ interface PendingRpc {
   timer: ReturnType<typeof setTimeout>;
 }
 
+type ListKind = 'tools' | 'resources' | 'prompts';
+const LIST_KINDS: ListKind[] = ['tools', 'resources', 'prompts'];
+
+interface ListClient extends McpPluginClient {
+  capabilities: Record<string, any>;
+  refreshTools(): Promise<any[]>;
+  refreshResources(): Promise<any[]>;
+  refreshPrompts(): Promise<any[]>;
+  onStateChange: McpClientOptions['onStateChange'];
+  pushLog(text: string): void;
+}
+
+async function refreshList(client: ListClient, kind: ListKind) {
+  if (!client.capabilities[kind]) { client[kind] = []; return; }
+  if (kind === 'tools') await client.refreshTools();
+  else if (kind === 'resources') await client.refreshResources();
+  else await client.refreshPrompts();
+}
+
+async function loadLists(client: ListClient) {
+  let failure: unknown;
+  let available = false;
+  for (const kind of LIST_KINDS) {
+    client[kind] = [];
+    if (!client.capabilities[kind]) continue;
+    try { await refreshList(client, kind); available = true; }
+    catch (err) {
+      failure ??= err;
+      client.pushLog('Failed to refresh ' + kind + '/list');
+    }
+  }
+  if (failure && !available) throw failure;
+}
+
+function listNotifications(client: ListClient) {
+  const pending = new Set<ListKind>();
+  let running = false;
+  return async (method: string) => {
+    const kind = LIST_KINDS.find(k => method === 'notifications/' + k + '/list_changed');
+    if (!kind || client.status !== 'ready' || !client.capabilities[kind]) return;
+    pending.add(kind);
+    if (running) return;
+    running = true;
+    let refreshes = 0;
+    try {
+      while (pending.size && client.status === 'ready') {
+        const next = pending.values().next().value!;
+        pending.delete(next);
+        if (++refreshes > 12) {
+          client.pushLog('Too many list changes during refresh');
+          break;
+        }
+        try {
+          await refreshList(client, next);
+          if (client.status === 'ready') client.onStateChange?.(client.snapshot());
+        } catch { client.pushLog('Failed to refresh ' + next + '/list'); }
+      }
+    } finally { running = false; pending.clear(); }
+  };
+}
+
 class StdioMcpClient implements McpPluginClient {
   config: PluginConfig;
   toolsDir: string | null;
@@ -214,6 +275,7 @@ class StdioMcpClient implements McpPluginClient {
   tools: any[];
   resources: any[];
   prompts: any[];
+  private readonly handleNotification = listNotifications(this);
   capabilities: Record<string, any>;
   serverInfo: any;
   instructions: string;
@@ -316,13 +378,7 @@ class StdioMcpClient implements McpPluginClient {
           return;
         }
         if (msg.id === undefined || msg.id === null) {
-          if (msg.method === 'notifications/tools/list_changed' && this.status === 'ready') {
-            void this.refreshTools().then(() => this.onStateChange?.(this.snapshot())).catch(() => {});
-          } else if (msg.method === 'notifications/resources/list_changed' && this.status === 'ready') {
-            void this.refreshResources().then(() => this.onStateChange?.(this.snapshot())).catch(() => {});
-          } else if (msg.method === 'notifications/prompts/list_changed' && this.status === 'ready') {
-            void this.refreshPrompts().then(() => this.onStateChange?.(this.snapshot())).catch(() => {});
-          }
+          void this.handleNotification(msg.method);
           return;
         }
         const entry = this.pending.get(msg.id);
@@ -385,13 +441,11 @@ class StdioMcpClient implements McpPluginClient {
         { timeoutMs: STARTUP_TIMEOUT_MS },
       );
 
-      this.capabilities = init?.capabilities && typeof init.capabilities === 'object' ? init.capabilities : {};
+      this.capabilities = init?.capabilities && typeof init.capabilities === 'object' ? init.capabilities : { tools: {} };
       this.serverInfo = init?.serverInfo ?? null;
       this.instructions = typeof init?.instructions === 'string' ? init.instructions.slice(0, 1200) : '';
       this.notify('notifications/initialized', {});
-      await this.refreshTools();
-      if (this.capabilities.resources) await this.refreshResources().catch(() => {});
-      if (this.capabilities.prompts) await this.refreshPrompts().catch(() => {});
+      await loadLists(this);
       this.setStatus('ready', null);
       return this.tools;
     })().catch((err: any) => {
@@ -552,24 +606,32 @@ class StdioMcpClient implements McpPluginClient {
   }
 }
 
-function parseSseJsonRpc(bodyText: string, expectedId?: number): any {
-  const events = bodyText.split(/\r?\n\r?\n/);
-  let lastValid: any = null;
-  for (const chunk of events) {
-    const dataLines = chunk
-      .split(/\r?\n/)
-      .filter((l) => l.startsWith('data:'))
-      .map((l) => l.slice(5).trimStart());
-    if (!dataLines.length) continue;
-    const raw = dataLines.join('\n').trim();
-    if (!raw || raw === '[DONE]') continue;
-    try {
-      const parsed = JSON.parse(raw);
-      if (expectedId !== undefined && parsed?.id === expectedId) return parsed;
-      lastValid = parsed;
-    } catch {}
-  }
-  return lastValid;
+// Notifications may share the response stream with a result, including across chunk boundaries.
+async function readEvents(res: Response, notify: (method: string) => void, expectedId?: number) {
+  const reader = res.body?.getReader();
+  if (!reader) return null;
+  const decoder = new TextDecoder();
+  let buffered = '';
+  let reply: any = null;
+  try {
+    while (!reply) {
+      const { value, done } = await reader.read();
+      buffered += decoder.decode(value, { stream: !done });
+      const chunks = buffered.split(/\r?\n\r?\n/);
+      buffered = done ? '' : chunks.pop()!;
+      if (buffered.length > 8 * 1024 * 1024) throw Error('MCP_EVENT_TOO_LARGE');
+      for (const chunk of chunks) {
+        const raw = chunk.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trimStart()).join('\n');
+        if (!raw || raw === '[DONE]') continue;
+        let msg;
+        try { msg = JSON.parse(raw); } catch { continue; }
+        if (msg?.id == null && msg?.method) notify(msg.method);
+        if (expectedId !== undefined && msg?.id === expectedId) reply = msg;
+      }
+      if (done) break;
+    }
+    return reply;
+  } finally { void reader.cancel().catch(() => {}); }
 }
 
 class HttpMcpClient implements McpPluginClient {
@@ -585,6 +647,7 @@ class HttpMcpClient implements McpPluginClient {
   tools: any[];
   resources: any[];
   prompts: any[];
+  private readonly handleNotification = listNotifications(this);
   capabilities: Record<string, any>;
   serverInfo: any;
   instructions: string;
@@ -667,7 +730,36 @@ class HttpMcpClient implements McpPluginClient {
     }
   }
 
+  private notifications?: AbortController;
+  private closed = false;
+
+  private async listenForChanges() {
+    if (this.closed || !LIST_KINDS.some(k => this.capabilities[k]?.listChanged)) return;
+    this.notifications?.abort();
+    const ac = this.notifications = new AbortController();
+    try {
+      const auth = await this.resolveAuthHeader();
+      if (ac.signal.aborted) return;
+      const response = await this.fetchFn(this.config.url, {
+        method: 'GET', signal: ac.signal,
+        headers: {
+          ...this.config.headers, Accept: 'text/event-stream', 'Mcp-Protocol-Version': this.protocolVersion,
+          ...(auth ? { Authorization: auth } : {}),
+          ...(this.sessionId ? { 'Mcp-Session-Id': this.sessionId } : {}),
+        },
+      });
+      if (!response.ok || !response.headers.get('content-type')?.includes('text/event-stream')) {
+        await response.body?.cancel();
+        return;
+      }
+      await readEvents(response, this.handleNotification);
+    } catch {
+      if (!ac.signal.aborted) this.pushLog('Optional MCP event stream unavailable');
+    }
+  }
+
   private async performHandshake(): Promise<void> {
+    this.notifications?.abort();
     this.sessionId = null;
     const init = await this.postJsonRpc(
       {
@@ -685,7 +777,7 @@ class HttpMcpClient implements McpPluginClient {
     if (typeof init?.protocolVersion === 'string' && init.protocolVersion) {
       this.protocolVersion = init.protocolVersion;
     }
-    this.capabilities = init?.capabilities && typeof init.capabilities === 'object' ? init.capabilities : {};
+    this.capabilities = init?.capabilities && typeof init.capabilities === 'object' ? init.capabilities : { tools: {} };
     this.serverInfo = init?.serverInfo ?? null;
     this.instructions = typeof init?.instructions === 'string' ? init.instructions.slice(0, 1200) : '';
     this.authRequired = false;
@@ -697,6 +789,12 @@ class HttpMcpClient implements McpPluginClient {
     this.pushLog('[HTTP MCP] Session expired or lost; replaying initialize handshake…');
     this.rehandshaking = (async () => {
       await this.performHandshake();
+      // Avoid recursively joining this handshake if the replacement session is bad too.
+      if (!this.closed && this.status === 'ready') {
+        await loadLists(this);
+        this.onStateChange?.(this.snapshot());
+        void this.listenForChanges();
+      }
     })().finally(() => {
       this.rehandshaking = null;
     });
@@ -721,6 +819,7 @@ class HttpMcpClient implements McpPluginClient {
       authHeaderOverride?: string | null;
     } = {},
   ): Promise<any> {
+    if (this.rehandshaking && payload.method.endsWith('/list')) allowRehandshake = false;
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeoutMs);
     const onExternalAbort = () => ac.abort();
@@ -783,15 +882,17 @@ class HttpMcpClient implements McpPluginClient {
 
       if (!expectResponse && (res.status === 202 || res.status === 204)) return null;
       const ctype = (res.headers.get('content-type') || '').toLowerCase();
-      const text = await res.text();
       if (!res.ok) {
+        const text = await res.text();
         this.pushLog(`[HTTP ${res.status}] ${text.slice(0, 300)}`);
         throw Error(`MCP HTTP ${res.status}${text ? ': ' + text.slice(0, 180) : ''}`);
       }
       this.authRequired = false;
-      if (!expectResponse || !text.trim()) return null;
-      const msg = ctype.includes('text/event-stream') ? parseSseJsonRpc(text, payload.id) : JSON.parse(text);
-      if (!msg) throw Error('INVALID_HTTP_MCP_RESPONSE');
+      if (!expectResponse) { await res.body?.cancel(); return null; }
+      const msg = ctype.includes('text/event-stream')
+        ? await readEvents(res, this.handleNotification, payload.id)
+        : await res.json() as any;
+      if (!msg || msg.id !== payload.id) throw Error('INVALID_HTTP_MCP_RESPONSE');
       if (msg.error) {
         const errMsg = String(msg.error.message || '');
         if (allowRehandshake && this.sessionId && /session\b.*(?:expired|not found|invalid|unknown)/i.test(errMsg)) {
@@ -837,11 +938,12 @@ class HttpMcpClient implements McpPluginClient {
     if (this.startPromise) return this.startPromise;
     this.setStatus('starting', null);
     this.startPromise = (async () => {
+      this.closed = false;
       await this.performHandshake();
-      await this.refreshTools();
-      if (this.capabilities.resources) await this.refreshResources().catch(() => {});
-      if (this.capabilities.prompts) await this.refreshPrompts().catch(() => {});
+      await loadLists(this);
+      if (this.closed) throw Error('PLUGIN_CLOSED');
       this.setStatus('ready', null);
+      void this.listenForChanges();
       return this.tools;
     })().catch((err: any) => {
       this.startPromise = null;
@@ -906,6 +1008,8 @@ class HttpMcpClient implements McpPluginClient {
   }
 
   close(resetStatus = true): void {
+    this.closed = true;
+    this.notifications?.abort();
     this.startPromise = null;
     this.rehandshaking = null;
     this.sessionId = null;

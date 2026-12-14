@@ -344,12 +344,19 @@ test('Codex native turn/steer preserves strict timeline ordering, flushes partia
 
   // 1. Direct native steer while turn is running
   const steerReq1 = randomUUID();
-  const s1 = await host.send(session.id, {
+  const steerBody = {
     requestId: steerReq1,
     text: '别动 CSS，只改逻辑',
     mode: 'steer',
     localFiles: [{ name: 'notes.md', path: '/tmp/notes.md' }],
-  });
+  };
+  const [s1, duplicate] = await Promise.all([
+    host.send(session.id, steerBody),
+    host.send(session.id, { ...steerBody }),
+    assert.rejects(host.send(session.id, { ...steerBody, text: 'different' }), /REQUEST_CONFLICT/),
+  ]);
+  assert.equal(s1.acceptedSeq, duplicate.acceptedSeq);
+  assert.equal(host.store.page(session.id).events.filter(r => r.event.requestId === steerReq1).length, 1);
   assert.equal(s1.steered, true);
   assert.equal(s1.steerMode, 'native');
   assert.equal(Boolean(s1.queued), false);

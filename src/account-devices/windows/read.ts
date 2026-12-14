@@ -78,7 +78,7 @@ export function windowsWorkspace(executable: string, { browserManager = null, pl
     const pluginResources = pluginManager?.exposedResources?.(ctx) ?? [];
     const pluginPrompts = pluginManager?.exposedPrompts?.(ctx) ?? [];
     const pluginInfo = pluginManager?.publicState?.(ctx) ?? null;
-    const discovered = ctx?.workspaceRoot ? discoverProjectContext(ctx.workspaceRoot) : null;
+    const discovered = ctx?.discovered ?? (ctx?.workspaceRoot ? discoverProjectContext(ctx.workspaceRoot) : null);
     return {
       ...WINDOWS_SANDBOX,
       supportedTools: [...WINDOWS_SANDBOX.supportedTools, ...browserTools],
@@ -88,7 +88,6 @@ export function windowsWorkspace(executable: string, { browserManager = null, pl
       ...(pluginPrompts.length ? { pluginPrompts } : {}),
       ...(pluginInfo ? { plugins: pluginInfo } : {}),
       ...(discovered?.skills?.length ? { projectSkills: discovered.skills } : {}),
-      ...(discovered?.mcpConfigs?.length ? { projectMcpConfigs: discovered.mcpConfigs } : {}),
     };
   };
   return {

@@ -12,7 +12,7 @@ internal static class LoginProtection {
                 var buffer = new byte[1024];
                 int count;
                 while ((count = input.Read(buffer, 0, buffer.Length)) > 0) {
-                    if (count + data.Length > 16384) return 1;
+                    if (count + data.Length > 512 * 1024) return 1;
                     data.Write(buffer, 0, count);
                 }
                 var purpose = Encoding.UTF8.GetBytes("AnywhereMesh device login v1");

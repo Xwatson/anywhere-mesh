@@ -429,7 +429,7 @@ export async function inspectWorkspaceWithExecutor({
           'echo __BRANCH_START__',
           'git rev-parse --abbrev-ref HEAD 2>nul',
           'echo __STATUS_START__',
-          'git -c core.quotepath=false status --porcelain=v1 -unormal',
+          'git -c core.quotepath=false status --porcelain=v1 -uall',
           'echo __STATUS_END__',
         ].join('\n')
       : [
@@ -437,7 +437,7 @@ export async function inspectWorkspaceWithExecutor({
           'echo "__BRANCH_START__"',
           'git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD',
           'echo "__STATUS_START__"',
-          'git -c core.quotepath=false status --porcelain=v1 -unormal | head -n 400',
+          'git -c core.quotepath=false status --porcelain=v1 -uall | head -n 401',
           'echo "__STATUS_END__"',
         ].join('\n');
     const res = await runInspectToolCall(executor, 'workspace_run', { command }, 12000);
@@ -445,7 +445,9 @@ export async function inspectWorkspaceWithExecutor({
       return { action: 'gitStatus', available: false, reason: 'GIT_UNAVAILABLE', isGitRepo: false, branch: null, files: [] };
     }
     const parsed = parseGitStatusOutput(res.text);
-    return { action: 'gitStatus', available: true, ...parsed };
+    const truncated = parsed.files.length > 400 || (parsed.isGitRepo &&
+      (!res.text.includes('__STATUS_START__') || !res.text.includes('__STATUS_END__')));
+    return { action: 'gitStatus', available: true, ...parsed, files: parsed.files.slice(0, 400), truncated };
   }
 
   if (params.action === 'gitDiff') {
@@ -460,20 +462,17 @@ export async function inspectWorkspaceWithExecutor({
         truncated: false,
       };
     }
-    const stagedFlag = params.staged ? '--cached' : 'HEAD';
+    if (params.staged !== undefined && typeof params.staged !== 'boolean') fail('INVALID_FIELDS');
+    const stagedFlag = params.staged === undefined ? 'HEAD' : params.staged ? '--cached' : '';
     const posixPath = relPath.replace(/'/g, "'\\''");
     const SHELL_DIFF_LIMIT = 26000;
+    const quotedPath = isWin ? '"' + relPath + '"' : "'" + posixPath + "'";
+    const git = 'git --literal-pathspecs -c core.quotepath=false --no-pager';
+    const diffCommand = git + ' diff ' + stagedFlag + ' --no-color --no-ext-diff -- ' + quotedPath;
     const command = isWin
-      ? [
-          'echo __DIFF_START__',
-          `git -c core.quotepath=false --no-pager diff ${stagedFlag} --no-color -- "${relPath}" 2>nul || git -c core.quotepath=false --no-pager diff --no-color -- "${relPath}" 2>nul`,
-          'echo __DIFF_END__',
-        ].join('\n')
-      : [
-          'echo "__DIFF_START__"',
-          `(git -c core.quotepath=false --no-pager diff ${stagedFlag} --no-color -- '${posixPath}' 2>/dev/null || git -c core.quotepath=false --no-pager diff --no-color -- '${posixPath}' 2>/dev/null || true) | head -c ${SHELL_DIFF_LIMIT + 1}`,
-          'printf "\\n__DIFF_END__\\n"',
-        ].join('\n');
+      ? ['echo __DIFF_START__', diffCommand + ' 2>nul', 'echo __DIFF_END__'].join('\n')
+      : ['echo "__DIFF_START__"', diffCommand + ' 2>/dev/null | head -c ' + (SHELL_DIFF_LIMIT + 1),
+         'printf "\\n__DIFF_END__\\n"'].join('\n');
     const res = await runInspectToolCall(executor, 'workspace_run', { command }, 15000);
     const missingStart = !res.text.includes('__DIFF_START__') && res.text.includes('__DIFF_END__');
     let diff = extractMarkedBlock(res.text, '__DIFF_START__', '__DIFF_END__', { allowMissingStart: true }).trimEnd();
@@ -487,13 +486,17 @@ export async function inspectWorkspaceWithExecutor({
     }
     let untracked = false;
     if (!diff && !params.staged) {
-      // Fallback for untracked files: synthesize a pure-addition unified diff via workspace_read_file
-      try {
+      // Empty diffs are common for tracked files (including index-only edits).
+      const check = await runInspectToolCall(executor, 'workspace_run', {
+        command: git + ' ls-files --others --exclude-standard -- ' + quotedPath,
+      }, 10000);
+      if (!check.isError && check.text.replace(/\r\n/g, '\n').split('\n').includes(relPath)) try {
         const readRes = await runInspectToolCall(executor, 'workspace_read_file', { path: relPath, offset: 0, length: 300 }, 10000);
         if (!readRes.isError && readRes.text) {
           const parsed = parseReadFileOutput(readRes.text, 0);
           diff = buildUntrackedUnifiedDiff(relPath, parsed.content);
           untracked = true;
+          truncated ||= parsed.truncated;
         }
       } catch {}
     }

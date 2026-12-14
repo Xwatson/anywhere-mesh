@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fail } from '../execution/protocol.ts';
@@ -45,6 +45,22 @@ export interface PluginConfig {
 export interface SecretProtection {
   seal(buf: Buffer): Buffer;
   open(buf: Buffer): Buffer;
+}
+
+export function pluginKeyProtection(key: Buffer): SecretProtection {
+  if (key.length !== 32) throw Error('INVALID_PLUGIN_KEY');
+  return {
+    seal(bytes) {
+      const nonce = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm', key, nonce);
+      return Buffer.concat([nonce, cipher.update(bytes), cipher.final(), cipher.getAuthTag()]);
+    },
+    open(bytes) {
+      const decipher = createDecipheriv('aes-256-gcm', key, bytes.subarray(0, 12));
+      decipher.setAuthTag(bytes.subarray(-16));
+      return Buffer.concat([decipher.update(bytes.subarray(12, -16)), decipher.final()]);
+    },
+  };
 }
 
 export interface PluginStoreOptions {
@@ -583,7 +599,7 @@ export function parseMcpSmartImport(
 
   const jsonParsed = tryParseJsonConfig(trimmed, used);
   if (jsonParsed && jsonParsed.length) {
-    if (jsonParsed.length > 16) fail('PLUGIN_LIMIT_EXCEEDED');
+    if (jsonParsed.length > MAX_PLUGINS) fail('PLUGIN_LIMIT_EXCEEDED');
     if (customName && customName.trim() && jsonParsed.length === 1) {
       jsonParsed[0]!.name = customName.trim().slice(0, 64);
     }
@@ -599,7 +615,7 @@ export function parseMcpSmartImport(
   for (const line of lines) {
     const item = parseMcpCliLine(line, used);
     if (item) results.push(item);
-    if (results.length > 16) fail('PLUGIN_LIMIT_EXCEEDED');
+    if (results.length > MAX_PLUGINS) fail('PLUGIN_LIMIT_EXCEEDED');
   }
   if (!results.length) fail('INVALID_PLUGIN_JSON');
   if (customName && customName.trim() && results.length === 1) {
@@ -626,72 +642,67 @@ export class PluginStore {
     this.load();
   }
 
-  sealSecrets(plugin: PluginConfig): Record<string, any> {
-    const hasEnv = Object.keys(plugin.env || {}).length > 0;
-    const hasHeaders = Object.keys(plugin.headers || {}).length > 0;
-    const hasOAuth = Boolean(plugin.oauth?.accessToken);
-    if (!this.secretProtection || (!hasEnv && !hasHeaders && !hasOAuth)) {
-      return plugin;
-    }
-    try {
-      const payload = Buffer.from(
-        JSON.stringify({
-          env: plugin.env || {},
-          headers: plugin.headers || {},
-          ...(hasOAuth ? { oauth: plugin.oauth } : {}),
-        }),
-        'utf8',
-      );
-      const sealed = this.secretProtection.seal(payload).toString('base64');
-      return { ...plugin, env: {}, headers: {}, oauth: null, sealedSecrets: sealed };
-    } catch {
-      return plugin;
-    }
+  private locked = false;
+
+  get protectionWarning(): string {
+    if (this.locked) return '无法打开或保护已有插件配置。已保留原文件并暂停修改，请检查系统密钥环或主机密钥。';
+    if (!this.secretProtection) return '未连接安全存储。含参数、远程地址或密钥的插件仅在本次运行中保留。';
+    return '';
+  }
+
+  private needsProtection(p: PluginConfig): boolean {
+    return !!(p.args.length || p.url || Object.keys(p.env).length || Object.keys(p.headers).length || p.oauth);
+  }
+
+  sealSecrets(plugin: PluginConfig): Record<string, any> | null {
+    if (!this.needsProtection(plugin)) return plugin;
+    if (!this.secretProtection) return null;
+    const { id, env, headers, oauth, args, url } = plugin;
+    const payload = Buffer.from(JSON.stringify({ id, env, headers, oauth, args, url }), 'utf8');
+    const sealed = this.secretProtection.seal(payload);
+    if (!sealed?.length) throw Error('PLUGIN_STORAGE_UNAVAILABLE');
+    return { ...plugin, env: {}, headers: {}, oauth: null, args: [], url: '', sealedSecrets: sealed.toString('base64') };
   }
 
   openSecrets(raw: any): any {
-    if (!raw || typeof raw !== 'object') return raw;
-    if (!raw.sealedSecrets || !this.secretProtection) {
-      const { sealedSecrets: _ignored, ...rest } = raw;
-      return rest;
-    }
-    try {
-      const opened = JSON.parse(this.secretProtection.open(Buffer.from(raw.sealedSecrets, 'base64')).toString('utf8'));
-      const { sealedSecrets: _ignored, ...rest } = raw;
-      return {
-        ...rest,
-        env: opened.env && typeof opened.env === 'object' ? opened.env : rest.env || {},
-        headers: opened.headers && typeof opened.headers === 'object' ? opened.headers : rest.headers || {},
-        oauth: opened.oauth && typeof opened.oauth === 'object' ? opened.oauth : rest.oauth || null,
-      };
-    } catch {
-      const { sealedSecrets: _ignored, ...rest } = raw;
-      return rest;
-    }
+    if (!raw.sealedSecrets) return raw;
+    if (!this.secretProtection) throw Error('PLUGIN_STORAGE_UNAVAILABLE');
+    const opened = JSON.parse(this.secretProtection.open(Buffer.from(raw.sealedSecrets, 'base64')).toString('utf8'));
+    if (opened.id !== undefined && opened.id !== raw.id) throw Error('PLUGIN_STORAGE_UNAVAILABLE');
+    // Older Windows records only sealed env, headers and OAuth.
+    return { ...raw, env: opened.env, headers: opened.headers, oauth: opened.oauth ?? null,
+      args: opened.args ?? raw.args, url: opened.url ?? raw.url };
   }
 
   load(): void {
     this.plugins.clear();
     if (!this.file || !existsSync(this.file)) return;
+    let migrate = false;
     try {
       const parsed = JSON.parse(readFileSync(this.file, 'utf8'));
-      const list = Array.isArray(parsed?.plugins) ? parsed.plugins : [];
-      for (const raw of list.slice(0, MAX_PLUGINS)) {
+      if (!Array.isArray(parsed?.plugins) || parsed.plugins.length > MAX_PLUGINS) throw Error('INVALID_PLUGIN_CONFIG');
+      for (const raw of parsed.plugins) {
         try {
-          const restored = this.openSecrets(raw);
-          const norm = normalizePluginConfig(restored);
+          const norm = normalizePluginConfig(this.openSecrets(raw));
+          if (this.plugins.has(norm.id)) throw Error('INVALID_PLUGIN_CONFIG');
+          if (this.needsProtection(norm) && (!raw.sealedSecrets || raw.url || raw.args?.length)) migrate = true;
           this.plugins.set(norm.id, norm);
-        } catch {}
+        } catch { this.locked = true; }
       }
-    } catch {}
+      // A missing key must never erase data or rewrite old ciphertext as empty values.
+      if (migrate && !this.secretProtection) this.locked = true;
+      if (migrate && !this.locked) this.persist();
+    } catch { this.locked = true; }
+    // Never auto-start a plugin when the user cannot persist a disable or revoke action.
+    if (this.locked) for (const item of this.plugins.values()) item.enabled = false;
   }
 
   persist(): void {
-    if (!this.file) return;
+    if (!this.file || this.locked) return;
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
     const serialized = {
-      version: 1,
-      plugins: [...this.plugins.values()].map((p) => this.sealSecrets(p)),
+      version: 2,
+      plugins: [...this.plugins.values()].map((p) => this.sealSecrets(p)).filter(Boolean),
     };
     const tmp = `${this.file}.${randomUUID().slice(0, 8)}.tmp`;
     try {
@@ -711,12 +722,35 @@ export class PluginStore {
     return hit ? structuredClone(hit) : null;
   }
 
+  private commit(change: () => void): void {
+    const previous = new Map(this.plugins);
+    if (this.locked) throw Error('PLUGIN_STORAGE_UNAVAILABLE');
+    change();
+    try { this.persist(); }
+    catch {
+      this.plugins = previous;
+      throw Error('PLUGIN_STORAGE_UNAVAILABLE');
+    }
+  }
+
+  addImported(items: PluginConfig[]): void {
+    if (this.plugins.size + items.length > MAX_PLUGINS) fail('PLUGIN_LIMIT_EXCEEDED');
+    const ids = new Set(this.plugins.keys());
+    const added = items.map(item => {
+      const plugin = normalizePluginConfig(item);
+      if (ids.has(plugin.id)) fail('INVALID_PLUGIN_ID');
+      ids.add(plugin.id);
+      return plugin;
+    });
+    this.commit(() => { for (const item of added) this.plugins.set(item.id, item); });
+    if (added.length) this.onChange?.(null, null);
+  }
+
   upsert(input: any): PluginConfig {
     const existing = input?.id ? (this.plugins.get(String(input.id).trim().toLowerCase()) ?? null) : null;
     if (!existing && this.plugins.size >= MAX_PLUGINS) fail('PLUGIN_LIMIT_EXCEEDED');
     const next = normalizePluginConfig(input, existing);
-    this.plugins.set(next.id, next);
-    this.persist();
+    this.commit(() => this.plugins.set(next.id, next));
     this.onChange?.(next, existing);
     return structuredClone(next);
   }
@@ -725,8 +759,7 @@ export class PluginStore {
     const existing = this.plugins.get(id);
     if (!existing) fail('PLUGIN_NOT_FOUND');
     const next = normalizePluginConfig({ ...existing, ...patchObj, id: existing.id }, existing);
-    this.plugins.set(next.id, next);
-    this.persist();
+    this.commit(() => this.plugins.set(next.id, next));
     this.onChange?.(next, existing);
     return structuredClone(next);
   }
@@ -734,24 +767,19 @@ export class PluginStore {
   remove(id: string): PluginConfig {
     const existing = this.plugins.get(id);
     if (!existing) fail('PLUGIN_NOT_FOUND');
-    this.plugins.delete(id);
-    this.persist();
+    this.commit(() => this.plugins.delete(id));
     this.onChange?.(null, existing);
     return structuredClone(existing);
   }
 
   disableAll(): boolean {
-    let changed = false;
-    for (const [id, p] of this.plugins.entries()) {
-      if (p.enabled) {
-        this.plugins.set(id, { ...p, enabled: false, updatedAt: Date.now() });
-        changed = true;
+    if (![...this.plugins.values()].some(p => p.enabled)) return false;
+    this.commit(() => {
+      for (const [id, p] of this.plugins.entries()) {
+        if (p.enabled) this.plugins.set(id, { ...p, enabled: false, updatedAt: Date.now() });
       }
-    }
-    if (changed) {
-      this.persist();
-      this.onChange?.(null, null);
-    }
-    return changed;
+    });
+    this.onChange?.(null, null);
+    return true;
   }
 }
