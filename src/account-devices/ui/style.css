@@ -1350,6 +1350,13 @@ body.window-unfocused .window-titlebar .titlebar-btn {
   position: relative;
   z-index: 30;
 }
+.window-titlebar.native-window-buttons {
+  padding-left: 88px;
+  padding-right: 8px;
+}
+.native-window-buttons :is(#win-minimize, #win-maximize, #win-close) {
+  display: none;
+}
 .titlebar-left {
   display: inline-flex;
   align-items: center;

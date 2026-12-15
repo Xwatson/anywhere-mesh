@@ -8525,7 +8525,10 @@ function applyWindowState(snap: any) {
   })();
   const showBar = Boolean((windowState.frameless || previewFrameless) && !windowState.fullscreen);
   const bar = $('window-titlebar');
-  if (bar) bar.hidden = !showBar;
+  if (bar) {
+    bar.classList.toggle('native-window-buttons', windowState.platform === 'darwin');
+    bar.hidden = !showBar;
+  }
   document.body.classList.toggle('has-titlebar', showBar);
   document.body.classList.toggle('window-maximized', Boolean(windowState.maximized));
   document.body.classList.toggle('window-fullscreen', Boolean(windowState.fullscreen));
@@ -8607,7 +8610,9 @@ function initFramelessTitlebar() {
   if ($('win-minimize')) $('win-minimize').onclick = () => runWinAction('minimize');
   if ($('win-maximize')) $('win-maximize').onclick = () => runWinAction('toggleMaximize');
   if ($('win-close')) $('win-close').onclick = () => runWinAction('close');
-  if ($('titlebar-drag')) $('titlebar-drag').ondblclick = () => runWinAction('toggleMaximize');
+  if (native?.platform !== 'darwin' && $('titlebar-drag')) {
+    $('titlebar-drag').ondblclick = () => runWinAction('toggleMaximize');
+  }
   if (native) {
     void action('windowControl', { action: 'getState' }).then(applyWindowState).catch(() => {});
   }

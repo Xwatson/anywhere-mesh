@@ -437,20 +437,21 @@ if (single) app.whenReady().then(async () => {
       : [resolve(appDir, 'ui/icon-512.png')];
   const iconPath = iconCandidates.find(p => existsSync(p)) ?? null;
   const framelessWindow = Boolean(standaloneDevice || deviceSlot);
+  // Keep AppKit's traffic lights centered in the 36px custom titlebar.
+  const titleBarOptions = process.platform === 'darwin'
+    ? { titleBarStyle: 'hidden', trafficLightPosition: { x: 16, y: 12 } }
+    : { frame: false };
   win = new BrowserWindow({
     width: initialBounds.width, height: initialBounds.height,
     ...(typeof initialBounds.x === 'number' && typeof initialBounds.y === 'number' ? { x: initialBounds.x, y: initialBounds.y } : {}),
     minWidth: 900, minHeight: 680,
     show: false, backgroundColor: framelessWindow ? (nativeTheme.shouldUseDarkColors ? '#0e1013' : '#f4f5f7') : '#09090b',
     title: 'Telra', autoHideMenuBar: true,
-    ...(framelessWindow ? { frame: false, ...(process.platform === 'darwin' ? { titleBarStyle: 'hidden' } : {}) } : {}),
+    ...(framelessWindow ? titleBarOptions : {}),
     ...(iconPath && existsSync(iconPath) ? { icon: iconPath } : {}),
     webPreferences: { preload: resolve(appDir, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false,
       webSecurity: true, allowRunningInsecureContent: false, webviewTag: false, devTools: false, spellcheck: false },
   });
-  if (framelessWindow && process.platform === 'darwin' && typeof win.setWindowButtonVisibility === 'function') {
-    try { win.setWindowButtonVisibility(false); } catch {}
-  }
   const windowStateSnapshot = () => ({
     maximized: Boolean(win && !win.isDestroyed() && win.isMaximized()),
     fullscreen: Boolean(win && !win.isDestroyed() && win.isFullScreen()),
@@ -681,6 +682,16 @@ if (single) app.whenReady().then(async () => {
       if (!state) throw Error('DESKTOP_STATE_UNAVAILABLE');
       if (!updater || !updater.canInstall || !/^e45\.3\.3-n24\.21\.0-et2\.6\.4-mac-[a-f0-9]{8}$/.test(updater.runtimeAbi)) {
         throw Error('MACOS_UPDATER_NOT_CONFIGURED');
+      }
+      const buttons = win.getWindowButtonPosition();
+      const titlebar = await win.webContents.executeJavaScript(`({
+        brandLeft: document.querySelector('.titlebar-left').getBoundingClientRect().left,
+        customButtons: document.querySelectorAll('#win-minimize, #win-maximize, #win-close')
+          .values().some(button => button.checkVisibility()),
+        themeVisible: document.getElementById('titlebar-theme-btn').checkVisibility()
+      })`);
+      if (!buttons || titlebar.brandLeft < buttons.x + 60 || titlebar.customButtons || !titlebar.themeVisible) {
+        throw Error('MACOS_TITLEBAR_LAYOUT_INVALID');
       }
       console.log('macOS desktop smoke passed');
       app.quit();
