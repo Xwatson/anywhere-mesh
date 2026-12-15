@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fail } from '../execution/protocol.ts';
+import { TERMINAL, fail } from '../execution/protocol.ts';
 import { WorkspaceExecutor } from '../workspace/executor.ts';
 
 export type WorkspaceInspectAction = 'tree' | 'read' | 'searchFiles' | 'gitStatus' | 'gitDiff';
@@ -300,31 +300,149 @@ export function buildUntrackedUnifiedDiff(relPath: string, content: string): str
   return [...header, ...body].join('\n');
 }
 
+export async function settleAbandonedEphemeralOp(
+  executor: WorkspaceExecutor,
+  operationId: string,
+  receiptId: string,
+  initialTask: any = null,
+  drainMs = 8000,
+): Promise<boolean> {
+  let task = initialTask;
+  if (task?.state === 'unknown') return false;
+  if (task?.resultReady) {
+    try {
+      await executor.consumeAfterPersist({
+        operationId,
+        resultDigest: task.resultDigest,
+        receiptId,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const cancelled = await executor.cancel(operationId);
+    task = cancelled?.structuredContent?.task ?? task;
+  } catch {}
+  if (task?.state === 'unknown') return false;
+  if (task?.resultReady) {
+    try {
+      await executor.consumeAfterPersist({
+        operationId,
+        resultDigest: task.resultDigest,
+        receiptId,
+      });
+      return true;
+    } catch {}
+  }
+  const drainUntil = Date.now() + drainMs;
+  while (Date.now() < drainUntil) {
+    try {
+      const st = await executor.status(operationId);
+      task = st?.structuredContent?.task;
+      if (task?.resultReady) {
+        await executor.consumeAfterPersist({
+          operationId,
+          resultDigest: task.resultDigest,
+          receiptId,
+        });
+        return true;
+      }
+      if (task?.state === 'unknown') return false;
+      if (task && !task.cancelRequested && !TERMINAL.has(task.state)) {
+        await executor.cancel(operationId).catch(() => {});
+      }
+    } catch {}
+    await delay(100);
+  }
+  return false;
+}
+
+export async function runEphemeralToolCall(
+  executor: WorkspaceExecutor,
+  {
+    prefix,
+    toolName,
+    args,
+    timeoutMs,
+    timeoutError,
+    invokeWaitMs = Math.min(8000, timeoutMs),
+    expiresAt = Date.now() + Math.max(15000, timeoutMs + 5000),
+    drainMs = 8000,
+  }: {
+    prefix: string;
+    toolName: string;
+    args: Record<string, any>;
+    timeoutMs: number;
+    timeoutError: string;
+    invokeWaitMs?: number;
+    expiresAt?: number;
+    drainMs?: number;
+  },
+): Promise<{ result: any; task: any }> {
+  const callId = prefix + randomUUID();
+  const ticket = await executor.issue(callId, toolName, args, { expiresAt });
+  const receiptId = prefix + ticket.operationId;
+  const deadline = Date.now() + timeoutMs;
+  let result: any = null;
+  let task: any = null;
+  let pendingError: any = null;
+
+  try {
+    result = await executor.invoke(toolName, args, ticket.ticket, { waitMs: invokeWaitMs });
+    task = result?.structuredContent?.task;
+  } catch (err) {
+    pendingError = err;
+    try {
+      result = await executor.status(ticket.operationId);
+      task = result?.structuredContent?.task;
+    } catch {}
+  }
+
+  if (task?.state === 'unknown') fail('WORKSPACE_RESULT_PENDING');
+
+  if (!pendingError) {
+    while (task && !task.resultReady && Date.now() < deadline) {
+      if (task.state === 'unknown') fail('WORKSPACE_RESULT_PENDING');
+      await delay(80);
+      try {
+        result = await executor.status(ticket.operationId);
+        task = result?.structuredContent?.task;
+      } catch (err) {
+        pendingError = err;
+        break;
+      }
+    }
+    if (task?.state === 'unknown') fail('WORKSPACE_RESULT_PENDING');
+  }
+
+  if (!task?.resultReady) {
+    await settleAbandonedEphemeralOp(executor, ticket.operationId, receiptId, task, drainMs);
+    if (pendingError) throw pendingError;
+    fail(timeoutError);
+  }
+
+  await executor.consumeAfterPersist({
+    operationId: ticket.operationId,
+    resultDigest: task.resultDigest,
+    receiptId,
+  });
+  return { result, task };
+}
+
 export async function runInspectToolCall(
   executor: WorkspaceExecutor,
   toolName: string,
   args: Record<string, any>,
   timeoutMs = 12000,
 ): Promise<{ content: any[]; text: string; isError: boolean }> {
-  const callId = 'ws-inspect:' + randomUUID();
-  const ticket = await executor.issue(callId, toolName, args, { expiresAt: Date.now() + Math.max(15000, timeoutMs + 5000) });
-  let result: any = await executor.invoke(toolName, args, ticket.ticket, { waitMs: Math.min(8000, timeoutMs) });
-  let task = result?.structuredContent?.task;
-  const deadline = Date.now() + timeoutMs;
-  while (task && !task.resultReady && Date.now() < deadline) {
-    if (task.state === 'unknown') fail('WORKSPACE_RESULT_PENDING');
-    await delay(80);
-    result = await executor.status(ticket.operationId);
-    task = result?.structuredContent?.task;
-  }
-  if (!task?.resultReady) {
-    if (task?.state !== 'unknown') await executor.cancel(ticket.operationId).catch(() => {});
-    fail('WORKSPACE_INSPECT_TIMEOUT');
-  }
-  await executor.consumeAfterPersist({
-    operationId: ticket.operationId,
-    resultDigest: task.resultDigest,
-    receiptId: 'ws-inspect:' + ticket.operationId,
+  const { result, task } = await runEphemeralToolCall(executor, {
+    prefix: 'ws-inspect:',
+    toolName,
+    args,
+    timeoutMs,
+    timeoutError: 'WORKSPACE_INSPECT_TIMEOUT',
   });
   const content = result.content ?? result.structuredContent?.result?.response?.content ?? [];
   const text = content

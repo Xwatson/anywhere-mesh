@@ -14,7 +14,7 @@ import { PROJECT_DOC_CANDIDATES, extractProjectDocsFromReadResult, normalizeMemo
 import { formatAnswersForPrompt, normalizeSubmittedAnswers } from './questions.ts';
 import { AUTONOMOUS_DONE_MARKER } from './tool-budget.ts';
 import type { EngineName, TurnEngine } from './engines/types.ts';
-import { inspectWorkspaceWithExecutor } from './workspace-inspect.ts';
+import { inspectWorkspaceWithExecutor, runEphemeralToolCall, settleAbandonedEphemeralOp } from './workspace-inspect.ts';
 import type { WorkspaceInspectParams } from './workspace-inspect.ts';
 
 const WORKSPACE_IMAGE_MIMES: Record<string, string> = Object.freeze({
@@ -44,6 +44,14 @@ const WORKSPACE_PLACEHOLDER_ROOTS = [
   '/var/lib/anywhere-wan-codex',
   '/var/lib/anywhere-wan-claude',
 ];
+const EPHEMERAL_CALL_PREFIXES = ['preload-docs:', 'ws-inspect:', 'ws-img:'] as const;
+
+function ephemeralCallPrefix(callId: string): string | null {
+  for (const prefix of EPHEMERAL_CALL_PREFIXES) {
+    if (callId.startsWith(prefix)) return prefix;
+  }
+  return null;
+}
 
 function normalizeWorkspaceImagePath(rawPath: unknown): { path: string; mime: string } {
   let p = String(rawPath || '').trim();
@@ -407,14 +415,36 @@ export class SessionHost extends EventEmitter {
       await this.broker(w, 'cancel', { operationId: opId }).catch(() => {});
       return true;
     }
-    if (!TERMINAL.has(op.state) || op.receivedSeq < op.lastSeq || op.delivery === 'consumed') {
+    if (!TERMINAL.has(op.state) || (op.receivedSeq ?? 0) < op.lastSeq || op.delivery === 'consumed') {
       return false;
     }
     const ref = this.store.get('operations', opId);
     const callRec = ref ? this.store.get('calls', ref.key) : null;
+    const callId: string = callRec?.params?.toolCallId ?? op.request?.toolCallId ?? '';
+    const ephemeralPrefix = ephemeralCallPrefix(callId);
+    if (ephemeralPrefix) {
+      if (callRec?.binding) {
+        const exec = new WorkspaceExecutor({
+          journal: this.store,
+          binding: callRec.binding,
+          control: (m, p) => this.broker(w, m, p),
+        });
+        await exec.consumeAfterPersist({
+          operationId: opId,
+          resultDigest: op.resultDigest,
+          receiptId: ephemeralPrefix + opId,
+        });
+      } else {
+        await this.broker(w, 'ackResult', {
+          operationId: opId,
+          digest: op.resultDigest,
+          stage: 'consumed',
+        });
+      }
+      return true;
+    }
     if (!callRec?.binding) return false;
     const binding = callRec.binding;
-    const callId: string = callRec.params?.toolCallId ?? '';
     const executorFor = (ownerTurn: any) => {
       const existing = ownerTurn ? this.hosts.get(ownerTurn.id) : null;
       return existing?.executor ?? new WorkspaceExecutor({
@@ -423,15 +453,6 @@ export class SessionHost extends EventEmitter {
         control: (m, p) => this.broker(w, m, p),
       });
     };
-    if (callId.startsWith('preload-docs:')) {
-      const exec = executorFor(null);
-      await exec.consumeAfterPersist({
-        operationId: opId,
-        resultDigest: op.resultDigest,
-        receiptId: 'preload-docs:' + opId,
-      });
-      return true;
-    }
     const ownerTurn =
       this.store.get('turns', binding.turnId) ??
       this.store.all('turns').find(
@@ -800,26 +821,7 @@ export class SessionHost extends EventEmitter {
           } catch {}
           let task = result?.structuredContent?.task;
           if (!task?.resultReady) {
-            if (task?.state !== 'unknown') {
-              await executor.cancel(ticket.operationId).catch(() => {});
-            }
-            const drainUntil = Date.now() + 8000;
-            while (Date.now() < drainUntil) {
-              try {
-                const st = await executor.status(ticket.operationId);
-                task = st?.structuredContent?.task;
-                if (task?.resultReady) {
-                  await executor.consumeAfterPersist({
-                    operationId: ticket.operationId,
-                    resultDigest: task.resultDigest,
-                    receiptId: 'preload-docs:' + ticket.operationId,
-                  });
-                  break;
-                }
-                if (task?.state === 'unknown') break;
-              } catch {}
-              await delay(100);
-            }
+            await settleAbandonedEphemeralOp(executor, ticket.operationId, 'preload-docs:' + ticket.operationId, task);
             return { docs: [], fileVersions: [] };
           }
           const extracted = extractProjectDocsFromReadResult(PROJECT_DOC_CANDIDATES, result);
@@ -901,7 +903,10 @@ export class SessionHost extends EventEmitter {
     const w = this.workspace(s.workspaceId);
     const { path: rel, mime } = normalizeWorkspaceImagePath(rawPath);
     return await this.withWorkspaceLock(w.id, async () => {
-      const info = await this.broker(w, 'workspace');
+      let info = await this.broker(w, 'workspace');
+      if (info?.confirmed && info.phase === 'ready' && !info.grant?.revoked && !info.unknownOperations?.length && info.blockers?.length) {
+        info = (await this.reconcileWorkspaceBlockers(w.id, { waitMs: 3000 })) ?? info;
+      }
       if (!info?.confirmed || info.phase !== 'ready' || info.grant?.revoked || !['read', 'edit', 'execute'].includes(info.grant?.mode)) {
         fail('LOCAL_PERMISSION_REQUIRED');
       }
@@ -920,26 +925,14 @@ export class SessionHost extends EventEmitter {
         control: (m, p) => this.broker(w, m, p),
       });
       const readChunk = async (offset: number, length: number) => {
-        const callId = 'ws-img:' + randomUUID();
-        const args = { path: rel, offset, length };
-        const ticket = await executor.issue(callId, 'workspace_read_file', args, { expiresAt: Date.now() + 15000 });
-        let result: any = await executor.invoke('workspace_read_file', args, ticket.ticket, { waitMs: 8000 });
-        let task = result?.structuredContent?.task;
-        const deadline = Date.now() + 10000;
-        while (task && !task.resultReady && Date.now() < deadline) {
-          if (task.state === 'unknown') fail('WORKSPACE_RESULT_PENDING');
-          await delay(80);
-          result = await executor.status(ticket.operationId);
-          task = result?.structuredContent?.task;
-        }
-        if (!task?.resultReady) {
-          if (task?.state !== 'unknown') await executor.cancel(ticket.operationId).catch(() => {});
-          fail('WORKSPACE_IMAGE_TIMEOUT');
-        }
-        await executor.consumeAfterPersist({
-          operationId: ticket.operationId,
-          resultDigest: task.resultDigest,
-          receiptId: 'ws-img:' + ticket.operationId,
+        const { result, task } = await runEphemeralToolCall(executor, {
+          prefix: 'ws-img:',
+          toolName: 'workspace_read_file',
+          args: { path: rel, offset, length },
+          timeoutMs: 10000,
+          timeoutError: 'WORKSPACE_IMAGE_TIMEOUT',
+          invokeWaitMs: 8000,
+          expiresAt: Date.now() + 15000,
         });
         if (result.isError || task.state !== 'succeeded') {
           const errMsg = (result.content ?? []).filter((x: any) => x.type === 'text').map((x: any) => x.text).join('\n') || 'NOT_FOUND';
@@ -977,7 +970,10 @@ export class SessionHost extends EventEmitter {
   async inspectWorkspace(workspaceId: string, params: WorkspaceInspectParams) {
     const w = this.workspace(workspaceId);
     return await this.withWorkspaceLock(w.id, async () => {
-      const info = await this.broker(w, 'workspace');
+      let info = await this.broker(w, 'workspace');
+      if (info?.confirmed && info.phase === 'ready' && !info.grant?.revoked && !info.unknownOperations?.length && info.blockers?.length) {
+        info = (await this.reconcileWorkspaceBlockers(w.id, { waitMs: 3000 })) ?? info;
+      }
       if (!info?.confirmed || info.phase !== 'ready' || info.grant?.revoked || !['read', 'edit', 'execute'].includes(info.grant?.mode)) {
         fail('LOCAL_PERMISSION_REQUIRED');
       }

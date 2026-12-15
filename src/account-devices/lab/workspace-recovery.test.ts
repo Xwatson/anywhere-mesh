@@ -14,6 +14,7 @@ import { AntigravityTurns } from '../../session-host/antigravity-turns.ts';
 import { CodexTurns } from '../../session-host/codex-turns.ts';
 import { SessionHost } from '../../session-host/runtime.ts';
 import { TurnToolGuard } from '../../session-host/tool-budget.ts';
+import { WorkspaceExecutor } from '../../workspace/executor.ts';
 import { linuxWorkspace } from '../linux-workspace.ts';
 
 register();
@@ -270,6 +271,144 @@ test('preloadProjectDocs drains and consumes timed-out preload ops instead of st
 
   const docs = await host.preloadProjectDocs(turn);
   assert.deepEqual(docs, []);
+  assert.deepEqual(broker.blockers(wsId), []);
+  assert.deepEqual(broker.journal.all('ops').filter(o => o.delivery !== 'consumed'), []);
+});
+
+test('reconcileWorkspaceBlockers self-heals unconsumed ws-inspect and ws-img ephemeral ops (with or without local call records)', async t => {
+  const { wsId, grant, broker, host } = await createBrokerHarness(t);
+  const w = host.workspace(wsId);
+
+  // 1. Stranded cancelled ws-inspect op (ephemeral random turnId/sessionId, no ownerTurn in turns table).
+  const inspectExec = new WorkspaceExecutor({
+    journal: host.store,
+    binding: {
+      accountId: grant.accountId,
+      deviceId: grant.deviceId,
+      workspaceId: wsId,
+      grantVersion: grant.grantVersion,
+      turnId: randomUUID(),
+      turnEpoch: 1,
+      sessionId: randomUUID(),
+    },
+    control: (m, p) => host.broker(w, m, p),
+  });
+  const inspectTicket = await inspectExec.issue('ws-inspect:' + randomUUID(), 'workspace_run', { command: 'git status' });
+  broker.merge({
+    ...broker.get(inspectTicket.operationId),
+    taskId: id(),
+    state: 'cancelled',
+    reason: 'cancelled_before_launch',
+    result: { exitCode: null, signal: null },
+    lastSeq: 0,
+    starts: 0,
+  });
+  assert.deepEqual(broker.blockers(wsId).map(o => o.operationId), [inspectTicket.operationId]);
+
+  // New chat turn calls reconcileWorkspaceBlockers -> must consume the orphaned ws-inspect op cleanly.
+  const healedInspect = await host.reconcileWorkspaceBlockers(wsId, { waitMs: 3000 });
+  assert.equal(healedInspect.phase, 'ready');
+  assert.deepEqual(healedInspect.blockers, []);
+  assert.equal(broker.get(inspectTicket.operationId).delivery, 'consumed');
+
+  // 2. Stranded terminal ws-img op (no ownerTurn) -> also self-heals.
+  const sess = host.store.create({ requestId: randomUUID(), workspaceId: wsId, title: 'img-recovery' }, grant);
+  const imgExec = new WorkspaceExecutor({
+    journal: host.store,
+    binding: {
+      accountId: grant.accountId,
+      deviceId: grant.deviceId,
+      workspaceId: wsId,
+      grantVersion: grant.grantVersion,
+      turnId: randomUUID(),
+      turnEpoch: 1,
+      sessionId: sess.id,
+    },
+    control: (m, p) => host.broker(w, m, p),
+  });
+  const imgTicket = await imgExec.issue('ws-img:' + randomUUID(), 'workspace_read_file', { path: 'shot.png', offset: 0, length: 1 });
+  broker.merge({
+    ...broker.get(imgTicket.operationId),
+    taskId: id(),
+    state: 'cancelled',
+    reason: 'cancelled_before_launch',
+    result: { exitCode: null, signal: null },
+    lastSeq: 0,
+    starts: 0,
+  });
+  assert.deepEqual(broker.blockers(wsId).map(o => o.operationId), [imgTicket.operationId]);
+
+  const healedImg = await host.reconcileWorkspaceBlockers(wsId, { waitMs: 3000 });
+  assert.deepEqual(healedImg.blockers, []);
+  assert.equal(broker.get(imgTicket.operationId).delivery, 'consumed');
+
+  // 3. Orphaned ws-inspect op whose local SessionStore call/operation records are missing still self-heals via broker ackResult,
+  //    and inspectWorkspace itself reconciles stale blockers before issuing a fresh call.
+  const orphanOp = broker.prepare({
+    sessionId: randomUUID(),
+    turnId: randomUUID(),
+    turnEpoch: 1,
+    toolCallId: 'ws-inspect:' + randomUUID(),
+    kind: 'dc.tool',
+    cwdRelative: '.',
+    args: { tool: 'list_directory', arguments: { path: '.', depth: 1 } },
+    expiresAt: Date.now() + 15000,
+    expectedGrantVersion: grant.grantVersion,
+  });
+  broker.merge({
+    ...orphanOp,
+    taskId: id(),
+    state: 'cancelled',
+    reason: 'cancelled_before_launch',
+    result: { exitCode: null, signal: null },
+    lastSeq: 0,
+    starts: 0,
+  });
+  assert.deepEqual(broker.blockers(wsId).map(o => o.operationId), [orphanOp.operationId]);
+
+  const origBroker = host.broker.bind(host);
+  host.broker = async (ws, method, params: any = {}) => {
+    if (method === 'dispatch') {
+      const op = broker.get(params.operationId);
+      broker.merge({
+        ...op,
+        taskId: id(),
+        state: 'succeeded',
+        result: { exitCode: 0, signal: null, tool: { version: 1, ok: true, response: { content: [{ type: 'text', text: '[FILE] README.md\n' }] } } },
+        lastSeq: 0,
+        starts: 1,
+      });
+      return broker.get(params.operationId);
+    }
+    return origBroker(ws, method, params);
+  };
+  const tree = await host.inspectWorkspace(wsId, { action: 'tree', path: '.', depth: 1 });
+  assert.equal(tree.entries.length, 1);
+  assert.equal(tree.entries[0].path, 'README.md');
+  assert.equal(broker.get(orphanOp.operationId).delivery, 'consumed');
+  assert.deepEqual(broker.blockers(wsId), []);
+});
+
+test('inspectWorkspace and readWorkspaceImage drain and consume abandoned ops on dispatch timeout', async t => {
+  const { wsId, grant, broker, host } = await createBrokerHarness(t);
+  const sess = host.store.create({ requestId: randomUUID(), workspaceId: wsId, title: 'ephemeral-timeout' }, grant);
+
+  const origBroker = host.broker.bind(host);
+  host.broker = async (w, method, params: any = {}) => {
+    if (method === 'dispatch') throw Error('CONTROL_TIMEOUT');
+    if (method === 'cancel') {
+      const op = broker.get(params.operationId);
+      broker.merge({ ...op, taskId: id(), state: 'cancelled', reason: 'cancelled_before_launch', result: { exitCode: null, signal: null }, lastSeq: 0, starts: 0 });
+      return { cancelId: 'c1', confirmed: true, state: 'cancelled' };
+    }
+    return origBroker(w, method, params);
+  };
+
+  await assert.rejects(() => host.inspectWorkspace(wsId, { action: 'gitStatus' }), /CONTROL_TIMEOUT/);
+  assert.deepEqual(broker.blockers(wsId), []);
+  assert.deepEqual(broker.journal.all('ops').filter(o => o.delivery !== 'consumed'), []);
+
+  await assert.rejects(() => host.readWorkspaceImage(sess.id, 'diagram.png'), /CONTROL_TIMEOUT/);
   assert.deepEqual(broker.blockers(wsId), []);
   assert.deepEqual(broker.journal.all('ops').filter(o => o.delivery !== 'consumed'), []);
 });
