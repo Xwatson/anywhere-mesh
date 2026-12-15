@@ -10,6 +10,7 @@ import {
   parseDirectoryEntries,
   parseGitStatusOutput,
   parseReadFileOutput,
+  runInspectToolCall,
 } from './workspace-inspect.ts';
 
 const require = createRequire(import.meta.url);
@@ -194,4 +195,96 @@ test('parseDirectoryEntries and searchFiles ignore empty/no-match placeholders a
   assert.equal(diffRes.truncated, true);
   assert.match(diffRes.diff, /diff head truncated/);
   assert.match(diffRes.diff, /\+tailLine/);
+});
+
+test('runInspectToolCall drains and consumes cancelled op on timeout instead of leaving an unconsumed blocker', async () => {
+  let cancelCalls = 0;
+  let statusPollsAfterCancel = 0;
+  const consumed: any[] = [];
+
+  const fakeExecutor: any = {
+    issue: async () => ({ ticket: 't-timeout', operationId: 'op-timeout' }),
+    invoke: async () => ({
+      structuredContent: { task: { resultReady: false, state: 'running', cancelRequested: false } },
+    }),
+    cancel: async (opId: string) => {
+      cancelCalls += 1;
+      assert.equal(opId, 'op-timeout');
+      return {
+        structuredContent: { task: { resultReady: false, state: 'running', cancelRequested: true } },
+      };
+    },
+    status: async () => {
+      if (cancelCalls === 0) {
+        return { structuredContent: { task: { resultReady: false, state: 'running', cancelRequested: false } } };
+      }
+      statusPollsAfterCancel += 1;
+      if (statusPollsAfterCancel < 2) {
+        return { structuredContent: { task: { resultReady: false, state: 'running', cancelRequested: true } } };
+      }
+      return {
+        structuredContent: { task: { resultReady: true, state: 'cancelled', resultDigest: 'digest-cancelled' } },
+      };
+    },
+    consumeAfterPersist: async (receipt: any) => {
+      consumed.push(receipt);
+    },
+  };
+
+  await assert.rejects(() => runInspectToolCall(fakeExecutor, 'workspace_run', { command: 'git status' }, 60), /WORKSPACE_INSPECT_TIMEOUT/);
+  assert.equal(cancelCalls, 1);
+  assert.equal(statusPollsAfterCancel, 2);
+  assert.deepEqual(consumed, [{
+    operationId: 'op-timeout',
+    resultDigest: 'digest-cancelled',
+    receiptId: 'ws-inspect:op-timeout',
+  }]);
+});
+
+test('runInspectToolCall recovers or drains after invoke error and preserves unknown review fence', async () => {
+  // 1. invoke throws CONTROL_TIMEOUT but status reveals result already completed -> consume and return result.
+  const consumedRecovered: any[] = [];
+  const recoveredExecutor: any = {
+    issue: async () => ({ ticket: 't-rec', operationId: 'op-rec' }),
+    invoke: async () => { throw new Error('CONTROL_TIMEOUT'); },
+    status: async () => ({
+      isError: false,
+      content: [{ type: 'text', text: 'RECOVERED_OK' }],
+      structuredContent: { task: { resultReady: true, state: 'succeeded', resultDigest: 'digest-rec' } },
+    }),
+    cancel: async () => { throw new Error('should not cancel completed op'); },
+    consumeAfterPersist: async (receipt: any) => { consumedRecovered.push(receipt); },
+  };
+  const recRes = await runInspectToolCall(recoveredExecutor, 'workspace_read_file', { path: 'a.txt' }, 200);
+  assert.equal(recRes.text, 'RECOVERED_OK');
+  assert.equal(recRes.isError, false);
+  assert.deepEqual(consumedRecovered, [{ operationId: 'op-rec', resultDigest: 'digest-rec', receiptId: 'ws-inspect:op-rec' }]);
+
+  // 2. invoke throws CONTROL_TIMEOUT while op still pending -> cancel, drain, consume, then rethrow error.
+  const consumedAborted: any[] = [];
+  let abortedCancels = 0;
+  const abortedExecutor: any = {
+    issue: async () => ({ ticket: 't-abort', operationId: 'op-abort' }),
+    invoke: async () => { throw new Error('CONTROL_TIMEOUT'); },
+    status: async () => ({
+      structuredContent: { task: { resultReady: false, state: 'dispatching', cancelRequested: false } },
+    }),
+    cancel: async () => {
+      abortedCancels += 1;
+      return { structuredContent: { task: { resultReady: true, state: 'cancelled', resultDigest: 'digest-abort' } } };
+    },
+    consumeAfterPersist: async (receipt: any) => { consumedAborted.push(receipt); },
+  };
+  await assert.rejects(() => runInspectToolCall(abortedExecutor, 'workspace_run', { command: 'git status' }, 200), /CONTROL_TIMEOUT/);
+  assert.equal(abortedCancels, 1);
+  assert.deepEqual(consumedAborted, [{ operationId: 'op-abort', resultDigest: 'digest-abort', receiptId: 'ws-inspect:op-abort' }]);
+
+  // 3. unknown state must never cancel or consume (preserves review fence).
+  const unknownExecutor: any = {
+    issue: async () => ({ ticket: 't-unk', operationId: 'op-unk' }),
+    invoke: async () => ({ structuredContent: { task: { resultReady: false, state: 'unknown' } } }),
+    cancel: async () => { throw new Error('must not cancel unknown op'); },
+    consumeAfterPersist: async () => { throw new Error('must not consume unknown op'); },
+  };
+  await assert.rejects(() => runInspectToolCall(unknownExecutor, 'workspace_run', { command: 'git status' }, 200), /WORKSPACE_RESULT_PENDING/);
 });
